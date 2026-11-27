@@ -1,0 +1,10 @@
+{
+  "name": "doc2lecture-motion-render",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "doctor": "node workbuddy/scripts/wb.mjs doctor"
+  }
+}

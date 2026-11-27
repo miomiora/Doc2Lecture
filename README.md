@@ -18,7 +18,8 @@ uv sync --extra dev
 # 2. 配置环境变量（复制 .env.example 为 .env 并填入 API Key）
 Copy-Item .env.example .env
 
-# 3. 检查 LLM 与本地音视频服务链（8020~8024 / 8900）健康状态
+# 3. 一键启动本地音视频微服务链（8016/8012/8020~8024，无需 Hub）并探活
+uv run d2l services start
 uv run d2l check-env
 
 # 4. 初始化课程项目并解析 PDF
@@ -34,4 +35,4 @@ uv run d2l approve demo_course --lessons L001
 uv run d2l run-lesson demo_course --lesson L001 --mode fast
 ```
 
-架构契约详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+架构契约详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，本地音视频微服务链部署与运维详见 [docs/MEDIA_SERVICES.md](docs/MEDIA_SERVICES.md)。

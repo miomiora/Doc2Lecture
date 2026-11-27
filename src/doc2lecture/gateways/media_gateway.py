@@ -35,7 +35,9 @@ from doc2lecture.schemas.stage4 import (
 
 
 SERVICE_META: dict[str, tuple[str, str]] = {
-    # hub_id: (config_url_attr, health_path)
+    # service_id: (config_url_attr, health_path)
+    "local-tts": ("tts_url", "/health"),
+    "local-asr": ("asr_url", "/health"),
     "media-audio": ("audio_url", "/audio/health"),
     "media-video": ("video_url", "/video/health"),
     "media-qa": ("qa_url", "/media/health"),
@@ -73,7 +75,7 @@ class MediaServiceGateway:
         if not missing:
             return
 
-        if self.config.auto_start_via_hub:
+        if self.config.auto_start_via_hub and self.config.hub_url:
             hub = self.config.hub_url.rstrip("/")
             async with self._client(timeout=15.0) as client:
                 for hid in missing:
@@ -92,7 +94,7 @@ class MediaServiceGateway:
         details = "; ".join(f"{hid}: {status[hid][1]}" for hid in missing)
         raise RuntimeError(
             f"Required local media services are not healthy: {details}. "
-            f"Please start them via {self.config.hub_url} or check service logs."
+            f"Start them via `uv run python scripts/services.py start`."
         )
 
     # -------------------------------------------------------------------------
@@ -127,7 +129,7 @@ class MediaServiceGateway:
                 raise RuntimeError(f"8020 /audio/pipeline failed ({resp.status_code}): {resp.text}")
             resp_json = resp.json() if resp.content else {}
 
-        audio_lesson_dir = Path(self.config.audio_data_root) / lesson_id
+        audio_lesson_dir = self.config.resolve_path(self.config.audio_data_root) / lesson_id
         manifest_path = audio_lesson_dir / "audio_manifest.json"
         raw_manifest: dict[str, Any] = (
             json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -231,7 +233,7 @@ class MediaServiceGateway:
 
         if combined_wav.exists():
             shutil.copy2(combined_wav, archive_dir / "narration.wav")
-            vp_assets_dir = Path(self.config.video_production_data_root) / lesson_id / "assets"
+            vp_assets_dir = self.config.resolve_path(self.config.video_production_data_root) / lesson_id / "assets"
             vp_assets_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(combined_wav, vp_assets_dir / "narration.wav")
 
@@ -249,7 +251,7 @@ class MediaServiceGateway:
     ) -> tuple[Path, str]:
         """Stage SVG to 8023, render 1080p PNG, and copy into both project & 8021 assets dir."""
         await self.ensure_services_ready(["media-render"])
-        vr_root = Path(self.config.visual_render_root)
+        vr_root = self.config.resolve_path(self.config.visual_render_root)
         staged_svg_rel = f"assets/{lesson_id}/{asset_id}.svg"
         staged_svg_abs = vr_root / staged_svg_rel
         staged_svg_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -274,7 +276,7 @@ class MediaServiceGateway:
         local_png = project_assets_dir / f"{asset_id}.png"
         shutil.copy2(rendered_png, local_png)
 
-        vp_assets_dir = Path(self.config.video_production_data_root) / lesson_id / "assets"
+        vp_assets_dir = self.config.resolve_path(self.config.video_production_data_root) / lesson_id / "assets"
         vp_assets_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(rendered_png, vp_assets_dir / f"{asset_id}.png")
 
@@ -292,7 +294,7 @@ class MediaServiceGateway:
         if "renderAt" not in html_code:
             raise ValueError("HTML animation must implement window.renderAt(seconds).")
         await self.ensure_services_ready(["media-render"])
-        vr_root = Path(self.config.visual_render_root)
+        vr_root = self.config.resolve_path(self.config.visual_render_root)
         html_rel = f"assets/{lesson_id}/{asset_id}.html"
         html_abs = vr_root / html_rel
         html_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +369,7 @@ class MediaServiceGateway:
                     raise RuntimeError(f"8024 motion QA failed: {qa_res.get('report')}")
 
                 video_out = Path(render_res.get("video") or (proj_dir / ".out" / "film.mp4"))
-                vp_assets = Path(self.config.video_production_data_root) / lesson_id / "assets"
+                vp_assets = self.config.resolve_path(self.config.video_production_data_root) / lesson_id / "assets"
                 vp_assets.mkdir(parents=True, exist_ok=True)
                 staged_name = f"motion_{scene_id}.mp4"
                 shutil.copy2(video_out, vp_assets / staged_name)
@@ -399,7 +401,7 @@ class MediaServiceGateway:
         delivery_dir: Path,
     ) -> tuple[Path, dict[str, Any]]:
         await self.ensure_services_ready(["media-video"])
-        vp_lesson_dir = Path(self.config.video_production_data_root) / lesson_id
+        vp_lesson_dir = self.config.resolve_path(self.config.video_production_data_root) / lesson_id
         vp_assets_dir = vp_lesson_dir / "assets"
         vp_assets_dir.mkdir(parents=True, exist_ok=True)
 
@@ -407,7 +409,7 @@ class MediaServiceGateway:
         (vp_assets_dir / "lesson.srt").write_text(srt_text, encoding="utf-8")
 
         # Also mirror SRT into media-qa data folder if separate so 8022 can validate subtitles seamlessly
-        qa_assets_dir = Path(self.config.media_qa_data_root) / lesson_id / "assets"
+        qa_assets_dir = self.config.resolve_path(self.config.media_qa_data_root) / lesson_id / "assets"
         qa_assets_dir.mkdir(parents=True, exist_ok=True)
         (qa_assets_dir / "lesson.srt").write_text(srt_text, encoding="utf-8")
 
@@ -462,7 +464,7 @@ class MediaServiceGateway:
         )
 
         # Ensure 8022 media-qa can access <lesson_id>/video/lesson.mp4 if its data root differs from 8021
-        qa_video_dir = Path(self.config.media_qa_data_root) / lesson_id / "video"
+        qa_video_dir = self.config.resolve_path(self.config.media_qa_data_root) / lesson_id / "video"
         if qa_video_dir.resolve() != mp4_src.parent.resolve():
             qa_video_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(mp4_src, qa_video_dir / "lesson.mp4")
@@ -534,7 +536,7 @@ class MediaServiceGateway:
                 raise RuntimeError(f"8022 /media/extract-frames failed ({f_resp.status_code}): {f_resp.text}")
             f_data = f_resp.json()
 
-        qa_dir = Path(self.config.media_qa_data_root) / lesson_id / "qa"
+        qa_dir = self.config.resolve_path(self.config.media_qa_data_root) / lesson_id / "qa"
         report_file = qa_dir / "media_qa_report.json"
         raw_qa = json.loads(report_file.read_text(encoding="utf-8")) if report_file.exists() else v_data
 

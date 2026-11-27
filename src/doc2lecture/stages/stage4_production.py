@@ -55,7 +55,7 @@ async def _produce_single_asset(
 
     if not force and asset.asset_type == "svg" and svg_file.exists() and png_file.exists() and png_file.stat().st_size > 0:
         # Ensure staged copy also exists in 8021 assets dir
-        vp_png = Path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
+        vp_png = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
         if vp_png.exists():
             return ProducedAsset(
                 asset_id=asset.asset_id,

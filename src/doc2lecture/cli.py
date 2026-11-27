@@ -44,6 +44,34 @@ def _build_gateways(cfg: AppConfig) -> tuple[OpenAICompatClient, MediaServiceGat
     return OpenAICompatClient(cfg.llm), MediaServiceGateway(cfg.media_services)
 
 
+@app.command("services")
+def cmd_services(
+    action: Annotated[str, typer.Argument(help="操作：start | stop | status")],
+    only: Annotated[str | None, typer.Option("--only", help="仅操作指定服务，逗号分隔如 tts,asr,audio,video,qa,render,motion")] = None,
+    wait: Annotated[int, typer.Option("--wait", help="start 时等待健康检查的秒数")] = 25,
+) -> None:
+    """管理本机音视频微服务链（无需 Hub：8016 TTS / 8012 ASR / 8020~8024）。"""
+    import subprocess
+    import sys
+
+    script = get_repo_root() / "scripts" / "services.py"
+    if not script.exists():
+        console.print(f"[red]未找到服务管理脚本：{script}[/red]")
+        raise typer.Exit(code=1)
+
+    cmd = [sys.executable, str(script), action]
+    if action == "start":
+        cmd.extend(["--wait", str(wait)])
+    if only:
+        names = [x.strip() for x in only.split(",") if x.strip()]
+        if names:
+            cmd.append("--only")
+            cmd.extend(names)
+
+    res = subprocess.run(cmd, check=False)
+    raise typer.Exit(code=res.returncode)
+
+
 @app.command("check-env")
 def check_env(
     config_path: Annotated[Path | None, typer.Option("--config", "-c", help="显式 YAML 配置文件路径")] = None,

@@ -45,16 +45,18 @@ video:
   max_subtitle_chars_per_line: 24
 
 media_services:
-  hub_url: "http://127.0.0.1:8900"
-  auto_start_via_hub: true
+  hub_url: ""
+  auto_start_via_hub: false
+  tts_url: "http://127.0.0.1:8016"
+  asr_url: "http://127.0.0.1:8012"
   audio_url: "http://127.0.0.1:8020"
   video_url: "http://127.0.0.1:8021"
   qa_url: "http://127.0.0.1:8022"
   render_url: "http://127.0.0.1:8023"
   motion_url: "http://127.0.0.1:8024"
-  # 本地音视频工具链的数据根目录（按实际机器路径配置）
-  audio_data_root: "C:/WorkSpace/audio-processing/data"
-  visual_render_root: "C:/WorkSpace/visual-render"
-  video_production_data_root: "C:/WorkSpace/video-production/data"
-  media_qa_data_root: "C:/WorkSpace/media-qa/data"
-  motion_render_root: "C:/WorkSpace/motion-render"
+  # 本地音视频工具链的数据根目录（相对路径默认解析到当前仓库根目录下的 services_data/）
+  audio_data_root: "services_data/audio-processing/data"
+  visual_render_root: "services_data/visual-render"
+  video_production_data_root: "services_data/video-production/data"
+  media_qa_data_root: "services_data/media-qa/data"
+  motion_render_root: "services_data/motion-render"

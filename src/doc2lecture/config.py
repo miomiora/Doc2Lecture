@@ -85,18 +85,26 @@ class VideoConfig(BaseModel):
 
 
 class MediaServicesConfig(BaseModel):
-    hub_url: str = "http://127.0.0.1:8900"
-    auto_start_via_hub: bool = True
+    hub_url: str = ""
+    auto_start_via_hub: bool = False
+    tts_url: str = "http://127.0.0.1:8016"
+    asr_url: str = "http://127.0.0.1:8012"
     audio_url: str = "http://127.0.0.1:8020"
     video_url: str = "http://127.0.0.1:8021"
     qa_url: str = "http://127.0.0.1:8022"
     render_url: str = "http://127.0.0.1:8023"
     motion_url: str = "http://127.0.0.1:8024"
-    audio_data_root: str = "C:/WorkSpace/audio-processing/data"
-    visual_render_root: str = "C:/WorkSpace/visual-render"
-    video_production_data_root: str = "C:/WorkSpace/video-production/data"
-    media_qa_data_root: str = "C:/WorkSpace/media-qa/data"
-    motion_render_root: str = "C:/WorkSpace/motion-render"
+    audio_data_root: str = "services_data/audio-processing/data"
+    visual_render_root: str = "services_data/visual-render"
+    video_production_data_root: str = "services_data/video-production/data"
+    media_qa_data_root: str = "services_data/media-qa/data"
+    motion_render_root: str = "services_data/motion-render"
+
+    def resolve_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        if p.is_absolute():
+            return p
+        return (get_repo_root() / p).resolve()
 
 
 class AppConfig(BaseModel):
