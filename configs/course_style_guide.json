@@ -1,0 +1,39 @@
+{
+  "style_id": "STYLE-TECH-DARK-01",
+  "style_name": "现代深色技术教学可视化风格",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "safe_margin_px": 96
+  },
+  "palette": {
+    "background_primary": "#0F172A",
+    "background_card": "#1E293B",
+    "background_highlight": "#1E3A8A",
+    "border_subtle": "#334155",
+    "accent_primary": "#38BDF8",
+    "accent_secondary": "#818CF8",
+    "accent_success": "#34D399",
+    "accent_warning": "#FBBF24",
+    "accent_danger": "#F87171",
+    "text_primary": "#F8FAFC",
+    "text_secondary": "#CBD5E1",
+    "text_muted": "#94A3B8"
+  },
+  "typography": {
+    "font_family": "'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif",
+    "mono_family": "'Consolas', 'JetBrains Mono', monospace",
+    "title_size_px": 54,
+    "subtitle_size_px": 34,
+    "node_title_size_px": 28,
+    "body_size_px": 24,
+    "caption_size_px": 20
+  },
+  "layout_rules": [
+    "底部预留 140px 字幕安全区（y: 940~1080 禁止放置核心节点或关键小字）",
+    "顶部 y: 60~150 为镜头主标题与所属知识点标签区",
+    "单屏核心视觉节点不超过 7 个，文字说明精炼为短词组，禁止将整段口播原封不动贴上屏幕",
+    "所有连线箭头必须使用明确 marker-end 且不得穿透其他文字节点",
+    "严禁引用任何外部网络图片、CDN 字体或外部脚本"
+  ]
+}

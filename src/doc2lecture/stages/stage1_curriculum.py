@@ -1,0 +1,383 @@
+"""Stage 1: Deterministic PDF -> Book Structure -> Chapter KP Extraction -> Curriculum & Audit."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from doc2lecture.compilers.pdf_parser import format_pages_slice, parse_pdf_book
+from doc2lecture.config import AppConfig
+from doc2lecture.engine.gates import (
+    GateError,
+    compute_and_validate_curriculum,
+    validate_book_structure,
+    validate_chapter_knowledge,
+)
+from doc2lecture.engine.state import (
+    ProjectStatus,
+    TaskStatus,
+    compute_inputs_hash,
+    mark_step_finished,
+    mark_step_running,
+)
+from doc2lecture.gateways.llm_client import LLMGatewayProtocol
+from doc2lecture.prompts import (
+    BOOK_STRUCTURE_SYSTEM,
+    CHAPTER_KP_SYSTEM,
+    CURRICULUM_ARCHITECT_SYSTEM,
+    CURRICULUM_AUDITOR_SYSTEM,
+)
+from doc2lecture.schemas.common import AuditReport
+from doc2lecture.schemas.stage1 import (
+    BookStructure,
+    ChapterInfo,
+    ChapterKnowledge,
+    CoverageReport,
+    CurriculumPlan,
+    KnowledgeDependencyGraph,
+    KnowledgeMaster,
+    KnowledgePoint,
+    ParsedBook,
+)
+
+
+class _ArchitectBundle(BaseModel):
+    """Combined structured output from Curriculum Architect in a single coherent pass."""
+
+    dependency_graph: KnowledgeDependencyGraph = Field(default_factory=KnowledgeDependencyGraph)
+    curriculum_plan: CurriculumPlan
+
+
+def render_curriculum_outline_md(plan: CurriculumPlan, coverage: CoverageReport) -> str:
+    lines = [
+        f"# {plan.course_title}（课程规划大纲）",
+        "",
+        f"- **原书**：{plan.source_book}",
+        f"- **Core 知识点覆盖率**：{coverage.core.coverage_rate * 100:.1f}% ({coverage.core.mapped}/{coverage.core.total})",
+        f"- **Important 知识点覆盖率**：{coverage.important.coverage_rate * 100:.1f}% ({coverage.important.mapped}/{coverage.important.total})",
+        f"- **依赖图无环检查**：{'PASS' if coverage.dag_is_acyclic else 'FAIL'}",
+        "",
+    ]
+    if plan.design_rationale:
+        lines.extend(["## 设计说明", "", plan.design_rationale, ""])
+
+    total_min = 0
+    lesson_cnt = 0
+    for mod in plan.modules:
+        lines.append(f"## {mod.module_id}：{mod.module_title}")
+        lines.append("")
+        for ch in mod.chapters:
+            lines.append(f"### {ch.chapter_id}：{ch.chapter_title}")
+            for les in ch.lessons:
+                total_min += les.duration_minutes
+                lesson_cnt += 1
+                opt = " [选修]" if les.is_optional else ""
+                lines.append(
+                    f"- **{les.lesson_id}** `{les.lesson_title}`（{les.duration_minutes} 分钟）{opt} — 知识点：`{', '.join(les.knowledge_points)}`"
+                )
+            lines.append("")
+    lines.insert(3, f"- **总课时数**：{lesson_cnt} 节（预计总时长 {total_min} 分钟）")
+    return "\n".join(lines)
+
+
+async def run_stage1_curriculum(
+    project_dir: Path,
+    config: AppConfig,
+    llm: LLMGatewayProtocol,
+    chapter_filter: set[str] | None = None,
+    force: bool = False,
+) -> tuple[CurriculumPlan, CoverageReport, AuditReport]:
+    status = ProjectStatus.load(project_dir)
+    status.current_stage = "stage1_running"
+    status.save(project_dir)
+
+    source_dir = project_dir / "source"
+    pdf_path = Path(status.source_pdf)
+    if not pdf_path.is_absolute():
+        pdf_path = project_dir / pdf_path
+    parsed_json_path = source_dir / "parsed_pages.json"
+
+    stage1_dir = project_dir / "stage1_curriculum"
+    chapters_dir = stage1_dir / "chapters"
+    chapters_dir.mkdir(parents=True, exist_ok=True)
+
+    # -------------------------------------------------------------------------
+    # A0: Parse PDF deterministically (if not cached)
+    # -------------------------------------------------------------------------
+    a0_hash = compute_inputs_hash([pdf_path])
+    a0_step = status.steps.get("A0_parse_pdf")
+    if not force and a0_step and a0_step.can_skip(a0_hash):
+        parsed_book = ParsedBook.model_validate_json(parsed_json_path.read_text(encoding="utf-8"))
+    else:
+        rec = mark_step_running(status.steps, "A0_parse_pdf", [pdf_path], a0_hash)
+        status.save(project_dir)
+        parsed_book = parse_pdf_book(pdf_path)
+        parsed_json_path.write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
+        mark_step_finished(rec, TaskStatus.SUCCESS, [parsed_json_path])
+        status.save(project_dir)
+
+    # -------------------------------------------------------------------------
+    # A1: Book Structure Identification
+    # -------------------------------------------------------------------------
+    structure_path = stage1_dir / "book_structure.json"
+    a1_hash = compute_inputs_hash([parsed_json_path])
+    a1_step = status.steps.get("A1_book_structure")
+    if not force and a1_step and a1_step.can_skip(a1_hash):
+        book_structure = BookStructure.model_validate_json(structure_path.read_text(encoding="utf-8"))
+    else:
+        rec = mark_step_running(status.steps, "A1_book_structure", [parsed_json_path], a1_hash)
+        status.save(project_dir)
+        toc_text = "\n".join(
+            f"{'  ' * (t.level - 1)}- {t.title} (PDF Page {t.pdf_page})" for t in parsed_book.toc
+        ) or "（本书无内嵌 PDF 书签目录，请结合采样页面正文目录识别）"
+        front_pages = format_pages_slice(parsed_book, 1, min(15, parsed_book.total_pages), max_chars_per_page=2500)
+        # Also include brief header snippets across the book when TOC bookmarks are absent
+        heading_samples = ""
+        if not parsed_book.toc and parsed_book.total_pages > 15:
+            snippets = [
+                f"[Page {p.pdf_page}] {p.text[:220].replace(chr(10), ' ')}"
+                for p in parsed_book.pages[15:]
+                if p.char_count > 20
+            ]
+            heading_samples = "\n\n后续页面首行索引采样：\n" + "\n".join(snippets[:120])
+
+        prompt = (
+            f"文件名：{parsed_book.source_filename}\n"
+            f"总页数（total_pages）：{parsed_book.total_pages}\n"
+            f"疑似扫描或异常页：{parsed_book.suspect_pages}\n\n"
+            f"内嵌书签目录（TOC）：\n{toc_text}\n\n"
+            f"前部页面原文：\n{front_pages}{heading_samples}"
+        )
+        book_structure = await llm.complete_structured(
+            role="book_analyst",
+            system_prompt=BOOK_STRUCTURE_SYSTEM,
+            user_prompt=prompt,
+            response_model=BookStructure,
+        )
+        book_structure.total_pages = parsed_book.total_pages
+        errs = validate_book_structure(book_structure, parsed_book.total_pages)
+        if errs:
+            mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
+            status.save(project_dir)
+            raise GateError("A1_book_structure", errs)
+
+        structure_path.write_text(book_structure.model_dump_json(indent=2), encoding="utf-8")
+        mark_step_finished(rec, TaskStatus.SUCCESS, [structure_path])
+        status.save(project_dir)
+
+    # -------------------------------------------------------------------------
+    # A2: Per-Chapter Knowledge Extraction (bounded concurrency = 3)
+    # -------------------------------------------------------------------------
+    target_chapters: list[ChapterInfo] = [
+        ch for ch in book_structure.chapters
+        if (not chapter_filter or ch.chapter_id in chapter_filter)
+    ]
+    if not target_chapters:
+        available_chs = ", ".join(c.chapter_id for c in book_structure.chapters)
+        raise ValueError(f"No chapters matched filter {chapter_filter} (available: {available_chs}).")
+
+    sem = asyncio.Semaphore(max(1, config.pipeline.chapter_concurrency))
+
+    async def _extract_one_chapter(ch: ChapterInfo, extra_hint: str = "") -> ChapterKnowledge:
+        ch_file = chapters_dir / f"{ch.chapter_id}_knowledge.json"
+        task_key = f"A2_extract_{ch.chapter_id}"
+        ch_hash = compute_inputs_hash(
+            [parsed_json_path, structure_path],
+            {"chapter_id": ch.chapter_id, "hint": extra_hint},
+        )
+        existing_step = status.steps.get(task_key)
+        if not force and not extra_hint and existing_step and existing_step.can_skip(ch_hash):
+            return ChapterKnowledge.model_validate_json(ch_file.read_text(encoding="utf-8"))
+
+        async with sem:
+            rec = mark_step_running(status.steps, task_key, [parsed_json_path, structure_path], ch_hash)
+            status.save(project_dir)
+            pages_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
+            u_prompt = (
+                f"章节编号：{ch.chapter_id}\n"
+                f"章节标题：{ch.title}\n"
+                f"PDF 页码范围：{ch.start_pdf_page} ~ {ch.end_pdf_page}\n"
+                f"{extra_hint}\n\n"
+                f"章节完整原文：\n{pages_text}"
+            )
+            ck = await llm.complete_structured(
+                role="book_analyst",
+                system_prompt=CHAPTER_KP_SYSTEM,
+                user_prompt=u_prompt,
+                response_model=ChapterKnowledge,
+            )
+            ck.chapter_id = ch.chapter_id
+            ck.start_pdf_page = ch.start_pdf_page
+            ck.end_pdf_page = ch.end_pdf_page
+            for idx, kp in enumerate(ck.knowledge_points, start=1):
+                kp.chapter_id = ch.chapter_id
+                if not kp.knowledge_id.startswith("KP-"):
+                    kp.knowledge_id = f"KP-{ch.chapter_id.replace('-', '')}-{idx:03d}"
+
+            errs = validate_chapter_knowledge(ck)
+            if errs:
+                mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
+                status.save(project_dir)
+                raise GateError(task_key, errs)
+
+            ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
+            mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file])
+            status.save(project_dir)
+            return ck
+
+    # Preserve deterministic chapter order on gather
+    chapter_kps: list[ChapterKnowledge] = list(
+        await asyncio.gather(*[_extract_one_chapter(ch) for ch in target_chapters])
+    )
+
+    # -------------------------------------------------------------------------
+    # A3 + A4 + A5: Curriculum Design + Hard Gate + Independent Audit Repair Loop
+    # -------------------------------------------------------------------------
+    master_path = stage1_dir / "knowledge_master.json"
+    dep_path = stage1_dir / "knowledge_dependency.json"
+    plan_path = stage1_dir / "curriculum_plan.json"
+    outline_path = stage1_dir / "curriculum_outline.md"
+    coverage_path = stage1_dir / "coverage_report.json"
+    audit_path = stage1_dir / "curriculum_audit.json"
+
+    ch_files = [chapters_dir / f"{ch.chapter_id}_knowledge.json" for ch in target_chapters]
+    a3_hash = compute_inputs_hash([structure_path, *ch_files])
+    a3_step = status.steps.get("A3_curriculum_and_audit")
+    if not force and a3_step and a3_step.can_skip(a3_hash):
+        plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        coverage = CoverageReport.model_validate_json(coverage_path.read_text(encoding="utf-8"))
+        audit = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
+        return plan, coverage, audit
+
+    rec_a3 = mark_step_running(status.steps, "A3_curriculum_and_audit", [structure_path, *ch_files], a3_hash)
+    status.save(project_dir)
+
+    repair_feedback = ""
+    max_rounds = max(1, config.pipeline.max_stage1_repair_rounds)
+    last_plan: CurriculumPlan | None = None
+    last_coverage: CoverageReport | None = None
+    last_audit: AuditReport | None = None
+
+    for round_idx in range(1, max_rounds + 1):
+        # Assemble KnowledgeMaster deterministically from extracted chapter KPs
+        all_kps: list[KnowledgePoint] = []
+        seen_kp_ids: set[str] = set()
+        for ck in chapter_kps:
+            errs = validate_chapter_knowledge(ck, seen_kp_ids)
+            if errs:
+                raise GateError("A3_knowledge_merge", errs)
+            for kp in ck.knowledge_points:
+                seen_kp_ids.add(kp.knowledge_id)
+                all_kps.append(kp)
+
+        master = KnowledgeMaster(
+            project_id=status.project_id,
+            total_count=len(all_kps),
+            knowledge_points=all_kps,
+        )
+        master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
+
+        arch_prompt = (
+            f"书籍名称：{book_structure.book_title}\n"
+            f"核心主线：{book_structure.core_thread}\n"
+            f"全书提取知识点主表（共 {master.total_count} 项）：\n"
+            f"{master.model_dump_json(indent=2)}\n"
+        )
+        if repair_feedback:
+            arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
+
+        bundle = await llm.complete_structured(
+            role="curriculum_architect",
+            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+            user_prompt=arch_prompt,
+            response_model=_ArchitectBundle,
+        )
+        dep_graph = bundle.dependency_graph
+        plan = bundle.curriculum_plan
+        coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)
+
+        dep_path.write_text(dep_graph.model_dump_json(indent=2), encoding="utf-8")
+        plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        coverage_path.write_text(coverage.model_dump_json(indent=2), encoding="utf-8")
+        outline_path.write_text(render_curriculum_outline_md(plan, coverage), encoding="utf-8")
+
+        last_plan, last_coverage = plan, coverage
+
+        if gate_errors:
+            repair_feedback = "程序硬闸门未通过：\n- " + "\n- ".join(gate_errors)
+            if round_idx == max_rounds:
+                mark_step_finished(rec_a3, TaskStatus.NEEDS_REVIEW, error_message=repair_feedback)
+                status.unresolved_issues = gate_errors
+                status.current_stage = "stage1_needs_review"
+                status.save(project_dir)
+                raise GateError("A3_curriculum_gate", gate_errors)
+            continue
+
+        # Independent semantic audit (A4)
+        audit_prompt = (
+            f"当前轮次：第 {round_idx} 轮\n"
+            f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
+            f"知识点主表：\n{master.model_dump_json(indent=2)}\n\n"
+            f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+        )
+        audit = await llm.complete_structured(
+            role="curriculum_auditor",
+            system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+            user_prompt=audit_prompt,
+            response_model=AuditReport,
+        )
+        audit.stage = "stage1_curriculum"
+        audit.target_id = status.project_id
+        audit.round_index = round_idx
+        audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+        last_audit = audit
+
+        if audit.is_passed:
+            mark_step_finished(
+                rec_a3,
+                TaskStatus.SUCCESS,
+                [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
+            )
+            status.unresolved_issues = []
+            status.current_stage = "stage1_completed_awaiting_approval"
+            status.save(project_dir)
+            return plan, coverage, audit
+
+        # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
+        blocking = audit.blocking_issues
+        flagged_chapters = {
+            tid for issue in blocking
+            if issue.issue_type in ("missing_knowledge", "source_error")
+            for tid in issue.target_ids if tid.startswith("CH-")
+        }
+        if flagged_chapters and round_idx < max_rounds:
+            hint_msg = "\n".join(f"- {i.issue_id}: {i.description} ({i.recommended_action})" for i in blocking)
+            updated_list: list[ChapterKnowledge] = []
+            for ch, old_ck in zip(target_chapters, chapter_kps, strict=True):
+                if ch.chapter_id in flagged_chapters:
+                    new_ck = await _extract_one_chapter(ch, extra_hint=f"【审核补提要求】\n{hint_msg}")
+                    updated_list.append(new_ck)
+                else:
+                    updated_list.append(old_ck)
+            chapter_kps = updated_list
+
+        repair_feedback = "\n".join(
+            f"- [{i.severity}] {i.issue_type} (targets={i.target_ids}): {i.description} -> 建议：{i.recommended_action}"
+            for i in blocking
+        )
+
+    # Max repair rounds reached with open blocking issues -> pause for human review
+    unresolved = [f"{i.issue_id} ({i.severity}): {i.description}" for i in (last_audit.blocking_issues if last_audit else [])]
+    mark_step_finished(
+        rec_a3,
+        TaskStatus.NEEDS_REVIEW,
+        [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
+        error_message=f"Reached max repair rounds ({max_rounds}) with {len(unresolved)} open blocking issue(s).",
+    )
+    status.unresolved_issues = unresolved
+    status.current_stage = "stage1_needs_review"
+    status.save(project_dir)
+    assert last_plan is not None and last_coverage is not None and last_audit is not None
+    return last_plan, last_coverage, last_audit

@@ -1,0 +1,230 @@
+"""Unit tests for deterministic gates, DAG cycle detection, SVG validation, and zero-drift Timeline/SRT compiler."""
+
+from __future__ import annotations
+
+from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
+from doc2lecture.engine.gates import (
+    compute_and_validate_curriculum,
+    detect_dag_cycles,
+    validate_svg_code,
+)
+from doc2lecture.schemas.common import Importance
+from doc2lecture.schemas.stage1 import (
+    CurriculumChapter,
+    CurriculumModule,
+    CurriculumPlan,
+    KnowledgeDependencyEdge,
+    KnowledgeDependencyGraph,
+    KnowledgeMaster,
+    KnowledgePoint,
+    KnowledgeSource,
+    LessonPlanItem,
+)
+from doc2lecture.schemas.stage3 import (
+    AudioManifest,
+    AudioParagraphItem,
+    ParagraphAlignment,
+    SceneSpec,
+    Storyboard,
+    TransitionSpec,
+    WordAlignment,
+)
+
+
+def test_dag_cycle_detection() -> None:
+    acyclic = KnowledgeDependencyGraph(
+        edges=[
+            KnowledgeDependencyEdge(from_kp_id="KP-1", to_kp_id="KP-2"),
+            KnowledgeDependencyEdge(from_kp_id="KP-2", to_kp_id="KP-3"),
+        ]
+    )
+    assert detect_dag_cycles(acyclic) == []
+
+    cyclic = KnowledgeDependencyGraph(
+        edges=[
+            KnowledgeDependencyEdge(from_kp_id="KP-1", to_kp_id="KP-2"),
+            KnowledgeDependencyEdge(from_kp_id="KP-2", to_kp_id="KP-3"),
+            KnowledgeDependencyEdge(from_kp_id="KP-3", to_kp_id="KP-1"),
+        ]
+    )
+    cycle_nodes = detect_dag_cycles(cyclic)
+    assert set(cycle_nodes) == {"KP-1", "KP-2", "KP-3"}
+
+
+def test_curriculum_coverage_gate_catches_unmapped_core_kp() -> None:
+    master = KnowledgeMaster(
+        project_id="test",
+        total_count=2,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id="KP-CH001-001",
+                name="ReAct Loop",
+                chapter_id="CH-001",
+                description="Thought-Action-Observation",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[1]),
+            ),
+            KnowledgePoint(
+                knowledge_id="KP-CH001-002",
+                name="Tool Schema",
+                chapter_id="CH-001",
+                description="JSON Schema for tools",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[2]),
+            ),
+        ],
+    )
+    plan = CurriculumPlan(
+        course_id="C-01",
+        course_title="Agent Course",
+        source_book="Book",
+        modules=[
+            CurriculumModule(
+                module_id="MOD-001",
+                module_title="Basics",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-001",
+                        chapter_title="Intro",
+                        lessons=[
+                            LessonPlanItem(
+                                lesson_id="L001",
+                                lesson_title="Intro to ReAct",
+                                duration_minutes=10,
+                                knowledge_points=["KP-CH001-001"],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    report, errors = compute_and_validate_curriculum(master, KnowledgeDependencyGraph(), plan)
+    assert report.core.coverage_rate == 0.5
+    assert "KP-CH001-002" in report.core.unmapped_ids
+    assert any("Core knowledge coverage" in e for e in errors)
+
+
+def test_svg_static_validator() -> None:
+    good_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+        '<rect x="0" y="0" width="1920" height="1080" fill="#0F172A"/>'
+        '<text x="100" y="120" fill="#F8FAFC">Agent Architecture</text>'
+        "</svg>"
+    )
+    assert validate_svg_code(good_svg) == []
+
+    bad_external = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">'
+        '<image href="https://example.com/pic.png" x="0" y="0" width="100" height="100"/>'
+        "</svg>"
+    )
+    errs = validate_svg_code(bad_external)
+    assert any("external URL" in e for e in errs)
+
+    bad_viewbox = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"></svg>'
+    assert any("viewBox" in e for e in validate_svg_code(bad_viewbox))
+
+
+def test_timeline_compiler_exact_xfade_invariant_and_partial_alignment() -> None:
+    """Verify exact match with 8021 overlap rules:
+    Scene 1 [0..3300] with fade 300ms -> start=0, duration=3600
+    Scene 2 [3300..8900] with cut 0ms -> start=3300, duration=5600
+    Scene 3 [8900..11900] last scene  -> start=8900, duration=3000
+    Effective duration = 3600 + 5600 - 300 + 3000 = 11900ms (0ms drift).
+    """
+    audio = AudioManifest(
+        lesson_id="L001",
+        total_duration_ms=11900,
+        paragraphs=[
+            AudioParagraphItem(paragraph_id="P-001", start_ms=0, end_ms=3050, duration_ms=3050, gap_after_ms=250),
+            AudioParagraphItem(paragraph_id="P-002", start_ms=3300, end_ms=8650, duration_ms=5350, gap_after_ms=250),
+            AudioParagraphItem(paragraph_id="P-003", start_ms=8900, end_ms=11900, duration_ms=3000, gap_after_ms=0),
+        ],
+    )
+    storyboard = Storyboard(
+        lesson_id="L001",
+        mode="fast",
+        total_audio_ms=11900,
+        scenes=[
+            SceneSpec(
+                scene_id="SCENE-001",
+                sequence=1,
+                paragraph_ids=["P-001"],
+                knowledge_ids=["KP-CH001-001"],
+                narration="大家好，欢迎来到第一节课。",
+                audio_start_ms=0,
+                audio_end_ms=3300,
+                visual_purpose="开场",
+                visual_description="标题卡片",
+                composition="居中",
+                asset_ids=["ASSET-001"],
+                transition_out=TransitionSpec(type="fade", duration_ms=300),
+            ),
+            SceneSpec(
+                scene_id="SCENE-002",
+                sequence=2,
+                paragraph_ids=["P-002"],
+                knowledge_ids=["KP-CH001-001"],
+                narration="首先我们来看智能体的感知与推理循环，它决定了工具调用的时机。",
+                audio_start_ms=3300,
+                audio_end_ms=8900,
+                visual_purpose="机制讲解",
+                visual_description="循环流程图",
+                composition="左右布局",
+                asset_ids=["ASSET-002"],
+                transition_out=TransitionSpec(type="cut", duration_ms=0),
+            ),
+            SceneSpec(
+                scene_id="SCENE-003",
+                sequence=3,
+                paragraph_ids=["P-003"],
+                knowledge_ids=["KP-CH001-001"],
+                narration="下一节我们将深入代码实现。",
+                audio_start_ms=8900,
+                audio_end_ms=11900,
+                visual_purpose="总结预告",
+                visual_description="总结卡片",
+                composition="居中",
+                asset_ids=["ASSET-003"],
+                transition_out=TransitionSpec(type="cut", duration_ms=0),
+            ),
+        ],
+    )
+    alignments = {
+        "P-002": ParagraphAlignment(
+            paragraph_id="P-002",
+            alignment_status="PARTIAL",
+            words=[
+                WordAlignment(word="首先", start_ms=3300, end_ms=3700, aligned=True),
+                WordAlignment(word="智能体", start_ms=4200, end_ms=4800, aligned=True),
+                WordAlignment(word="循环", start_ms=0, end_ms=0, aligned=False),
+                WordAlignment(word="时机", start_ms=8100, end_ms=8600, aligned=True),
+            ],
+        )
+    }
+    narration_map = {
+        "P-001": "大家好，欢迎来到第一节课。",
+        "P-002": "首先我们来看智能体的感知与推理循环，它决定了工具调用的时机。",
+        "P-003": "下一节我们将深入代码实现。",
+    }
+
+    timeline, subs, srt_text, val = compile_timeline_and_srt(
+        storyboard=storyboard,
+        audio_manifest=audio,
+        alignments=alignments,
+        narration_by_pid=narration_map,
+    )
+
+    assert val.is_valid, val.errors
+    assert val.drift_ms == 0
+    assert [(s.scene_id, s.start_ms, s.duration_ms) for s in timeline.scenes] == [
+        ("SCENE-001", 0, 3600),
+        ("SCENE-002", 3300, 5600),
+        ("SCENE-003", 8900, 3000),
+    ]
+    assert len(subs) >= 3
+    assert "00:00:00,000 -->" in srt_text
+    # Monotonic non-overlapping SRT entries
+    for i in range(len(subs) - 1):
+        assert subs[i].end_ms <= subs[i + 1].start_ms

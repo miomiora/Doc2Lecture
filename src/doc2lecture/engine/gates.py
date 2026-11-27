@@ -1,0 +1,287 @@
+"""Hard programmatic gate validators (existence, schema invariants, DAG acyclicity, coverage, SVG safety)."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from collections import defaultdict, deque
+
+from doc2lecture.schemas.common import Importance
+from doc2lecture.schemas.stage1 import (
+    BookStructure,
+    ChapterKnowledge,
+    CoverageReport,
+    CoverageTierStat,
+    CurriculumPlan,
+    KnowledgeDependencyGraph,
+    KnowledgeMaster,
+)
+from doc2lecture.schemas.stage2 import LessonScript, LessonSpec
+from doc2lecture.schemas.stage3 import AssetManifest, Storyboard
+
+
+class GateError(RuntimeError):
+    """Raised when a deterministic stage gate fails."""
+
+    def __init__(self, gate_name: str, errors: list[str]) -> None:
+        self.gate_name = gate_name
+        self.errors = errors
+        joined = "; ".join(errors)
+        super().__init__(f"[{gate_name}] Gate failed ({len(errors)} error(s)): {joined}")
+
+
+def validate_book_structure(structure: BookStructure, total_pdf_pages: int) -> list[str]:
+    errors: list[str] = []
+    if not structure.chapters:
+        errors.append("book_structure.chapters must not be empty.")
+    seen_ids: set[str] = set()
+    for ch in structure.chapters:
+        if ch.chapter_id in seen_ids:
+            errors.append(f"Duplicate chapter_id: {ch.chapter_id}")
+        seen_ids.add(ch.chapter_id)
+        if ch.start_pdf_page < 1 or ch.end_pdf_page < ch.start_pdf_page or ch.end_pdf_page > total_pdf_pages:
+            errors.append(
+                f"Invalid page range for {ch.chapter_id}: [{ch.start_pdf_page}, {ch.end_pdf_page}] (PDF has {total_pdf_pages} pages)."
+            )
+    return errors
+
+
+def validate_chapter_knowledge(
+    chapter_kp: ChapterKnowledge,
+    existing_kp_ids: set[str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if not chapter_kp.knowledge_points and not chapter_kp.empty_reason.strip():
+        errors.append(f"Chapter {chapter_kp.chapter_id} has 0 knowledge points without empty_reason.")
+    local_ids: set[str] = set()
+    for kp in chapter_kp.knowledge_points:
+        if kp.knowledge_id in local_ids:
+            errors.append(f"Duplicate KP ID inside {chapter_kp.chapter_id}: {kp.knowledge_id}")
+        if existing_kp_ids and kp.knowledge_id in existing_kp_ids:
+            errors.append(f"Globally duplicate KP ID: {kp.knowledge_id}")
+        local_ids.add(kp.knowledge_id)
+        if kp.importance in (Importance.CORE, Importance.IMPORTANT) and not kp.source.pdf_pages:
+            errors.append(f"{kp.knowledge_id} ({kp.importance}) is missing source.pdf_pages.")
+    return errors
+
+
+def detect_dag_cycles(dep_graph: KnowledgeDependencyGraph) -> list[str]:
+    adj: dict[str, set[str]] = defaultdict(set)
+    in_deg: dict[str, int] = defaultdict(int)
+    nodes: set[str] = set()
+    for edge in dep_graph.edges:
+        if edge.from_kp_id == edge.to_kp_id:
+            return [edge.from_kp_id]
+        nodes.add(edge.from_kp_id)
+        nodes.add(edge.to_kp_id)
+        if edge.to_kp_id not in adj[edge.from_kp_id]:
+            adj[edge.from_kp_id].add(edge.to_kp_id)
+            in_deg[edge.to_kp_id] += 1
+            in_deg.setdefault(edge.from_kp_id, 0)
+
+    queue = deque([n for n in nodes if in_deg[n] == 0])
+    visited = 0
+    while queue:
+        curr = queue.popleft()
+        visited += 1
+        for nxt in adj[curr]:
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                queue.append(nxt)
+
+    if visited == len(nodes):
+        return []
+    return sorted([n for n in nodes if in_deg[n] > 0])
+
+
+def compute_and_validate_curriculum(
+    master: KnowledgeMaster,
+    dep_graph: KnowledgeDependencyGraph,
+    plan: CurriculumPlan,
+) -> tuple[CoverageReport, list[str]]:
+    errors: list[str] = []
+    kp_map = {kp.knowledge_id: kp for kp in master.knowledge_points}
+    if len(kp_map) != len(master.knowledge_points):
+        errors.append("Duplicate knowledge_id detected in knowledge_master.json.")
+
+    cycle_nodes = detect_dag_cycles(dep_graph)
+    if cycle_nodes:
+        errors.append(f"Knowledge dependency graph contains cycle(s) involving: {', '.join(cycle_nodes[:8])}")
+
+    mapped_kps: set[str] = set()
+    seen_lesson_ids: set[str] = set()
+    lessons = plan.iter_lessons()
+    if not lessons:
+        errors.append("CurriculumPlan contains 0 lessons.")
+
+    for _, _, lesson in lessons:
+        if lesson.lesson_id in seen_lesson_ids:
+            errors.append(f"Duplicate lesson_id: {lesson.lesson_id}")
+        seen_lesson_ids.add(lesson.lesson_id)
+        if lesson.duration_minutes <= 0:
+            errors.append(f"Lesson {lesson.lesson_id} has non-positive duration_minutes={lesson.duration_minutes}.")
+        if not lesson.knowledge_points:
+            errors.append(f"Lesson {lesson.lesson_id} has 0 knowledge_points.")
+        for kp_id in lesson.knowledge_points:
+            if kp_id not in kp_map:
+                errors.append(f"Lesson {lesson.lesson_id} references unknown KP {kp_id}.")
+            else:
+                mapped_kps.add(kp_id)
+
+    def _stat_for(tier: Importance | None) -> CoverageTierStat:
+        pool = [
+            kp.knowledge_id
+            for kp in master.knowledge_points
+            if (tier is None or kp.importance == tier)
+        ]
+        if not pool:
+            return CoverageTierStat(total=0, mapped=0, unmapped_ids=[], coverage_rate=1.0)
+        unmapped = [kid for kid in pool if kid not in mapped_kps]
+        mapped_cnt = len(pool) - len(unmapped)
+        return CoverageTierStat(
+            total=len(pool),
+            mapped=mapped_cnt,
+            unmapped_ids=unmapped,
+            coverage_rate=round(mapped_cnt / len(pool), 4),
+        )
+
+    report = CoverageReport(
+        core=_stat_for(Importance.CORE),
+        important=_stat_for(Importance.IMPORTANT),
+        supplementary=_stat_for(Importance.SUPPLEMENTARY),
+        overall=_stat_for(None),
+        dag_is_acyclic=(len(cycle_nodes) == 0),
+        cycle_nodes=cycle_nodes,
+    )
+
+    if report.core.unmapped_ids:
+        errors.append(
+            f"Core knowledge coverage is {report.core.coverage_rate * 100:.1f}% (<100%); unmapped: {', '.join(report.core.unmapped_ids)}"
+        )
+    return report, errors
+
+
+def validate_lesson_script(spec: LessonSpec, script: LessonScript) -> list[str]:
+    errors: list[str] = []
+    if not script.paragraphs:
+        errors.append("Script has 0 paragraphs.")
+        return errors
+
+    seen_pids: set[str] = set()
+    covered_kps: set[str] = set()
+    allowed_kps = set(spec.knowledge_points) | set(spec.prerequisites)
+
+    for idx, p in enumerate(script.paragraphs, start=1):
+        expected_pid = f"P-{idx:03d}"
+        if p.paragraph_id in seen_pids:
+            errors.append(f"Duplicate paragraph_id: {p.paragraph_id}")
+        seen_pids.add(p.paragraph_id)
+        if not re.match(r"^P-\d{3}$", p.paragraph_id):
+            errors.append(f"Invalid paragraph_id format '{p.paragraph_id}' (expected e.g. '{expected_pid}').")
+        if not p.narration.strip():
+            errors.append(f"Paragraph {p.paragraph_id} has empty narration.")
+        for kid in p.related_knowledge_ids:
+            if kid not in allowed_kps:
+                errors.append(f"Paragraph {p.paragraph_id} references unexpected KP '{kid}'.")
+            covered_kps.add(kid)
+
+    missing_target_kps = [kid for kid in spec.knowledge_points if kid not in covered_kps]
+    if missing_target_kps:
+        errors.append(f"Script failed to cover required lesson KPs: {', '.join(missing_target_kps)}")
+
+    return errors
+
+
+def validate_storyboard_and_assets(
+    script: LessonScript,
+    storyboard: Storyboard,
+    manifest: AssetManifest,
+) -> list[str]:
+    errors: list[str] = []
+    if not storyboard.scenes:
+        errors.append("Storyboard contains 0 scenes.")
+        return errors
+
+    seen_sids: set[str] = set()
+    covered_pids: list[str] = []
+    referenced_assets: set[str] = set()
+
+    for idx, sc in enumerate(storyboard.scenes, start=1):
+        if sc.scene_id in seen_sids:
+            errors.append(f"Duplicate scene_id: {sc.scene_id}")
+        seen_sids.add(sc.scene_id)
+        if sc.sequence != idx:
+            errors.append(f"Scene {sc.scene_id} sequence={sc.sequence} is not contiguous (expected {idx}).")
+        if sc.audio_end_ms <= sc.audio_start_ms:
+            errors.append(
+                f"Scene {sc.scene_id} has invalid audio span [{sc.audio_start_ms}, {sc.audio_end_ms}]."
+            )
+        if idx == 1 and sc.audio_start_ms != 0:
+            errors.append(f"First scene {sc.scene_id} must start at audio_start_ms=0 (got {sc.audio_start_ms}).")
+        if idx > 1:
+            prev_end = storyboard.scenes[idx - 2].audio_end_ms
+            if sc.audio_start_ms != prev_end:
+                errors.append(
+                    f"Audio gap/overlap between scenes #{idx - 1} (end={prev_end}) and #{idx} (start={sc.audio_start_ms})."
+                )
+        if not sc.asset_ids:
+            errors.append(f"Scene {sc.scene_id} has no asset_ids.")
+        referenced_assets.update(sc.asset_ids)
+        covered_pids.extend(sc.paragraph_ids)
+
+    expected_pids = {p.paragraph_id for p in script.paragraphs}
+    missing_pids = expected_pids - set(covered_pids)
+    if missing_pids:
+        errors.append(f"Storyboard missed script paragraphs: {', '.join(sorted(missing_pids))}")
+
+    defined_assets = {a.asset_id: a for a in manifest.assets}
+    if len(defined_assets) != len(manifest.assets):
+        errors.append("Duplicate asset_id in asset_manifest.json.")
+
+    undefined = referenced_assets - set(defined_assets.keys())
+    if undefined:
+        errors.append(f"Storyboard references undefined assets: {', '.join(sorted(undefined))}")
+
+    orphan = set(defined_assets.keys()) - referenced_assets
+    if orphan:
+        errors.append(f"AssetManifest contains orphan assets unused by any scene: {', '.join(sorted(orphan))}")
+
+    for asset in manifest.assets:
+        if asset.asset_type == "remotion_motion" and asset.duration_ms > 60_000:
+            errors.append(
+                f"Asset {asset.asset_id} (remotion_motion) duration {asset.duration_ms}ms exceeds 8024 60s hard limit."
+            )
+
+    return errors
+
+
+_EXTERNAL_URL_RE = re.compile(r"(https?://|//cdn\.|@import\s+url\()", re.IGNORECASE)
+
+
+def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height: int = 1080) -> list[str]:
+    """Static validation before sending SVG to 8023 /render/svg."""
+    errors: list[str] = []
+    cleaned = svg_text.strip()
+    if not cleaned:
+        return ["SVG content is empty."]
+
+    # Strip accidental XML namespaces check on external urls while allowing standard w3.org xmlns
+    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    if _EXTERNAL_URL_RE.search(scrubbed):
+        errors.append("SVG contains forbidden external URL/resource reference (must be 100% self-contained offline).")
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        return [f"Malformed SVG XML: {exc}"]
+
+    tag = root.tag.split("}")[-1].lower()
+    if tag != "svg":
+        errors.append(f"Root XML element must be <svg>, got <{tag}>.")
+
+    view_box = root.attrib.get("viewBox", "").strip()
+    expected_vb = f"0 0 {expected_width} {expected_height}"
+    if view_box != expected_vb:
+        errors.append(f"SVG viewBox must be '{expected_vb}', got '{view_box or 'MISSING'}'.")
+
+    return errors

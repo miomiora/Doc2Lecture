@@ -1,0 +1,60 @@
+llm:
+  base_url: "https://api.openai.com/v1"
+  api_key_env: "D2L_LLM_API_KEY"
+  default_model: "gpt-4o"
+  role_models:
+    book_analyst: null
+    curriculum_architect: null
+    curriculum_auditor: null
+    script_writer: null
+    script_auditor: null
+    storyboard_designer: null
+    visual_coder: null
+    visual_qa: null
+  temperature: 0.2
+  max_tokens: 8192
+  timeout_seconds: 180
+  max_retries: 2
+  # structured_mode: auto | json_object | prompt_only
+  structured_mode: "auto"
+
+pipeline:
+  chapter_concurrency: 3
+  asset_concurrency: 3
+  max_stage1_repair_rounds: 3
+  max_stage2_repair_rounds: 3
+  max_stage4_asset_repair_rounds: 2
+  # 分镜模式开关：fast (静态/SVG 确定性派生+绘制) | pro (预留 HTML renderAt + 8024 Remotion 动效口子)
+  storyboard_mode: "fast"
+  enable_vision_qa: false
+  default_transition_type: "fade"
+  default_transition_ms: 300
+
+tts:
+  voice_id: "teacher_01"
+  gap_ms: 250
+  reuse_raw: true
+
+video:
+  profile: "1080p30"
+  width: 1920
+  height: 1080
+  fps: 30
+  codec: "h264"
+  subtitle_mode: "burn"   # burn | soft
+  max_subtitle_chars_per_line: 24
+
+media_services:
+  hub_url: "http://127.0.0.1:8900"
+  auto_start_via_hub: true
+  audio_url: "http://127.0.0.1:8020"
+  video_url: "http://127.0.0.1:8021"
+  qa_url: "http://127.0.0.1:8022"
+  render_url: "http://127.0.0.1:8023"
+  motion_url: "http://127.0.0.1:8024"
+  # 本地音视频工具链的数据根目录（按实际机器路径配置）
+  audio_data_root: "C:/WorkSpace/audio-processing/data"
+  visual_render_root: "C:/WorkSpace/visual-render"
+  video_production_data_root: "C:/WorkSpace/video-production/data"
+  media_qa_data_root: "C:/WorkSpace/media-qa/data"
+  motion_render_root: "C:/WorkSpace/motion-render"

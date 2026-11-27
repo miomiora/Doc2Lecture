@@ -1,0 +1,14 @@
+{
+  "dictionary_version": "1.0",
+  "terms": {
+    "Agent": "Agent",
+    "ReAct": "Re-Act",
+    "RAG": "R-A-G",
+    "MCP": "M-C-P",
+    "LLM": "L-L-M",
+    "API": "A-P-I",
+    "JSON": "JSON",
+    "SQL": "S-Q-L",
+    "DAG": "D-A-G"
+  }
+}
