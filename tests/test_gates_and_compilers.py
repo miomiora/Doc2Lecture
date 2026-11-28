@@ -262,7 +262,7 @@ def test_pro_html_and_remotion_static_validators() -> None:
 
     good_html = (
         "<!DOCTYPE html><html><body><div id='a'></div>"
-        "<script>window.renderAt = function(t) { document.getElementById('a').textContent = t; };</script>"
+        "<script>const NS='http://www.w3.org/2000/svg'; window.renderAt = function(t) { document.getElementById('a').textContent = t; };</script>"
         "</body></html>"
     )
     assert validate_html_anim_code(good_html) == []

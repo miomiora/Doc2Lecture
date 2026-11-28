@@ -267,6 +267,7 @@ def validate_storyboard_and_assets(
     return errors
 
 
+_W3C_NS_RE = re.compile(r"https?://www\.w3\.org/\d{4}/[a-zA-Z0-9/_-]+", re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r"(https?://|//cdn\.|@import\s+url\()", re.IGNORECASE)
 
 
@@ -277,8 +278,8 @@ def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height
     if not cleaned:
         return ["SVG content is empty."]
 
-    # Strip accidental XML namespaces check on external urls while allowing standard w3.org xmlns
-    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    # Allow standard W3C XML/SVG namespace URIs while blocking external URLs
+    scrubbed = _W3C_NS_RE.sub("", cleaned)
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("SVG contains forbidden external URL/resource reference (must be 100% self-contained offline).")
 
@@ -306,7 +307,7 @@ def validate_html_anim_code(html_text: str) -> list[str]:
     if not cleaned:
         return ["HTML animation content is empty."]
 
-    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    scrubbed = _W3C_NS_RE.sub("", cleaned)
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("HTML contains forbidden external URL/resource reference (must be 100% self-contained offline).")
 
@@ -330,7 +331,7 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
     if not cleaned:
         return ["Remotion TSX content is empty."]
 
-    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    scrubbed = _W3C_NS_RE.sub("", cleaned)
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("Remotion TSX contains forbidden external URL/resource reference (must be self-contained offline).")
 
