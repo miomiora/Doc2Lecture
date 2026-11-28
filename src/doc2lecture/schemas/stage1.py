@@ -79,7 +79,7 @@ class KnowledgeSource(BaseModel):
 
 
 class TeachingRequirements(BaseModel):
-    recommended_duration: int = 8
+    recommended_duration: int = 4
     visualization: list[str] = Field(default_factory=list)
     examples: list[str] = Field(default_factory=list)
     must_explain: list[str] = Field(default_factory=list)

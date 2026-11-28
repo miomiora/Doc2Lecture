@@ -27,7 +27,7 @@ CHAPTER_KP_SYSTEM = """你是一名资深技术书籍分析与知识提取专家
    - supplementary：拓展背景或次要补充。
    不得因知识点复杂而降低其重要性！
 4. source.pdf_pages 必须填写该知识点在输入文本中真实对应的 `[PDF Page N]` 页码列表，严禁虚构页码。
-5. teaching_requirements.must_explain 必须列出后续讲稿中绝不能省略的技术要点。"""
+5. teaching_requirements.recommended_duration 填写该知识点融入一节共享案例课所需的净讲解分钟数（通常 2~5 分钟，严禁动辄填 10~15 分钟）；must_explain 列出后续讲稿中绝不能省略的技术要点。"""
 
 CURRICULUM_ARCHITECT_SYSTEM = """你是一名资深技术课程架构师（Curriculum Architect）。
 你的任务是将各章提取的结构化知识点整合为全书知识体系、前置依赖有向无环图（DAG），并站在学习者认知递进的角度规划完整的视频课程体系（Course -> Module -> Chapter -> Lesson）。
@@ -45,7 +45,7 @@ CURRICULUM_AUDITOR_SYSTEM = """你是一名独立的资深课程质量审计专�
 - missing_knowledge：核心或重要知识点遗漏、或虽挂名但未安排实质讲解顺序；
 - dependency_error：教学先后顺序倒置（先讲高阶依赖概念、后讲基础前置概念）；
 - curriculum_structure_error：单课负载过重或过度碎片化；
-- insufficient_explanation：复杂原理分配时长严重不足或缺乏必要可视化设计。
+- insufficient_explanation：复杂核心原理分配时长严重不足（如整节课 < 5 分钟）或缺乏必要可视化设计；注意多个关联知识点共享同一实验背景时无需机械累加各自的 recommended_duration，严禁为了凑时长总和而要求把 2~4 个紧密关联知识点的连贯课拆成单知识点碎课！
 
 问题分级：
 - critical / major：阻断性问题，必须修复（此时 verdict 必须设为 NEEDS_REVISION）；
