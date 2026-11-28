@@ -141,7 +141,7 @@ class MediaServiceGateway:
             },
         }
         base = self.config.audio_url.rstrip("/")
-        async with self._client(timeout=1200.0) as client:
+        async with self._client(timeout=3600.0) as client:
             resp = await client.post(f"{base}/audio/pipeline", json=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"8020 /audio/pipeline failed ({resp.status_code}): {resp.text}")
