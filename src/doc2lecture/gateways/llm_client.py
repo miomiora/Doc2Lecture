@@ -42,6 +42,14 @@ def extract_code_payload(raw_text: str, expected_tag: str | None = None) -> str:
         end = cleaned.lower().rfind("</svg>")
         if start >= 0 and end > start:
             return cleaned[start : end + 6].strip()
+    if expected_tag == "html":
+        lower = cleaned.lower()
+        start = lower.find("<!doctype")
+        if start < 0:
+            start = lower.find("<html")
+        end = lower.rfind("</html>")
+        if start >= 0 and end > start:
+            return cleaned[start : end + 7].strip()
     fence_match = _CODE_FENCE_RE.search(cleaned)
     if fence_match:
         return fence_match.group(1).strip()

@@ -32,7 +32,7 @@ def _normalize_model_id(raw_model: str, base_url: str) -> str:
         low = m.lower()
         if "flash" in low and low != "deepseek-flash":
             return "deepseek-flash"
-        if "v4-pro" in low and low != "deepseek-v4-pro":
+        if ("v4-pro" in low or "v4 pro" in low or "v4_pro" in low) and low != "deepseek-v4-pro":
             return "deepseek-v4-pro"
     return m
 
@@ -80,6 +80,7 @@ class PipelineConfig(BaseModel):
     default_transition_type: Literal["cut", "fade"] = "fade"
     default_transition_ms: int = 300
     max_scene_seconds_fast: float = 24.0
+    max_scene_seconds_pro: float = 54.0
 
 
 class TTSConfig(BaseModel):

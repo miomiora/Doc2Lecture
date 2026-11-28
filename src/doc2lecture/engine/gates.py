@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
@@ -158,6 +159,16 @@ def compute_and_validate_curriculum(
         errors.append(
             f"Core knowledge coverage is {report.core.coverage_rate * 100:.1f}% (<100%); unmapped: {', '.join(report.core.unmapped_ids)}"
         )
+
+    distinct_pages = {pg for kp in master.knowledge_points for pg in kp.source.pdf_pages if pg > 0}
+    if len(lessons) >= 4 and distinct_pages:
+        max_reasonable_lessons = max(3, math.ceil(len(distinct_pages) * 0.8))
+        if len(lessons) > max_reasonable_lessons:
+            errors.append(
+                f"Curriculum over-fragmented: planned {len(lessons)} lessons across only {len(distinct_pages)} PDF pages "
+                f"(max allowed: {max_reasonable_lessons}). Merge closely related knowledge points into cohesive 6-15 min lessons."
+            )
+
     return report, errors
 
 
@@ -283,5 +294,55 @@ def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height
     expected_vb = f"0 0 {expected_width} {expected_height}"
     if view_box != expected_vb:
         errors.append(f"SVG viewBox must be '{expected_vb}', got '{view_box or 'MISSING'}'.")
+
+    return errors
+
+
+def validate_html_anim_code(html_text: str) -> list[str]:
+    """Static validation before sending deterministic HTML animation to 8023 /render/frames."""
+    errors: list[str] = []
+    cleaned = html_text.strip()
+    if not cleaned:
+        return ["HTML animation content is empty."]
+
+    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    if _EXTERNAL_URL_RE.search(scrubbed):
+        errors.append("HTML contains forbidden external URL/resource reference (must be 100% self-contained offline).")
+
+    lower = cleaned.lower()
+    if "<html" not in lower or "<body" not in lower:
+        errors.append("HTML animation must be a complete document containing <html> and <body>.")
+
+    if not re.search(r"window\.renderAt\s*=", cleaned) and not re.search(r"function\s+renderAt\s*\(", cleaned):
+        errors.append("HTML animation must define deterministic `window.renderAt = function(seconds) { ... }`.")
+
+    if "math.random(" in lower:
+        errors.append("HTML animation must not call Math.random() (frame rendering must be 100% deterministic).")
+
+    return errors
+
+
+def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
+    """Static validation before staging a Remotion scene-0.tsx to 8024."""
+    errors: list[str] = []
+    cleaned = tsx_text.strip()
+    if not cleaned:
+        return ["Remotion TSX content is empty."]
+
+    scrubbed = re.sub(r'xmlns(?::\w+)?="http://www\.w3\.org/[^"]*"', "", cleaned)
+    if _EXTERNAL_URL_RE.search(scrubbed):
+        errors.append("Remotion TSX contains forbidden external URL/resource reference (must be self-contained offline).")
+
+    if "export default" not in cleaned:
+        errors.append("Remotion scene must contain `export default function Scene...`.")
+
+    if "from 'remotion'" not in cleaned and 'from "remotion"' not in cleaned:
+        errors.append("Remotion scene must import primitives from 'remotion'.")
+
+    if "useCurrentFrame" not in cleaned:
+        errors.append("Remotion scene must call `useCurrentFrame()` for frame-driven motion.")
+
+    if "Math.random(" in cleaned:
+        errors.append("Remotion scene must not call Math.random() (parallel frame rendering must be deterministic).")
 
     return errors

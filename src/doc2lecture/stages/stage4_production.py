@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import shutil
 from pathlib import Path
 from typing import Any
 
-from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
+from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
 from doc2lecture.config import AppConfig, get_repo_root
-from doc2lecture.engine.gates import GateError, validate_svg_code
+from doc2lecture.engine.gates import (
+    GateError,
+    validate_html_anim_code,
+    validate_remotion_tsx_code,
+    validate_svg_code,
+)
 from doc2lecture.engine.state import (
     LessonStatus,
     TaskStatus,
@@ -20,7 +27,12 @@ from doc2lecture.engine.state import (
 )
 from doc2lecture.gateways.llm_client import LLMGatewayProtocol
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
-from doc2lecture.prompts import SVG_VISUAL_CODER_SYSTEM, VISION_QA_SYSTEM
+from doc2lecture.prompts import (
+    HTML_ANIM_CODER_SYSTEM,
+    REMOTION_TSX_CODER_SYSTEM,
+    SVG_VISUAL_CODER_SYSTEM,
+    VISION_QA_SYSTEM,
+)
 from doc2lecture.schemas.common import AuditReport
 from doc2lecture.schemas.stage2 import LessonScript, LessonSpec, RelatedKnowledgePack
 from doc2lecture.schemas.stage3 import (
@@ -28,6 +40,7 @@ from doc2lecture.schemas.stage3 import (
     AssetSpec,
     AudioManifest,
     ParagraphAlignment,
+    SceneSpec,
     Storyboard,
 )
 from doc2lecture.schemas.stage4 import (
@@ -37,106 +50,335 @@ from doc2lecture.schemas.stage4 import (
 )
 
 
+def _format_scene_timing_cues(
+    scene: SceneSpec | None,
+    audio_manifest: AudioManifest,
+    alignments: dict[str, ParagraphAlignment],
+) -> str:
+    """Build exact clause-level relative-second timing beats from forced alignment so visuals never lag speech."""
+    if scene is None:
+        return ""
+    s_start = scene.audio_start_ms
+    s_end = scene.audio_end_ms
+    para_by_id = {p.paragraph_id: p for p in audio_manifest.paragraphs}
+
+    clause_lines: list[str] = []
+    for pid in scene.paragraph_ids:
+        ap = para_by_id.get(pid)
+        if not ap:
+            continue
+        spans = align_paragraph_subtitles(
+            ap,
+            ap.narration or scene.narration,
+            alignments.get(pid),
+            max_chars_per_line=26,
+        )
+        for c_start, c_end, c_txt in spans:
+            ov_s = max(s_start, c_start)
+            ov_e = min(s_end, c_end)
+            if ov_e - ov_s >= 120:
+                rel_s = max(0.0, (ov_s - s_start) / 1000.0)
+                rel_e = max(rel_s + 0.1, (ov_e - s_start) / 1000.0)
+                trigger_s = max(0.0, rel_s - 0.15)
+                clause_lines.append(
+                    f"- 语音 [{rel_s:.2f}s ~ {rel_e:.2f}s]（建议视觉提前触发 t={trigger_s:.2f}s）：「{c_txt}」"
+                )
+    return "\n".join(clause_lines)
+
+
 async def _produce_single_asset(
     lesson_id: str,
     asset: AssetSpec,
+    scene: SceneSpec | None,
+    timing_cues: str,
     kp_lookup: dict[str, Any],
     style_guide: dict[str, Any],
     project_assets_dir: Path,
     max_repair_rounds: int,
+    fps: int,
     llm: LLMGatewayProtocol,
     media: MediaServiceGateway,
     force: bool = False,
 ) -> ProducedAsset:
     """Isolated single-asset context: generate code -> static safety gate -> 8023/8024 render -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
-    svg_file = project_assets_dir / f"{asset.asset_id}.svg"
-    png_file = project_assets_dir / f"{asset.asset_id}.png"
-
-    if not force and asset.asset_type == "svg" and svg_file.exists() and png_file.exists() and png_file.stat().st_size > 0:
-        # Ensure staged copy also exists in 8021 assets dir
-        vp_png = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
-        if vp_png.exists():
-            return ProducedAsset(
-                asset_id=asset.asset_id,
-                scene_ids=asset.scene_ids,
-                asset_type="svg",
-                source_code_path=str(svg_file),
-                rendered_path=str(png_file),
-                staged_timeline_source_type="image",
-                staged_timeline_rel_path=f"assets/{asset.asset_id}.png",
-                width=asset.width,
-                height=asset.height,
-                duration_ms=asset.duration_ms,
-                render_status="SUCCESS",
-            )
-
-    if asset.asset_type != "svg":
-        raise NotImplementedError(
-            f"Asset '{asset.asset_id}' requests Pro asset_type='{asset.asset_type}'. "
-            "MediaServiceGateway.render_html_frames / render_remotion_motion interfaces are ready for Pro mode."
-        )
-
     related_kps = [kp_lookup[kid] for kid in asset.knowledge_ids if kid in kp_lookup]
-    error_feedback = ""
+    narration_block = f"对应镜头口播原文：\n{scene.narration}\n" if scene else ""
+    cues_block = f"口播关键时间锚点（相对本镜头起点秒数）：\n{timing_cues}\n" if timing_cues else ""
 
-    for attempt in range(max_repair_rounds + 1):
-        prompt = (
-            f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
-            f"当前待制作视觉资产规格（AssetSpec）：\n{asset.model_dump_json(indent=2)}\n\n"
-            f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
-        )
-        if error_feedback:
-            prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
+    # -------------------------------------------------------------------------
+    # Branch A: Static SVG -> 8023 /render/svg -> PNG
+    # -------------------------------------------------------------------------
+    if asset.asset_type == "svg":
+        svg_file = project_assets_dir / f"{asset.asset_id}.svg"
+        png_file = project_assets_dir / f"{asset.asset_id}.png"
 
-        svg_code = await llm.complete_code(
-            role="visual_coder",
-            system_prompt=SVG_VISUAL_CODER_SYSTEM,
-            user_prompt=prompt,
-            expected_tag="svg",
-        )
-        static_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
-        if static_errs:
-            error_feedback = "静态 SVG 校验未通过：\n- " + "\n- ".join(static_errs)
-            continue
+        if not force and svg_file.exists() and png_file.exists() and png_file.stat().st_size > 0:
+            vp_png = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
+            if vp_png.exists():
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="svg",
+                    source_code_path=str(svg_file),
+                    rendered_path=str(png_file),
+                    staged_timeline_source_type="image",
+                    staged_timeline_rel_path=f"assets/{asset.asset_id}.png",
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=asset.duration_ms,
+                    render_status="SUCCESS",
+                )
 
-        svg_file.write_text(svg_code, encoding="utf-8")
-        try:
-            rendered_png, timeline_rel = await media.render_svg(
-                lesson_id=lesson_id,
-                asset_id=asset.asset_id,
-                svg_code=svg_code,
-                project_assets_dir=project_assets_dir,
+        error_feedback = ""
+        for attempt in range(max_repair_rounds + 1):
+            prompt = (
+                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"当前待制作视觉资产规格（AssetSpec）：\n{asset.model_dump_json(indent=2)}\n\n"
+                f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
             )
+            if error_feedback:
+                prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
+
+            svg_code = await llm.complete_code(
+                role="visual_coder",
+                system_prompt=SVG_VISUAL_CODER_SYSTEM,
+                user_prompt=prompt,
+                expected_tag="svg",
+            )
+            static_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
+            if static_errs:
+                error_feedback = "静态 SVG 校验未通过：\n- " + "\n- ".join(static_errs)
+                continue
+
+            svg_file.write_text(svg_code, encoding="utf-8")
+            try:
+                rendered_png, timeline_rel = await media.render_svg(
+                    lesson_id=lesson_id,
+                    asset_id=asset.asset_id,
+                    svg_code=svg_code,
+                    project_assets_dir=project_assets_dir,
+                )
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="svg",
+                    source_code_path=str(svg_file),
+                    rendered_path=str(rendered_png),
+                    staged_timeline_source_type="image",
+                    staged_timeline_rel_path=timeline_rel,
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=asset.duration_ms,
+                    render_status="SUCCESS",
+                    repair_attempts=attempt,
+                )
+            except Exception as exc:
+                error_feedback = f"8023 /render/svg 渲染失败：{exc}"
+
+        return ProducedAsset(
+            asset_id=asset.asset_id,
+            scene_ids=asset.scene_ids,
+            asset_type="svg",
+            source_code_path=str(svg_file) if svg_file.exists() else "",
+            width=asset.width,
+            height=asset.height,
+            duration_ms=asset.duration_ms,
+            render_status="FAILED",
+            repair_attempts=max_repair_rounds,
+            error_message=error_feedback,
+        )
+
+    # -------------------------------------------------------------------------
+    # Branch B: Deterministic HTML Animation -> 8023 /render/frames -> PNG sequence
+    # -------------------------------------------------------------------------
+    if asset.asset_type == "html_anim":
+        html_file = project_assets_dir / f"{asset.asset_id}.html"
+        render_ms = max(1000, asset.duration_ms + 150)
+        vr_frames_dir = media.config.resolve_path(media.config.visual_render_root) / "output" / lesson_id / f"{asset.asset_id}_frames"
+        expected_min_frames = max(1, round((asset.duration_ms / 1000.0) * fps))
+
+        if (
+            not force
+            and html_file.exists()
+            and (vr_frames_dir / "frame_00001.png").exists()
+            and (vr_frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
+        ):
             return ProducedAsset(
                 asset_id=asset.asset_id,
                 scene_ids=asset.scene_ids,
-                asset_type="svg",
-                source_code_path=str(svg_file),
-                rendered_path=str(rendered_png),
-                staged_timeline_source_type="image",
-                staged_timeline_rel_path=timeline_rel,
+                asset_type="html_anim",
+                source_code_path=str(html_file),
+                rendered_path=str(vr_frames_dir),
+                staged_timeline_source_type="frames",
+                staged_timeline_rel_path=f"{lesson_id}/{asset.asset_id}_frames/frame_%05d.png",
                 width=asset.width,
                 height=asset.height,
-                duration_ms=asset.duration_ms,
+                duration_ms=render_ms,
                 render_status="SUCCESS",
-                repair_attempts=attempt,
             )
-        except Exception as exc:
-            error_feedback = f"8023 /render/svg 渲染失败：{exc}"
 
-    return ProducedAsset(
-        asset_id=asset.asset_id,
-        scene_ids=asset.scene_ids,
-        asset_type=asset.asset_type,
-        source_code_path=str(svg_file) if svg_file.exists() else "",
-        width=asset.width,
-        height=asset.height,
-        duration_ms=asset.duration_ms,
-        render_status="FAILED",
-        repair_attempts=max_repair_rounds,
-        error_message=error_feedback,
-    )
+        error_feedback = ""
+        dur_s = render_ms / 1000.0
+        for attempt in range(max_repair_rounds + 1):
+            prompt = (
+                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"当前待制作 Pro 动态 HTML 资产规格（总渲染时长 D = {dur_s:.2f}s，fps = {fps}）：\n"
+                f"{asset.model_dump_json(indent=2)}\n\n"
+                f"{narration_block}{cues_block}\n"
+                f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+            )
+            if error_feedback:
+                prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
+
+            html_code = await llm.complete_code(
+                role="visual_coder",
+                system_prompt=HTML_ANIM_CODER_SYSTEM,
+                user_prompt=prompt,
+                expected_tag="html",
+            )
+            static_errs = validate_html_anim_code(html_code)
+            if static_errs:
+                error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
+                continue
+
+            html_file.write_text(html_code, encoding="utf-8")
+            try:
+                frames_dir, frame_pattern = await media.render_html_frames(
+                    lesson_id=lesson_id,
+                    asset_id=asset.asset_id,
+                    html_code=html_code,
+                    duration_ms=render_ms,
+                    fps=fps,
+                    width=asset.width,
+                    height=asset.height,
+                    project_assets_dir=project_assets_dir,
+                )
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="html_anim",
+                    source_code_path=str(html_file),
+                    rendered_path=str(frames_dir),
+                    staged_timeline_source_type="frames",
+                    staged_timeline_rel_path=frame_pattern,
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=render_ms,
+                    render_status="SUCCESS",
+                    repair_attempts=attempt,
+                )
+            except Exception as exc:
+                error_feedback = f"8023 /render/frames 渲染失败：{exc}"
+
+        return ProducedAsset(
+            asset_id=asset.asset_id,
+            scene_ids=asset.scene_ids,
+            asset_type="html_anim",
+            source_code_path=str(html_file) if html_file.exists() else "",
+            width=asset.width,
+            height=asset.height,
+            duration_ms=render_ms,
+            render_status="FAILED",
+            repair_attempts=max_repair_rounds,
+            error_message=error_feedback,
+        )
+
+    # -------------------------------------------------------------------------
+    # Branch C: Remotion Motion Graphics -> 8024 /motion/projects -> render -> QA -> MP4
+    # -------------------------------------------------------------------------
+    if asset.asset_type == "remotion_motion":
+        tsx_file = project_assets_dir / f"{asset.asset_id}.tsx"
+        mp4_file = project_assets_dir / f"{asset.asset_id}.mp4"
+        duration_seconds = max(2, min(60, math.ceil((asset.duration_ms + 250) / 1000.0)))
+        staged_mp4 = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"motion_{asset.asset_id}.mp4"
+
+        if not force and tsx_file.exists() and mp4_file.exists() and mp4_file.stat().st_size > 0:
+            if not staged_mp4.exists():
+                staged_mp4.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mp4_file, staged_mp4)
+            return ProducedAsset(
+                asset_id=asset.asset_id,
+                scene_ids=asset.scene_ids,
+                asset_type="remotion_motion",
+                source_code_path=str(tsx_file),
+                rendered_path=str(mp4_file),
+                staged_timeline_source_type="video",
+                staged_timeline_rel_path=f"assets/motion_{asset.asset_id}.mp4",
+                width=asset.width,
+                height=asset.height,
+                duration_ms=duration_seconds * 1000,
+                render_status="SUCCESS",
+            )
+
+        error_feedback = ""
+        for attempt in range(max_repair_rounds + 1):
+            prompt = (
+                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"当前待制作 Remotion scene-0.tsx 规格（总时长 {duration_seconds}s = {duration_seconds * fps} 帧，{asset.width}x{asset.height}@{fps}fps）：\n"
+                f"{asset.model_dump_json(indent=2)}\n\n"
+                f"{narration_block}{cues_block}\n"
+                f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+            )
+            if error_feedback:
+                prompt += f"\n\n【上一次 Remotion 编译/渲染/质检报错（必须修复）】\n{error_feedback}"
+
+            tsx_code = await llm.complete_code(
+                role="visual_coder",
+                system_prompt=REMOTION_TSX_CODER_SYSTEM,
+                user_prompt=prompt,
+                expected_tag="tsx",
+            )
+            static_errs = validate_remotion_tsx_code(tsx_code)
+            if static_errs:
+                error_feedback = "静态 Remotion TSX 校验未通过：\n- " + "\n- ".join(static_errs)
+                continue
+
+            tsx_file.write_text(tsx_code, encoding="utf-8")
+            try:
+                archived_mp4, video_rel, actual_dur_ms = await media.render_remotion_motion(
+                    lesson_id=lesson_id,
+                    scene_id=asset.asset_id,
+                    tsx_code=tsx_code,
+                    duration_seconds=duration_seconds,
+                    prompt=f"{asset.title} - {asset.description[:120]}",
+                    style=asset.remotion_style,
+                    width=asset.width,
+                    height=asset.height,
+                    fps=fps,
+                    project_assets_dir=project_assets_dir,
+                )
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="remotion_motion",
+                    source_code_path=str(tsx_file),
+                    rendered_path=str(archived_mp4),
+                    staged_timeline_source_type="video",
+                    staged_timeline_rel_path=video_rel,
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=actual_dur_ms,
+                    render_status="SUCCESS",
+                    repair_attempts=attempt,
+                )
+            except Exception as exc:
+                error_feedback = f"8024 Remotion 渲染或质检失败：{exc}"
+
+        return ProducedAsset(
+            asset_id=asset.asset_id,
+            scene_ids=asset.scene_ids,
+            asset_type="remotion_motion",
+            source_code_path=str(tsx_file) if tsx_file.exists() else "",
+            width=asset.width,
+            height=asset.height,
+            duration_ms=duration_seconds * 1000,
+            render_status="FAILED",
+            repair_attempts=max_repair_rounds,
+            error_message=error_feedback,
+        )
+
+    raise ValueError(f"Unsupported asset_type: {asset.asset_type}")
 
 
 async def run_stage4_production(
@@ -183,17 +425,23 @@ async def run_stage4_production(
     l_status.current_stage = "stage4_assets"
     l_status.save(lesson_dir)
 
+    scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
     sem = asyncio.Semaphore(max(1, config.pipeline.asset_concurrency))
 
     async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
+        sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
+        cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
         async with sem:
             return await _produce_single_asset(
                 lesson_id=lesson_id,
                 asset=a,
+                scene=sc,
+                timing_cues=cues,
                 kp_lookup=kp_lookup,
                 style_guide=style_guide,
                 project_assets_dir=assets_dir,
                 max_repair_rounds=config.pipeline.max_stage4_asset_repair_rounds,
+                fps=config.video.fps,
                 llm=llm,
                 media=media,
                 force=force,
@@ -242,6 +490,14 @@ async def run_stage4_production(
         raise GateError("D2_final_timeline_gate", tl_val.errors)
 
     (delivery_dir / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
+
+    # Ensure narration.wav is staged in 8021 lesson assets directory (important when Stage 3 C1 was cached)
+    archived_wav = s3_dir / "narration.wav"
+    if archived_wav.exists() and hasattr(media, "config"):
+        vp_wav = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / "narration.wav"
+        if not vp_wav.exists():
+            vp_wav.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(archived_wav, vp_wav)
 
     # Compose MP4 via 8021
     delivered_mp4, _ = await media.compose_video(

@@ -307,8 +307,11 @@ class MediaServiceGateway:
         html_code: str,
         duration_ms: int,
         fps: int = 30,
-    ) -> str:
-        """Pro-mode hook: render deterministic window.renderAt(seconds) HTML frame sequence via 8023."""
+        width: int = 1920,
+        height: int = 1080,
+        project_assets_dir: Path | None = None,
+    ) -> tuple[Path, str]:
+        """Render deterministic window.renderAt(seconds) HTML frame sequence via 8023."""
         if "renderAt" not in html_code:
             raise ValueError("HTML animation must implement window.renderAt(seconds).")
         await self.ensure_services_ready(["media-render"])
@@ -319,6 +322,11 @@ class MediaServiceGateway:
         html_abs.write_text(html_code, encoding="utf-8")
 
         out_dir_rel = f"{lesson_id}/{asset_id}_frames"
+        out_dir_abs = vr_root / "output" / out_dir_rel
+        if out_dir_abs.exists():
+            shutil.rmtree(out_dir_abs, ignore_errors=True)
+        out_dir_abs.mkdir(parents=True, exist_ok=True)
+
         base = self.config.render_url.rstrip("/")
         async with self._client(timeout=600.0) as client:
             resp = await client.post(
@@ -328,14 +336,30 @@ class MediaServiceGateway:
                     "output_dir": out_dir_rel,
                     "duration_ms": duration_ms,
                     "fps": fps,
+                    "width": width,
+                    "height": height,
                 },
             )
             if resp.status_code >= 400:
                 raise RuntimeError(f"8023 /render/frames failed ({resp.status_code}): {resp.text}")
-        return f"{out_dir_rel}/frame_%05d.png"
+            data = resp.json()
+
+        frame_count = int(data.get("frame_count", 0))
+        first_frame = out_dir_abs / "frame_00001.png"
+        if frame_count <= 0 or not first_frame.exists():
+            raise RuntimeError(f"8023 /render/frames reported 200 but frames missing at {out_dir_abs}")
+
+        if project_assets_dir is not None:
+            project_assets_dir.mkdir(parents=True, exist_ok=True)
+            mid_idx = max(1, frame_count // 2)
+            mid_frame = out_dir_abs / f"frame_{mid_idx:05d}.png"
+            if mid_frame.exists():
+                shutil.copy2(mid_frame, project_assets_dir / f"{asset_id}_preview.png")
+
+        return out_dir_abs, f"{out_dir_rel}/frame_%05d.png"
 
     # -------------------------------------------------------------------------
-    # 2.5 Motion Render Service (8024): Reserved Pro-Mode Remotion Interface
+    # 2.5 Motion Render Service (8024): Pro-Mode Remotion Interface
     # -------------------------------------------------------------------------
     async def render_remotion_motion(
         self,
@@ -345,8 +369,12 @@ class MediaServiceGateway:
         duration_seconds: int,
         prompt: str,
         style: str | None = None,
-    ) -> str:
-        """Pro-mode hook: serial-locked 8024 Remotion project creation, QA check, and MP4 staging."""
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 30,
+        project_assets_dir: Path | None = None,
+    ) -> tuple[Path, str, int]:
+        """Serial-locked 8024 Remotion project creation, single-shot TSX injection, render, QA, and MP4 staging."""
         if not (2 <= duration_seconds <= 60):
             raise ValueError(f"8024 motion duration must be 2..60s (got {duration_seconds}s).")
         await self.ensure_services_ready(["media-motion"])
@@ -358,6 +386,8 @@ class MediaServiceGateway:
                 create_body: dict[str, Any] = {
                     "name": project_name,
                     "duration": duration_seconds,
+                    "spec": f"{width}x{height}@{fps}",
+                    "segments": 1,
                     "prompt": prompt,
                     "force": True,
                 }
@@ -368,30 +398,57 @@ class MediaServiceGateway:
                     raise RuntimeError(f"8024 /motion/projects failed ({resp.status_code}): {resp.text}")
                 proj_info = resp.json()
                 proj_dir = Path(proj_info["dir"])
-                # Write scene-1.tsx inside project src
-                scene_candidates = list(proj_dir.rglob("scene-1.tsx"))
-                target_tsx = scene_candidates[0] if scene_candidates else (proj_dir / "src" / "scene-1.tsx")
+
+                # Determine exact target scene file from workbuddy timeline.json (default scene-0.tsx)
+                target_rel = "scene-0.tsx"
+                tl_info = proj_info.get("timeline")
+                if not tl_info and (proj_dir / "timeline.json").exists():
+                    tl_info = json.loads((proj_dir / "timeline.json").read_text(encoding="utf-8"))
+                if isinstance(tl_info, dict):
+                    shots = tl_info.get("shots") or []
+                    if shots and isinstance(shots[0], dict) and shots[0].get("file"):
+                        target_rel = str(shots[0]["file"])
+                target_tsx = proj_dir / target_rel
                 target_tsx.parent.mkdir(parents=True, exist_ok=True)
                 target_tsx.write_text(tsx_code, encoding="utf-8")
 
                 # Render MP4
                 r_resp = await client.post(f"{base}/motion/render", json={"project": project_name})
-                r_resp.raise_for_status()
+                if r_resp.status_code >= 400:
+                    raise RuntimeError(f"8024 /motion/render failed ({r_resp.status_code}): {r_resp.text}")
                 render_res = await self._poll_motion_task(client, base, r_resp.json()["id"])
 
                 # Frame QA check
                 qa_resp = await client.post(f"{base}/motion/qa", json={"project": project_name})
-                qa_resp.raise_for_status()
+                if qa_resp.status_code >= 400:
+                    raise RuntimeError(f"8024 /motion/qa failed ({qa_resp.status_code}): {qa_resp.text}")
                 qa_res = await self._poll_motion_task(client, base, qa_resp.json()["id"])
                 if str(qa_res.get("verdict", "")).lower() == "fail":
-                    raise RuntimeError(f"8024 motion QA failed: {qa_res.get('report')}")
+                    report = qa_res.get("report") or {}
+                    failed_checks = [
+                        f"{c.get('id')}: {c.get('message')}"
+                        for c in (report.get("checks") or [])
+                        if str(c.get("level", "")).lower() == "fail"
+                    ]
+                    detail = "; ".join(failed_checks) if failed_checks else str(report)[:600]
+                    raise RuntimeError(f"8024 motion QA failed: {detail}")
 
                 video_out = Path(render_res.get("video") or (proj_dir / ".out" / "film.mp4"))
+                if not video_out.exists():
+                    raise RuntimeError(f"8024 reported SUCCESS but film.mp4 missing at {video_out}")
+
                 vp_assets = self.config.resolve_path(self.config.video_production_data_root) / lesson_id / "assets"
                 vp_assets.mkdir(parents=True, exist_ok=True)
                 staged_name = f"motion_{scene_id}.mp4"
                 shutil.copy2(video_out, vp_assets / staged_name)
-                return f"assets/{staged_name}"
+
+                archived_mp4 = video_out
+                if project_assets_dir is not None:
+                    project_assets_dir.mkdir(parents=True, exist_ok=True)
+                    archived_mp4 = project_assets_dir / f"{scene_id}.mp4"
+                    shutil.copy2(video_out, archived_mp4)
+
+                return archived_mp4, f"assets/{staged_name}", duration_seconds * 1000
 
     async def _poll_motion_task(
         self, client: httpx.AsyncClient, base_url: str, task_id: str
@@ -569,9 +626,12 @@ class MediaServiceGateway:
         for anom in anomalies:
             atype = str(anom.get("type", ""))
             if "frozen" in atype:
-                assessments.append(
-                    f"frozen_frames detected ({len(static_scene_ids)}/{len(timeline.scenes)} scenes are static SVG slides; expected behavior)."
-                )
+                if static_scene_ids:
+                    assessments.append(
+                        f"frozen_frames detected ({len(static_scene_ids)}/{len(timeline.scenes)} scenes are static SVG slides; expected behavior)."
+                    )
+                else:
+                    assessments.append(f"frozen_frames detected in dynamic video: {anom}")
             elif "silence" in atype:
                 assessments.append("silence_regions detected (teaching pause / paragraph gap_ms; non-fatal).")
             else:

@@ -130,6 +130,7 @@ class AssetSpec(BaseModel):
     duration_ms: int = 0
     width: int = 1920
     height: int = 1080
+    motion_plan: str = ""
     remotion_style: str | None = None
 
 

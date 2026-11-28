@@ -256,3 +256,81 @@ def test_deepseek_model_alias_and_pdf_slicer(tmp_path) -> None:
     assert parsed.toc[0].pdf_page == 1
     assert "Page 3 content" in parsed.pages[0].text
 
+
+def test_pro_html_and_remotion_static_validators() -> None:
+    from doc2lecture.engine.gates import validate_html_anim_code, validate_remotion_tsx_code
+
+    good_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div>"
+        "<script>window.renderAt = function(t) { document.getElementById('a').textContent = t; };</script>"
+        "</body></html>"
+    )
+    assert validate_html_anim_code(good_html) == []
+
+    bad_html = "<html><body><script src='https://cdn.example.com/a.js'></script><script>Math.random()</script></body></html>"
+    h_errs = validate_html_anim_code(bad_html)
+    assert any("external URL" in e for e in h_errs)
+    assert any("renderAt" in e for e in h_errs)
+    assert any("Math.random" in e for e in h_errs)
+
+    good_tsx = (
+        "import React from 'react';\n"
+        "import { AbsoluteFill, useCurrentFrame } from 'remotion';\n"
+        "export default function Scene() { const f = useCurrentFrame(); return <AbsoluteFill>{f}</AbsoluteFill>; }\n"
+    )
+    assert validate_remotion_tsx_code(good_tsx) == []
+
+    bad_tsx = "export const X = () => Math.random();"
+    t_errs = validate_remotion_tsx_code(bad_tsx)
+    assert any("export default" in e for e in t_errs)
+    assert any("remotion" in e for e in t_errs)
+    assert any("Math.random" in e for e in t_errs)
+
+
+def test_curriculum_anti_fragmentation_gate() -> None:
+    master = KnowledgeMaster(
+        project_id="frag_test",
+        total_count=6,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id=f"KP-CH001-{i:03d}",
+                name=f"KP {i}",
+                chapter_id="CH-001",
+                description="desc",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[(i % 5) + 1]),
+            )
+            for i in range(1, 7)
+        ],
+    )
+    over_chopped_plan = CurriculumPlan(
+        course_id="C-FRAG",
+        course_title="Fragmented",
+        source_book="Book",
+        modules=[
+            CurriculumModule(
+                module_id="MOD-001",
+                module_title="M1",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-001",
+                        chapter_title="C1",
+                        lessons=[
+                            LessonPlanItem(
+                                lesson_id=f"L{i:03d}",
+                                lesson_title=f"Micro Lesson {i}",
+                                duration_minutes=6,
+                                knowledge_points=[f"KP-CH001-{i:03d}"],
+                            )
+                            for i in range(1, 7)
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    _, errs = compute_and_validate_curriculum(master, KnowledgeDependencyGraph(), over_chopped_plan)
+    assert any("over-fragmented" in e for e in errs)
+
+
+

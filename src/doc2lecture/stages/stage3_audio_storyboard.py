@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
+from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import GateError, validate_storyboard_and_assets
 from doc2lecture.engine.state import (
@@ -22,11 +22,12 @@ from doc2lecture.engine.state import (
 )
 from doc2lecture.gateways.llm_client import LLMGatewayProtocol
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
-from doc2lecture.prompts import FAST_STORYBOARD_SYSTEM
+from doc2lecture.prompts import FAST_STORYBOARD_SYSTEM, PRO_STORYBOARD_SYSTEM
 from doc2lecture.schemas.stage2 import LessonScript, RelatedKnowledgePack
 from doc2lecture.schemas.stage3 import (
     AssetManifest,
     AssetSpec,
+    AssetType,
     AudioManifest,
     ParagraphAlignment,
     SceneSpec,
@@ -40,6 +41,12 @@ from doc2lecture.schemas.stage3 import (
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?;])")
 
 
+class _ClauseBeat(BaseModel):
+    start_s: float
+    end_s: float
+    text: str
+
+
 class _PreSlicedSlot(BaseModel):
     scene_id: str
     sequence: int
@@ -49,6 +56,7 @@ class _PreSlicedSlot(BaseModel):
     visual_hint: str
     audio_start_ms: int
     audio_end_ms: int
+    speech_beats: list[_ClauseBeat] = Field(default_factory=list)
 
 
 class _SceneVisualDesignItem(BaseModel):
@@ -64,6 +72,23 @@ class _SceneVisualDesignItem(BaseModel):
 
 class _FastStoryboardLLMResponse(BaseModel):
     scenes: list[_SceneVisualDesignItem] = Field(default_factory=list)
+
+
+class _ProSceneVisualDesignItem(BaseModel):
+    scene_id: str
+    visual_type: VisualCategory = "concept_diagram"
+    asset_type: AssetType = "html_anim"
+    title: str
+    visual_purpose: str
+    visual_description: str
+    composition: str
+    motion_plan: str = ""
+    on_screen_text: list[str] = Field(default_factory=list)
+    required_elements: list[str] = Field(default_factory=list)
+
+
+class _ProStoryboardLLMResponse(BaseModel):
+    scenes: list[_ProSceneVisualDesignItem] = Field(default_factory=list)
 
 
 def build_deterministic_scene_slots(
@@ -172,6 +197,29 @@ def build_deterministic_scene_slots(
             )
             cursor_ms = c_end_ms
             seq += 1
+
+    # Attach exact relative-second clause beats from word alignments so Pro motion_plan never lags speech
+    para_audio_map = {ap.paragraph_id: ap for ap in audio_paras}
+    all_clause_spans: dict[str, list[tuple[int, int, str]]] = {}
+    for ap in audio_paras:
+        sp = para_by_id.get(ap.paragraph_id)
+        txt = sp.narration if sp else ap.narration
+        all_clause_spans[ap.paragraph_id] = align_paragraph_subtitles(
+            ap, txt, alignments.get(ap.paragraph_id), max_chars_per_line=26
+        )
+
+    for slot in slots:
+        beats: list[_ClauseBeat] = []
+        for pid in slot.paragraph_ids:
+            for c_start, c_end, c_txt in all_clause_spans.get(pid, []):
+                # Keep clauses overlapping this slot's audio window
+                overlap_s = max(slot.audio_start_ms, c_start)
+                overlap_e = min(slot.audio_end_ms, c_end)
+                if overlap_e - overlap_s >= 120:
+                    rel_s = round(max(0.0, (overlap_s - slot.audio_start_ms) / 1000.0), 2)
+                    rel_e = round(max(rel_s + 0.1, (overlap_e - slot.audio_start_ms) / 1000.0), 2)
+                    beats.append(_ClauseBeat(start_s=rel_s, end_s=rel_e, text=c_txt))
+        slot.speech_beats = beats
 
     return slots
 
@@ -301,7 +349,7 @@ class FastSvgStoryboardStrategy(StoryboardStrategy):
 
 
 class ProDynamicStoryboardStrategy(StoryboardStrategy):
-    """Reserved extension hook for Pro mode (HTML window.renderAt + 8024 Remotion motion clips)."""
+    """Pro mode: pre-sliced real-time scene slots + dynamic Remotion (8024) & HTML renderAt (8023) storyboard."""
 
     async def generate(
         self,
@@ -314,10 +362,129 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
         config: AppConfig,
         llm: LLMGatewayProtocol,
     ) -> tuple[Storyboard, AssetManifest]:
-        raise NotImplementedError(
-            "Pro dynamic storyboard mode (HTML renderAt + 8024 Remotion TSX generation) is reserved "
-            "as an extension interface in this prototype. Set `pipeline.storyboard_mode: fast` or pass `--mode fast`."
+        slots = build_deterministic_scene_slots(
+            script=script,
+            audio_manifest=audio_manifest,
+            alignments=alignments,
+            max_scene_seconds=min(config.pipeline.max_scene_seconds_pro, 55.0),
         )
+        slots_payload = [s.model_dump() for s in slots]
+        prompt = (
+            f"课程 ID：{lesson_id}（标题：{script.title}）\n"
+            f"视觉风格规范摘要：{json.dumps(style_guide.get('layout_rules', []), ensure_ascii=False)}\n\n"
+            f"本课关联知识点详情：\n{related_kp.model_dump_json(indent=2)}\n\n"
+            f"已绑定真实配音毫秒区间的预设镜头槽位（共 {len(slots)} 个，请为每个槽位设计 Pro 动态画面与 motion_plan）：\n"
+            f"{json.dumps(slots_payload, ensure_ascii=False, indent=2)}"
+        )
+        llm_resp = await llm.complete_structured(
+            role="storyboard_designer",
+            system_prompt=PRO_STORYBOARD_SYSTEM,
+            user_prompt=prompt,
+            response_model=_ProStoryboardLLMResponse,
+        )
+        design_by_sid = {item.scene_id: item for item in llm_resp.scenes}
+
+        scenes: list[SceneSpec] = []
+        assets: list[AssetSpec] = []
+        total_scenes = len(slots)
+        remotion_count = 0
+        max_remotion_scenes = 4
+
+        for idx, slot in enumerate(slots):
+            design = design_by_sid.get(slot.scene_id)
+            asset_id = f"ASSET-{slot.sequence:03d}"
+
+            v_type: VisualCategory = design.visual_type if design else ("title_card" if idx == 0 else "concept_diagram")
+            title = design.title if (design and design.title) else f"{script.title} - 镜头 {slot.sequence}"
+            v_purpose = design.visual_purpose if design else f"动态可视化讲解段落 {', '.join(slot.paragraph_ids)}"
+            v_desc = design.visual_description if design else (slot.visual_hint or slot.narration[:80])
+            comp = design.composition if design else "顶部标题栏，中部核心动态图解卡片，底部预留 140px 字幕安全区"
+            motion_plan = (
+                design.motion_plan
+                if (design and design.motion_plan)
+                else "0~2s 标题与核心卡片错峰入场；中段依次点亮关键节点并沿连线传输数据脉冲；尾段高亮总结保持柔和微光流动"
+            )
+            screen_txt = design.on_screen_text if (design and design.on_screen_text) else [title]
+            req_elems = design.required_elements if (design and design.required_elements) else screen_txt
+
+            base_span = slot.audio_end_ms - slot.audio_start_ms
+            if idx < total_scenes - 1:
+                raw_t_type = config.pipeline.default_transition_type
+                raw_t_ms = config.pipeline.default_transition_ms
+                if raw_t_type == "cut" or raw_t_ms <= 0:
+                    trans = TransitionSpec(type="cut", duration_ms=0)
+                    t_ms = 0
+                else:
+                    next_span = slots[idx + 1].audio_end_ms - slots[idx + 1].audio_start_ms
+                    max_safe_t = min(1000, max(0, base_span // 3), max(0, next_span // 3))
+                    t_ms = min(raw_t_ms, max_safe_t)
+                    if t_ms < 100:
+                        trans = TransitionSpec(type="cut", duration_ms=0)
+                        t_ms = 0
+                    else:
+                        trans = TransitionSpec(type=raw_t_type, duration_ms=t_ms)
+                scene_render_ms = (slots[idx + 1].audio_start_ms - slot.audio_start_ms) + t_ms
+            else:
+                trans = TransitionSpec(type="cut", duration_ms=0)
+                scene_render_ms = base_span
+
+            chosen_type: AssetType = design.asset_type if design else "html_anim"
+            if chosen_type == "remotion_motion":
+                if scene_render_ms > 58_000 or remotion_count >= max_remotion_scenes:
+                    chosen_type = "html_anim"
+                else:
+                    remotion_count += 1
+
+            scenes.append(
+                SceneSpec(
+                    scene_id=slot.scene_id,
+                    sequence=slot.sequence,
+                    paragraph_ids=slot.paragraph_ids,
+                    knowledge_ids=slot.knowledge_ids,
+                    narration=slot.narration,
+                    audio_start_ms=slot.audio_start_ms,
+                    audio_end_ms=slot.audio_end_ms,
+                    visual_type=v_type,
+                    visual_purpose=v_purpose,
+                    visual_description=f"{v_desc}\n[动效节拍] {motion_plan}",
+                    composition=comp,
+                    on_screen_text=screen_txt,
+                    asset_ids=[asset_id],
+                    transition_out=trans,
+                )
+            )
+            assets.append(
+                AssetSpec(
+                    asset_id=asset_id,
+                    scene_ids=[slot.scene_id],
+                    asset_type=chosen_type,
+                    visual_type=v_type,
+                    title=title,
+                    description=v_desc,
+                    composition=comp,
+                    required_elements=req_elems,
+                    on_screen_text=screen_txt,
+                    knowledge_ids=slot.knowledge_ids,
+                    duration_ms=scene_render_ms,
+                    width=config.video.width,
+                    height=config.video.height,
+                    motion_plan=motion_plan,
+                )
+            )
+
+        # Ensure at least one flagship scene uses 8024 Remotion if duration permits
+        if remotion_count == 0 and assets and assets[0].duration_ms <= 58_000:
+            assets[0].asset_type = "remotion_motion"
+
+        total_ms = slots[-1].audio_end_ms if slots else audio_manifest.total_duration_ms
+        storyboard = Storyboard(
+            lesson_id=lesson_id,
+            mode="pro",
+            total_audio_ms=total_ms,
+            scenes=scenes,
+        )
+        manifest = AssetManifest(lesson_id=lesson_id, assets=assets)
+        return storyboard, manifest
 
 
 def get_storyboard_strategy(mode: str) -> StoryboardStrategy:
