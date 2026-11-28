@@ -151,7 +151,7 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
    - 底部 `y: 940 ~ 1080`（底部 140px）严格留空给课程字幕，禁止放置任何卡片、核心图示或文字！
    - 采用深色科技配色（背景 `#0F172A` 带柔和网格/径向微光，卡片 `#1E293B` + `#334155` 边框，主高亮 `#38BDF8` / `#818CF8` / `#34D399` / `#FBBF24` / `#F87171`，文字 `#F8FAFC` / `#CBD5E1`）。
    - 使用绝对定位或内嵌 `<svg viewBox="0 0 1920 1080">` 精确排版，确保文字绝不重叠、不溢出卡片、箭头绝不穿透文字。
-6. 只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
+6. 代码结构务必模块化、精炼紧凑（利用循环与数据数组驱动重复节点，总代码量控制在 350 行以内），内部思考尽量简短直接，避免因思考过长耗尽 token 导致末尾 `</script></html>` 截断！只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
 
 REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程师（Remotion Motion Graphics Engineer）。
 你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）与深色科技视觉规范（course_style_guide），编写一个**可直接放进 Remotion 工程 `scene-0.tsx` 渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。

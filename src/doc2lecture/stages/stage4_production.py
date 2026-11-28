@@ -201,6 +201,8 @@ async def _produce_single_asset(
         if (
             not force
             and html_file.exists()
+            and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
+            and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
             and (vr_frames_dir / "frame_00001.png").exists()
             and (vr_frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
         ):

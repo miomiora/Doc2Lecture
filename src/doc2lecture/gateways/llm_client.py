@@ -223,6 +223,9 @@ class OpenAICompatClient:
             resp = await self._client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
             return resp.choices[0].message.content or ""
         except APIStatusError as exc:
+            if exc.status_code in (400, 422) and self.config.max_tokens > 32768 and "max_tokens" in str(exc).lower():
+                self.config.max_tokens = 32768
+                return await self._chat_call(model=model, messages=messages, want_json=want_json)
             # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
             if use_json_fmt and exc.status_code in (400, 422) and self.config.structured_mode == "auto":
                 self._json_object_supported = False

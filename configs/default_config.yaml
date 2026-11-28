@@ -13,7 +13,7 @@ llm:
     visual_coder: null
     visual_qa: null
   temperature: 0.2
-  max_tokens: 32768
+  max_tokens: 65536
   timeout_seconds: 360
   max_retries: 2
   # structured_mode: auto | json_object | prompt_only
