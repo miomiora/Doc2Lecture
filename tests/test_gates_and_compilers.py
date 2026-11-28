@@ -228,3 +228,31 @@ def test_timeline_compiler_exact_xfade_invariant_and_partial_alignment() -> None
     # Monotonic non-overlapping SRT entries
     for i in range(len(subs) - 1):
         assert subs[i].end_ms <= subs[i + 1].start_ms
+
+
+def test_deepseek_model_alias_and_pdf_slicer(tmp_path) -> None:
+    import pymupdf
+    from doc2lecture.compilers.pdf_parser import parse_pdf_book, slice_pdf_book
+    from doc2lecture.config import LLMConfig
+
+    cfg = LLMConfig(base_url="https://api.deepseek.com", default_model="DeepSeek-V4.1-Flash-1017")
+    assert cfg.model_for_role("script_writer") == "deepseek-flash"
+
+    src_pdf = tmp_path / "big.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 6):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"Page {idx} content")
+    doc.set_toc([[1, "Ch1", 1], [2, "Sec 1.1", 3], [3, "Sub 1.1.5", 4]])
+    doc.save(str(src_pdf))
+    doc.close()
+
+    sliced_pdf = tmp_path / "mini.pdf"
+    cnt = slice_pdf_book(src_pdf, sliced_pdf, 3, 4)
+    assert cnt == 2
+    parsed = parse_pdf_book(sliced_pdf)
+    assert parsed.total_pages == 2
+    assert parsed.toc[0].level == 1
+    assert parsed.toc[0].pdf_page == 1
+    assert "Page 3 content" in parsed.pages[0].text
+

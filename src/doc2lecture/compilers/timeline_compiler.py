@@ -113,7 +113,7 @@ def align_paragraph_subtitles(
     # Detect whether word timestamps in 8020 alignment are paragraph-relative or lesson-absolute
     first_w_start = aligned_words[0].start_ms
     last_w_end = aligned_words[-1].end_ms
-    is_relative = (p_start > 500 and last_w_end <= (p_end - p_start) + 300)
+    is_relative = (p_start > 500 and first_w_start < p_start and last_w_end <= (p_end - p_start) + 200)
     offset_ms = p_start if is_relative else 0
 
     joined_clean = "".join(clean_clauses)

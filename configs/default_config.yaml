@@ -1,7 +1,8 @@
 llm:
-  base_url: "https://api.openai.com/v1"
+  base_url: "https://api.deepseek.com"
   api_key_env: "D2L_LLM_API_KEY"
-  default_model: "gpt-4o"
+  # DeepSeek-V4.1-Flash 在 API 中的模型标识为 deepseek-flash（亦支持 deepseek-v4-pro）
+  default_model: "deepseek-flash"
   role_models:
     book_analyst: null
     curriculum_architect: null
@@ -12,8 +13,8 @@ llm:
     visual_coder: null
     visual_qa: null
   temperature: 0.2
-  max_tokens: 8192
-  timeout_seconds: 180
+  max_tokens: 32768
+  timeout_seconds: 360
   max_retries: 2
   # structured_mode: auto | json_object | prompt_only
   structured_mode: "auto"
@@ -29,6 +30,7 @@ pipeline:
   enable_vision_qa: false
   default_transition_type: "fade"
   default_transition_ms: 300
+  max_scene_seconds_fast: 24.0
 
 tts:
   voice_id: "teacher_01"
@@ -45,8 +47,8 @@ video:
   max_subtitle_chars_per_line: 24
 
 media_services:
-  hub_url: ""
-  auto_start_via_hub: false
+  # 当所需本地微服务未启动时，自动通过 scripts/services.py 按需拉起
+  auto_start_local: true
   tts_url: "http://127.0.0.1:8016"
   asr_url: "http://127.0.0.1:8012"
   audio_url: "http://127.0.0.1:8020"
@@ -54,7 +56,7 @@ media_services:
   qa_url: "http://127.0.0.1:8022"
   render_url: "http://127.0.0.1:8023"
   motion_url: "http://127.0.0.1:8024"
-  # 本地音视频工具链的数据根目录（相对路径默认解析到当前仓库根目录下的 services_data/）
+  # 本地音视频工具链运行数据目录（相对路径自动解析到当前仓库根目录下的 services_data/）
   audio_data_root: "services_data/audio-processing/data"
   visual_render_root: "services_data/visual-render"
   video_production_data_root: "services_data/video-production/data"

@@ -1,9 +1,9 @@
-"""Unified gateway to the 5 local media HTTP services (8020~8024) + 8900 tool hub.
+"""Unified gateway to the 7-service local media toolchain (8016/8012/8020~8024).
 
 Strictly enforces:
 - trust_env=False (bypasses system proxy for 127.0.0.1 services)
-- Automatic service health checks & hub startup (8900)
-- Cross-service artifact staging & archiving so LLM nodes never touch filesystem paths
+- Local process health check & on-demand startup via `scripts/services.py`
+- Cross-service artifact staging & archiving under `services_data/` so LLM nodes never touch filesystem paths
 - Global asyncio.Lock() for 8024 motion-render single-task constraint (Pro mode hook)
 """
 
@@ -12,12 +12,14 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from doc2lecture.config import MediaServicesConfig
+from doc2lecture.config import MediaServicesConfig, get_repo_root
 from doc2lecture.schemas.stage2 import ScriptParagraph
 from doc2lecture.schemas.stage3 import (
     AudioManifest,
@@ -46,6 +48,17 @@ SERVICE_META: dict[str, tuple[str, str]] = {
 }
 
 
+SERVICE_TO_SCRIPT_NAME: dict[str, str] = {
+    "local-tts": "tts",
+    "local-asr": "asr",
+    "media-audio": "audio",
+    "media-video": "video",
+    "media-qa": "qa",
+    "media-render": "render",
+    "media-motion": "motion",
+}
+
+
 class MediaServiceGateway:
     def __init__(self, config: MediaServicesConfig) -> None:
         self.config = config
@@ -58,43 +71,48 @@ class MediaServiceGateway:
     async def check_all_health(self) -> dict[str, tuple[bool, str]]:
         results: dict[str, tuple[bool, str]] = {}
         async with self._client(timeout=5.0) as client:
-            for hub_id, (url_attr, health_path) in SERVICE_META.items():
+            for service_id, (url_attr, health_path) in SERVICE_META.items():
                 base_url = getattr(self.config, url_attr).rstrip("/")
                 url = f"{base_url}{health_path}"
                 try:
                     resp = await client.get(url)
                     ok = resp.status_code == 200
-                    results[hub_id] = (ok, f"HTTP {resp.status_code} ({url})")
+                    results[service_id] = (ok, f"HTTP {resp.status_code} ({url})")
                 except Exception as exc:
-                    results[hub_id] = (False, f"Unreachable ({url}): {exc}")
+                    results[service_id] = (False, f"Unreachable ({url}): {exc}")
         return results
 
-    async def ensure_services_ready(self, required_hub_ids: list[str]) -> None:
+    async def ensure_services_ready(self, required_service_ids: list[str]) -> None:
+        expanded = list(dict.fromkeys(required_service_ids))
+        if "media-audio" in expanded:
+            for dep in ("local-tts", "local-asr"):
+                if dep not in expanded:
+                    expanded.insert(0, dep)
+
         status = await self.check_all_health()
-        missing = [hid for hid in required_hub_ids if not status.get(hid, (False, ""))[0]]
+        missing = [sid for sid in expanded if not status.get(sid, (False, ""))[0]]
         if not missing:
             return
 
-        if self.config.auto_start_via_hub and self.config.hub_url:
-            hub = self.config.hub_url.rstrip("/")
-            async with self._client(timeout=15.0) as client:
-                for hid in missing:
-                    try:
-                        await client.post(f"{hub}/api/start", params={"id": hid})
-                    except Exception:
-                        pass
-            # Poll up to 15s for newly started services
-            for _ in range(10):
-                await asyncio.sleep(1.5)
+        script_path = get_repo_root() / "scripts" / "services.py"
+        if self.config.auto_start_local and script_path.exists():
+            only_names = [SERVICE_TO_SCRIPT_NAME[sid] for sid in missing if sid in SERVICE_TO_SCRIPT_NAME]
+            if only_names:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, str(script_path), "start", "--wait", "30", "--only", *only_names],
+                    check=False,
+                    capture_output=True,
+                )
                 status = await self.check_all_health()
-                missing = [hid for hid in required_hub_ids if not status.get(hid, (False, ""))[0]]
+                missing = [sid for sid in expanded if not status.get(sid, (False, ""))[0]]
                 if not missing:
                     return
 
-        details = "; ".join(f"{hid}: {status[hid][1]}" for hid in missing)
+        details = "; ".join(f"{sid}: {status[sid][1]}" for sid in missing)
         raise RuntimeError(
             f"Required local media services are not healthy: {details}. "
-            f"Start them via `uv run python scripts/services.py start`."
+            f"Start them via `uv run d2l services start`."
         )
 
     # -------------------------------------------------------------------------
@@ -123,7 +141,7 @@ class MediaServiceGateway:
             },
         }
         base = self.config.audio_url.rstrip("/")
-        async with self._client(timeout=600.0) as client:
+        async with self._client(timeout=1200.0) as client:
             resp = await client.post(f"{base}/audio/pipeline", json=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"8020 /audio/pipeline failed ({resp.status_code}): {resp.text}")
@@ -563,7 +581,7 @@ class MediaServiceGateway:
             lesson_id=lesson_id,
             overall_status=overall,  # type: ignore[arg-type]
             anomalies=anomalies,
-            warning_assessment=assessments,
+            warning_assessment=list(dict.fromkeys(assessments)),
             raw_report=raw_qa,
         )
         (delivery_dir / "media_qa_report.json").write_text(qa_report.model_dump_json(indent=2), encoding="utf-8")

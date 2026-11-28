@@ -135,7 +135,12 @@ def build_deterministic_scene_slots(
         # Use word-level alignment timestamps when available, else proportional char boundary inside [slot_start, slot_end]
         align = alignments.get(ap.paragraph_id)
         aligned_words = [w for w in (align.words if align else []) if w.aligned and w.end_ms > w.start_ms]
-        is_rel = bool(aligned_words and ap.start_ms > 500 and aligned_words[-1].end_ms <= (ap.end_ms - ap.start_ms) + 300)
+        is_rel = bool(
+            aligned_words
+            and ap.start_ms > 500
+            and aligned_words[0].start_ms < ap.start_ms
+            and aligned_words[-1].end_ms <= (ap.end_ms - ap.start_ms) + 200
+        )
         w_offset = ap.start_ms if is_rel else 0
 
         cursor_ms = slot_start

@@ -25,15 +25,27 @@ def _load_dotenv_file(dotenv_path: Path) -> None:
             os.environ[key] = value
 
 
+def _normalize_model_id(raw_model: str, base_url: str) -> str:
+    """Normalize display model names (e.g. DeepSeek-V4.1-Flash-1017 -> deepseek-flash) for DeepSeek API."""
+    m = raw_model.strip()
+    if "deepseek.com" in base_url.lower():
+        low = m.lower()
+        if "flash" in low and low != "deepseek-flash":
+            return "deepseek-flash"
+        if "v4-pro" in low and low != "deepseek-v4-pro":
+            return "deepseek-v4-pro"
+    return m
+
+
 class LLMConfig(BaseModel):
-    base_url: str = "https://api.openai.com/v1"
+    base_url: str = "https://api.deepseek.com"
     api_key_env: str = "D2L_LLM_API_KEY"
     api_key: str | None = None
-    default_model: str = "gpt-4o"
+    default_model: str = "deepseek-flash"
     role_models: dict[str, str | None] = Field(default_factory=dict)
     temperature: float = 0.2
     max_tokens: int = 8192
-    timeout_seconds: float = 180.0
+    timeout_seconds: float = 240.0
     max_retries: int = 2
     structured_mode: Literal["auto", "json_object", "prompt_only"] = "auto"
 
@@ -46,13 +58,15 @@ class LLMConfig(BaseModel):
         return os.environ.get("D2L_LLM_BASE_URL", self.base_url)
 
     def model_for_role(self, role: str) -> str:
+        b_url = self.resolve_base_url()
         env_override = os.environ.get(f"D2L_LLM_MODEL_{role.upper()}")
         if env_override:
-            return env_override
+            return _normalize_model_id(env_override, b_url)
         role_model = self.role_models.get(role)
         if role_model:
-            return role_model
-        return os.environ.get("D2L_LLM_MODEL", self.default_model)
+            return _normalize_model_id(role_model, b_url)
+        raw = os.environ.get("D2L_LLM_MODEL", self.default_model)
+        return _normalize_model_id(raw, b_url)
 
 
 class PipelineConfig(BaseModel):
@@ -85,8 +99,7 @@ class VideoConfig(BaseModel):
 
 
 class MediaServicesConfig(BaseModel):
-    hub_url: str = ""
-    auto_start_via_hub: bool = False
+    auto_start_local: bool = True
     tts_url: str = "http://127.0.0.1:8016"
     asr_url: str = "http://127.0.0.1:8012"
     audio_url: str = "http://127.0.0.1:8020"

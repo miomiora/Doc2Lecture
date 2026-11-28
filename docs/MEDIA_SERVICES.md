@@ -1,6 +1,6 @@
-# Doc2Lecture 本地音视频微服务链说明（无 Hub 架构）
+# Doc2Lecture 本地音视频微服务说明
 
-本仓库已在 `src/` 下完整实现并集成全部 7 个本地音视频微服务，直接复用项目 `.venv`（Python 3.12 + CUDA）与本机 Node.js / FFmpeg / Chrome，**不再依赖外部 8900 Hub**。
+本仓库在 `src/` 下原生实现并集成全部 7 个本地音视频微服务，直接复用项目 `.venv`（Python 3.12 + CUDA）与本机 Node.js / FFmpeg / Chrome，开箱即用。
 
 ## 服务拓扑与端口
 
@@ -27,7 +27,7 @@
 # 1. 下载/补齐 ModelScope Qwen3 权重
 uv run python scripts/download_models.py
 
-# 2. 一键启动全部 7 个服务（无 Hub）
+# 2. 一键启动全部 7 个本地服务
 uv run d2l services start
 # 或仅启动 Fast 模式必需的 6 个服务（不含 8024 动效）
 uv run d2l services start --only tts,asr,audio,video,qa,render
@@ -40,10 +40,10 @@ uv run d2l check-env --no-ping-llm
 uv run d2l services stop
 ```
 
-## 针对 Doc2Lecture 的专项优化
+## 核心工程特性
 
-1. **去 Hub 化与零路径硬编码**：所有服务数据路径默认相对当前仓库 `services_data/` 解析，不再硬编码 `C:/WorkSpace/...`。
-2. **GPU 强制对齐升级**：利用本机 GPU 部署 `Qwen3-ForcedAligner-0.6B`，替代旧版弱对齐方案，显著提升中英混排技术术语（如 ReAct、RAG、MCP、DAG）的词级时间戳精度。
+1. **统一本地目录与零路径硬编码**：所有服务数据路径默认相对当前仓库 `services_data/` 自动解析，无跨盘符或绝对路径硬编码依赖。
+2. **GPU 词级强制对齐**：利用本机 GPU 部署 `Qwen3-ForcedAligner-0.6B`，精准对齐中英混排技术术语（如 ReAct、RAG、MCP、DAG）的毫秒级词时间戳。
 3. **采样级零漂移音频拼接**：`8020` 在 48kHz PCM 上按精确采样点拼接段落与 `gap_ms`，保证 `audio_manifest.json` 与 `narration.wav` 毫秒级一致。
 4. **像素精确 1080p 字幕烧录**：`8021` 将 UTF-8 SRT 编译为 `PlayRes 1920x1080` 的 ASS 样式（Microsoft YaHei 52px、底部居中、安全区 MarginV=44），避免 FFmpeg 默认 SRT 缩放漂移。
 5. **常驻 Chrome 渲染池与零外链拦截**：`8023` 复用单个本机 Chrome 进程 + 隔离 Context，且通过路由钩子拦截并计数全部 `http(s)` 请求，硬保证离线安全。

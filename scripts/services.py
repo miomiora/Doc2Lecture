@@ -1,4 +1,4 @@
-"""Local process manager for Doc2Lecture media services (no Hub required).
+"""Local process manager for Doc2Lecture media services.
 
 Usage:
   uv run python scripts/services.py start            # Start all 7 services

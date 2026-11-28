@@ -9,6 +9,49 @@ import pymupdf
 from doc2lecture.schemas.stage1 import ParsedBook, ParsedPage, TocEntry
 
 
+def slice_pdf_book(
+    src_pdf: Path,
+    dst_pdf: Path,
+    start_pdf_page: int,
+    end_pdf_page: int,
+) -> int:
+    """Extract a 1-based inclusive [start_pdf_page, end_pdf_page] slice into a standalone mini-PDF,
+    preserving and rebasing matching TOC bookmarks."""
+    if not src_pdf.exists():
+        raise FileNotFoundError(f"Source PDF not found: {src_pdf}")
+    src_doc = pymupdf.open(str(src_pdf))
+    try:
+        total = src_doc.page_count
+        if start_pdf_page < 1 or end_pdf_page < start_pdf_page or end_pdf_page > total:
+            raise ValueError(
+                f"Invalid page slice [{start_pdf_page}, {end_pdf_page}] for PDF with {total} pages."
+            )
+        new_doc = pymupdf.open()
+        try:
+            new_doc.insert_pdf(src_doc, from_page=start_pdf_page - 1, to_page=end_pdf_page - 1)
+            rebased_toc: list[list[int | str]] = []
+            min_level: int | None = None
+            raw_toc = src_doc.get_toc(simple=True)
+            for level, title, pno in raw_toc:
+                if start_pdf_page <= int(pno) <= end_pdf_page and str(title).strip():
+                    lvl = int(level)
+                    min_level = lvl if min_level is None else min(min_level, lvl)
+                    rebased_toc.append([lvl, str(title).strip(), int(pno) - start_pdf_page + 1])
+            if rebased_toc and min_level and min_level > 1:
+                # PyMuPDF requires the first TOC item to start at level 1
+                shift = min_level - 1
+                rebased_toc = [[max(1, int(it[0]) - shift), it[1], it[2]] for it in rebased_toc]
+            if rebased_toc:
+                new_doc.set_toc(rebased_toc)
+            dst_pdf.parent.mkdir(parents=True, exist_ok=True)
+            new_doc.save(str(dst_pdf))
+            return new_doc.page_count
+        finally:
+            new_doc.close()
+    finally:
+        src_doc.close()
+
+
 def parse_pdf_book(pdf_path: Path) -> ParsedBook:
     if not pdf_path.exists():
         raise FileNotFoundError(f"Source PDF not found: {pdf_path}")

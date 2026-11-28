@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from doc2lecture.compilers.pdf_parser import parse_pdf_book
+from doc2lecture.compilers.pdf_parser import parse_pdf_book, slice_pdf_book
 from doc2lecture.config import AppConfig, get_repo_root, load_app_config
 from doc2lecture.engine.state import LessonStatus, ProjectStatus, StepRecord, TaskStatus, compute_inputs_hash, utc_now_iso
 from doc2lecture.gateways.llm_client import OpenAICompatClient
@@ -50,7 +50,7 @@ def cmd_services(
     only: Annotated[str | None, typer.Option("--only", help="仅操作指定服务，逗号分隔如 tts,asr,audio,video,qa,render,motion")] = None,
     wait: Annotated[int, typer.Option("--wait", help="start 时等待健康检查的秒数")] = 25,
 ) -> None:
-    """管理本机音视频微服务链（无需 Hub：8016 TTS / 8012 ASR / 8020~8024）。"""
+    """管理本机音视频微服务链（8016 TTS / 8012 ASR / 8020~8024）。"""
     import subprocess
     import sys
 
@@ -77,7 +77,7 @@ def check_env(
     config_path: Annotated[Path | None, typer.Option("--config", "-c", help="显式 YAML 配置文件路径")] = None,
     ping_llm: Annotated[bool, typer.Option("--ping-llm/--no-ping-llm", help="是否向 LLM 发送探活请求")] = True,
 ) -> None:
-    """检查 OpenAI 兼容接口与本地 5 个音视频服务（8020~8024）健康状态。"""
+    """检查 OpenAI 兼容接口与本地 7 个音视频微服务（8016/8012/8020~8024）健康状态。"""
     cfg = load_app_config(explicit_config_path=config_path)
     llm, media = _build_gateways(cfg)
 
@@ -98,23 +98,39 @@ def check_env(
         "[green]READY[/green]" if llm_status[0] else "[red]ERROR[/red]",
         llm_status[1],
     )
-    for hub_id, (ok, detail) in media_status.items():
+    for service_id, (ok, detail) in media_status.items():
         mark = "[green]UP[/green]" if ok else "[yellow]DOWN[/yellow]"
-        if hub_id == "media-motion" and cfg.pipeline.storyboard_mode == "fast":
+        if service_id == "media-motion" and cfg.pipeline.storyboard_mode == "fast":
             detail += " （Fast 模式下可选）"
-        table.add_row(hub_id, mark, detail)
+        table.add_row(service_id, mark, detail)
 
     console.print(table)
+
+
+@app.command("slice-pdf")
+def cmd_slice_pdf(
+    pdf: Annotated[Path, typer.Option("--pdf", exists=True, readable=True, help="原始大型 PDF 路径")],
+    out: Annotated[Path, typer.Option("--out", help="裁切后输出的小型 PDF 路径")],
+    start_page: Annotated[int, typer.Option("--start-page", min=1, help="起始 PDF 页码（1-based，含）")],
+    end_page: Annotated[int, typer.Option("--end-page", min=1, help="结束 PDF 页码（1-based，含）")],
+) -> None:
+    """将大型 PDF 按页码区间无损拆分为独立小块 PDF（自动重映射目录书签），便于快速试生产。"""
+    count = slice_pdf_book(pdf, out, start_page, end_page)
+    console.print(
+        f"[green]PDF 裁切完成：[/green]{out}（原书第 {start_page}~{end_page} 页 -> 共 {count} 页）"
+    )
 
 
 @app.command("init")
 def init_project(
     project_id: Annotated[str, typer.Argument(help="项目唯一标识，例如 agent_book_01")],
     pdf: Annotated[Path, typer.Option("--pdf", exists=True, readable=True, help="原始 PDF 文件路径")],
+    start_page: Annotated[int | None, typer.Option("--start-page", min=1, help="可选：仅截取原书起始页码（1-based）")] = None,
+    end_page: Annotated[int | None, typer.Option("--end-page", min=1, help="可选：仅截取原书结束页码（1-based）")] = None,
     projects_root: Annotated[Path, typer.Option("--projects-root", help="项目存储根目录")] = Path("projects"),
     overwrite: Annotated[bool, typer.Option("--overwrite", help="若项目已存在是否允许重新初始化状态")] = False,
 ) -> None:
-    """初始化课程项目目录，复制原始 PDF 并完成确定性逐页解析诊断。"""
+    """初始化课程项目目录，复制（或按页码区间裁切）原始 PDF 并完成确定性逐页解析诊断。"""
     pdir = projects_root / project_id
     if (pdir / "project_status.json").exists() and not overwrite:
         console.print(f"[red]项目已存在：{pdir}（如需重置请加 --overwrite）[/red]")
@@ -123,7 +139,12 @@ def init_project(
     source_dir = pdir / "source"
     source_dir.mkdir(parents=True, exist_ok=True)
     dst_pdf = source_dir / "original_book.pdf"
-    shutil.copy2(pdf, dst_pdf)
+    if start_page is not None or end_page is not None:
+        if start_page is None or end_page is None:
+            raise typer.BadParameter("--start-page 与 --end-page 必须同时指定。")
+        slice_pdf_book(pdf, dst_pdf, start_page, end_page)
+    else:
+        shutil.copy2(pdf, dst_pdf)
 
     default_cfg_file = get_repo_root() / "configs" / "default_config.yaml"
     if default_cfg_file.exists() and not (pdir / "config.yaml").exists():
