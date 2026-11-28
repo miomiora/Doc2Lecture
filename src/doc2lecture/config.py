@@ -65,8 +65,7 @@ class LLMConfig(BaseModel):
         role_model = self.role_models.get(role)
         if role_model:
             return _normalize_model_id(role_model, b_url)
-        raw = os.environ.get("D2L_LLM_MODEL", self.default_model)
-        return _normalize_model_id(raw, b_url)
+        return _normalize_model_id(self.default_model, b_url)
 
 
 class PipelineConfig(BaseModel):
@@ -156,6 +155,9 @@ def load_app_config(
     data: dict[str, Any] = {}
     if default_yaml.exists():
         data = yaml.safe_load(default_yaml.read_text(encoding="utf-8")) or {}
+
+    if os.environ.get("D2L_LLM_MODEL"):
+        data.setdefault("llm", {})["default_model"] = os.environ["D2L_LLM_MODEL"]
 
     if project_dir and (project_dir / "config.yaml").exists():
         proj_data = yaml.safe_load((project_dir / "config.yaml").read_text(encoding="utf-8")) or {}

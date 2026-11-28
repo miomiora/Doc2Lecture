@@ -160,13 +160,14 @@ def compute_and_validate_curriculum(
             f"Core knowledge coverage is {report.core.coverage_rate * 100:.1f}% (<100%); unmapped: {', '.join(report.core.unmapped_ids)}"
         )
 
-    distinct_pages = {pg for kp in master.knowledge_points for pg in kp.source.pdf_pages if pg > 0}
-    if len(lessons) >= 4 and distinct_pages:
-        max_reasonable_lessons = max(3, math.ceil(len(distinct_pages) * 0.8))
+    total_kps = len(master.knowledge_points)
+    if len(lessons) >= 5 and total_kps > 0:
+        max_reasonable_lessons = max(3, math.ceil(total_kps / 1.8))
         if len(lessons) > max_reasonable_lessons:
             errors.append(
-                f"Curriculum over-fragmented: planned {len(lessons)} lessons across only {len(distinct_pages)} PDF pages "
-                f"(max allowed: {max_reasonable_lessons}). Merge closely related knowledge points into cohesive 6-15 min lessons."
+                f"Curriculum over-fragmented: planned {len(lessons)} lessons for {total_kps} knowledge points "
+                f"(max allowed: {max_reasonable_lessons}, target >= 2 KPs per lesson). "
+                "Merge closely related knowledge points into cohesive 6-15 min lessons."
             )
 
     return report, errors
