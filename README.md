@@ -1,17 +1,54 @@
 # Doc2Lecture
 
-**文档进，教学视频出** —— 基于确定性 DAG 状态机、结构化产物契约与零端口本地音视频引擎的 AI 教学视频生产引擎（Python + `uv` + React/TSX Web 工坊）。
+> **文档进，教学视频出** —— 基于确定性 DAG 状态机、先音后画（Audio-First）时间轴编译与零端口本地音视频引擎的开源 AI 教学视频生产工坊。
+
+Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文本笔记，自动转化为**逻辑严密、音画毫秒级对齐、护眼白板风格、无版权风险**的 1080p 课程教学视频。内置单进程本地 Web 工坊（React + TypeScript + FastAPI）与完整 CLI，支持**全自动无人值守直出**与**半自动逐阶段人工精修**随时切换。
+
+---
 
 ## 核心特性
 
-- **零端口本地进程内架构**：无需启动任何后台微服务或管理端口；GPU 语音与对齐模型（Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner）按需加载并在 Stage 3 完成后自动卸载释放显存，Playwright 无头 Chrome 在 Stage 4 完成后自动关闭。
-- **全自动直出 / 半自动步进 + 运行中途热切换**：
-  - **全自动直出（`auto`）**：支持从文档导入或单课工坊一键连续完成 Stage 1 → 自动放行 → Stage 2 → Stage 3A/3B → Stage 4 成片 MP4。
-  - **半自动步进（`semi_auto`）**：严格在每个 Stage 完成后暂停，支持人工编辑讲稿/分镜/单段重配音/单镜重绘，随时可切到全自动继续推进。
-- **双模型独立接口与 API Key**：支持为**「写稿与规划模型」（Stage 1~3）**与**「视觉画面与动效代码模型」（Stage 4）**分别配置不同厂商的 Base URL、模型 ID 与独立 API Key（密钥仅保存在本地 `.env`，支持在 Web UI 界面直接填写与测试连通性）。
-- **护眼浅色白板风格 + 开源字体 + 无底框自适应字幕**：默认采用暖米白纸质白板风格（`#FAF8F5`）与 SIL OFL 1.1 开源字体（`Noto Sans SC` + `Inter` + `JetBrains Mono`），字幕采用无底框主题色自适应烧录（浅色白板配深炭灰墨色，深色画布自动切浅色字），观感干净无版权风险。
-- **本地 GPU 批量配音 + 硬件编码加速**：Qwen3-TTS 支持长段落句级切分 + GPU Batch 批量推理（显存不足自动降批回退），Stage 4 支持可调多路并发生成，FFmpeg 自动探测启用 NVIDIA `h264_nvenc` 硬件编码（不可用时自动无缝回退 `libx264`）。
-- **Fast / Pro 双分镜模式**：支持 `fast` 极速静态白板 SVG 与 `pro` 动态演示模式（确定性 HTML `window.renderAt` 帧序列 + 本地 `workbuddy` Remotion CLI）。
+### 1. 确定性 4 阶段流水线（代码强控，非黑盒 Agent）
+- **Stage 1 · 知识提取与课程大纲（A0~A4）**：支持多份 PDF（每份可独立设置起止页码切片）+ `.txt` / `.md` + 粘贴文本合并解析 → 全书章节识别 → 逐章知识点抽取与规范化 → 前置依赖 DAG 建图与课程大纲规划 → 独立教学审计（支持逐条采纳定向修订与一键全部修订 + 复审）。
+- **Stage 2 · 讲稿撰写与双审**：确定性拼装目标知识点、前置依赖与原书页原文 → 撰写结构化口播逐字稿 → 技术准确性与教学表达并行双审（支持手动逐段编辑与 AI 局部修订）。
+- **Stage 3 · 先音后画（Audio-First）配音对齐与分镜**：
+  - **Stage 3A（本地 GPU 配音 & 强制对齐）**：调用本地 `Qwen3-TTS-12Hz-1.7B-CustomVoice`（支持长段句级切分 + GPU Batch 批量加速推理 + 显存防爆自动降批），经 FFmpeg `-16 LUFS` 响度归一与 48kHz PCM 采样级精确拼接后，调用 `Qwen3-ASR-0.6B` 术语校核与 `Qwen3-ForcedAligner-0.6B` 生成逐词毫秒绝对时间戳；支持针对单个读偏段落**单段纠偏重配音**。
+  - **Stage 3B（Fast / Pro 双模式分镜与零漂移编译）**：基于真实语速与词级时间锚点规划镜头，由确定性 `TimelineCompiler` 编译零累积误差 `timeline.json` 与 `lesson.srt`。
+- **Stage 4 · 隔离渲染、防穿模质检与合片交付**：
+  - 按 `asset_manifest.json` 并发隔离生成每个镜头的视觉代码（`svg` / `html_anim` / `remotion_motion`），自动拦截全部外网请求保证 100% 离线自包含；
+  - 内置 Playwright 浏览器 **DOM 6 项防穿模几何审计**（文字溢出、卡片碰撞、线条穿字、字幕安全区侵入等）+ 可选多模态 Vision QA，违规自动局部自修复；
+  - FFmpeg 自动探测启用 NVIDIA `h264_nvenc` 硬件编码（不可用自动回退 `libx264`），输出 1080p30 MP4 及首/中/尾关键帧质检报告；支持在 Web 工坊中查看/编辑单镜源码、AI 单镜重绘并增量合片。
+
+### 2. 全自动直出 / 半自动步进 + 随时热切换 + 一键 Fast 升级 Pro
+- **全自动直出（`auto`）**：从文档导入或任意单课进度一键直达 MP4 成片；英文术语轻微 ASR 拼写差异自动记录日志并放行，不中断流水线。
+- **半自动步进（`semi_auto`）**：严格在 Stage 1 / Stage 2 / Stage 3A / Stage 3B 每个闸门暂停供审校精修；**任务运行中途也可随时切换全自动/半自动**，当前 Stage 结束后实时生效。
+- **0 秒复用配音一键 Fast ↔ Pro 切换**：先用 Fast 静态白板快速审课出片，满意后在 Stage 4 点「复用配音 → 升级 Pro 动效重出」，0 秒复用 Stage 2 讲稿与 Stage 3A 全部配音和对齐缓存，仅重跑 Pro 动效分镜与视觉渲染。
+
+### 3. 零端口本地进程内架构 & 双模型独立 API Key
+- **零端口直调**：无需启动或维护任何后台音视频微服务端口；GPU 模型用完即卸载释放显存，Playwright 无头 Chrome 任务结束后自动关闭。
+- **双模型独立接口与密钥**：支持为 **「写稿与课程规划模型」（Stage 1~3）** 与 **「视觉画面与动效代码模型」（Stage 4）** 分别配置不同厂商的 Base URL、模型 ID 与独立 API Key（密钥仅保存在本地 `.env`，绝不写入 YAML 配置文件或代码库）。
+- **护眼浅色白板 + 100% 开源字体 + 无底框自适应字幕**：内置暖米白（`#FAF8F5`）/ 冷白（`#F8FAFC`）/ 柔绿（`#F2F6F3`）护眼白板预设与 SIL OFL 开源字体（`Noto Sans SC` + 静态 Medium 字幕专版 + `Inter` + `JetBrains Mono`），字幕彻底去除黑底框（`BorderStyle=1`），按画布亮度自动适配深/浅墨色。
+
+---
+
+## 整体流程
+
+```text
+多份 PDF(支持页码切片) / Markdown / 纯文本
+        │
+        ▼
+[Stage 1] A0 文档解析 → A1 章节结构 → A2 逐章知识点 → A3 课程大纲 & DAG → A4 独立审计与定向修订
+        │  (半自动人工审批放行 / 全自动直通)
+        ▼
+[Stage 2] 教学资料包拼装 → 口播逐字稿撰写 → 技术/教学并行双审 (支持手改 & AI 局部修订)
+        │
+        ▼
+[Stage 3] 3A 本地 GPU Batch Qwen3-TTS 配音 + Qwen3-ASR 校核 + 逐词强制对齐 (Audio-First)
+          → 3B Fast(SVG) / Pro(HTML 动效 + Remotion 动效) 分镜 → 零漂移时间轴 & SRT 编译
+        │
+        ▼
+[Stage 4] 并发资产生成 + Playwright DOM 6项防穿模质检 → FFmpeg(NVENC/x264) 无底框自适应字幕合片 → QA 抽帧交付
+```
 
 ---
 
@@ -22,28 +59,29 @@
 - **Python 3.12** 与 [`uv`](https://docs.astral.sh/uv/) 包管理器
 - **NVIDIA GPU + CUDA**（推荐 8GB+ 显存，用于本地 Qwen3-TTS / ASR / ForcedAligner 与 NVENC 硬件编码；无 GPU 时自动回退 CPU）
 - **FFmpeg & FFprobe**（需含 `libass` 支持，加入 `PATH` 或在 `.env` 指定 `FFMPEG_PATH` / `FFPROBE_PATH`）
-- **本机 Chrome / Edge 浏览器**（Playwright 离线渲染与 DOM 防穿模审计复用本机浏览器）
-- **Node.js 20+**（Pro 模式 Remotion 动效与前端开发需要）
+- **本机 Chrome / Edge 浏览器**（Playwright 渲染与 DOM 防穿模审计直接复用本机浏览器）
+- **Node.js 20+**（Pro 模式 Remotion 动效渲染与前端二次开发需要）
 
-### 2. 安装依赖与下载本地模型
+### 2. 安装依赖与下载本地语音/对齐模型
 
-> **关于「环境体检」是否会自动下载模型**：
-> 默认的 `环境体检`（Web UI 与 `d2l check-env`）**只做只读检测、不会擅自下载数 GB 权重**；当检测到 `models/` 缺失权重时，支持以下任意一种方式一键补齐（从 ModelScope 下载约 5GB 的 Qwen3-TTS / ASR / ForcedAligner 权重到仓库内 `models/` 目录）：
-> - **方式 A（Web UI 一键下载）**：启动 `uv run d2l ui` 后，在「课程项目」底部运行时状态栏或「画面与声音偏好」页面点击 **「一键下载缺失模型」** 按钮。
-> - **方式 B（CLI 一键体检并下载）**：`uv run d2l check-env --download-models`
-> - **方式 C（独立下载脚本）**：`uv run python scripts/download_models.py`
+> **提示**：Web UI 和 `d2l check-env` 默认只做只读体检、不会擅自下载数 GB 模型；首次部署新环境检测到 `models/` 缺失权重时，可通过以下任意方式从 ModelScope 一键下载（约 5GB）：
+> - **方式 A（Web UI 一键下载）**：启动 `uv run d2l ui` 后，在「课程项目」底部状态栏或「画面与声音偏好」页面点击 **「一键下载缺失模型」**。
+> - **方式 B（CLI 体检并下载）**：`uv run d2l check-env --download-models`
+> - **方式 C（独立脚本下载）**：`uv run python scripts/download_models.py`
 
 ```powershell
-# 1. 安装 Python 依赖（含本地 Qwen3-TTS / ASR / FastAPI / Playwright）
+# 1. 克隆仓库并安装 Python 依赖
+git clone <your-repo-url>
+cd Doc2Lecture
 uv sync --extra dev
 
-# 2. 准备环境变量（也可跳过手改，稍后直接在 Web UI「画面与声音偏好」填写 API Key 自动写入 .env）
+# 2. 准备环境变量（也可跳过，稍后直接在 Web UI「画面与声音偏好」中填写并自动写入 .env）
 Copy-Item .env.example .env
 
-# 3. 首次在新环境下载本地 Qwen3 语音与对齐模型（约 5GB，自动保存到 models/）
+# 3. 下载本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重到 models/
 uv run python scripts/download_models.py
 
-# 4. 体检全部本地依赖与 LLM 连通性（加 --download-models 可顺带补齐缺失模型）
+# 4. 体检本地依赖与 LLM 连通性
 uv run d2l check-env
 ```
 
@@ -51,37 +89,38 @@ uv run d2l check-env
 
 ## 快速开始
 
-### 方式一：单进程本地 Web 课程工坊（推荐）
+### 方式一：本地 Web 课程工坊（推荐）
 
 ```powershell
 uv run d2l ui
 # 浏览器自动打开 http://127.0.0.1:8765
-# 1. 进入「画面与声音偏好」填写写稿模型 / 视觉模型的 Base URL、模型 ID 与 API Key 并测试连通性
-# 2. 在「课程项目」拖入多份 PDF（支持独立页码切片）或 .txt/.md，选择全自动或半自动即可开始出片
 ```
 
-如需二次开发前端 TSX（React + TypeScript + Vite，位于 `frontend/` 目录）：
+1. 打开左侧 **「画面与声音偏好」**，分别填写写稿模型与视觉代码模型的 Base URL、模型 ID 与 API Key，点击「测试连通性」验证通过；
+2. 打开 **「课程项目」**，拖入多份 PDF（可对每份 PDF 单独指定页码切片）或 `.txt`/`.md` 资料，选择 **全自动直出** 或 **半自动步进** 与 **Fast / Pro** 模式即可开始生产。
+
+如需修改或二次开发前端（React + TypeScript + Vite，源码位于 `frontend/`）：
 
 ```powershell
 npm --prefix frontend install
-npm --prefix frontend run dev     # 开发热更新（代理 /api 与 /fonts 到 127.0.0.1:8765）
-npm --prefix frontend run build   # 编译静态产物到 src/doc2lecture/server/static/
+npm --prefix frontend run dev     # 开发热更新（自动代理 /api 与 /fonts 到 127.0.0.1:8765）
+npm --prefix frontend run build   # 编译静态资源到 src/doc2lecture/server/static/
 ```
 
-### 方式二：纯命令行（CLI）
+### 方式二：命令行（CLI）
 
 ```powershell
 # 1. 初始化项目（支持多个 PDF 切片 + .txt / .md 纯文本组合导入）
 uv run d2l init react_demo --source path\to\book.pdf:21-25 --source path\to\notes.md
 
-# 2. 阶段 1：知识提取与课程规划
+# 2. 阶段 1：知识提取与课程大纲规划
 uv run d2l stage1 react_demo
 
 # 3. 人工确认课程规划闸门
 uv run d2l approve react_demo --lessons L001
 
-# 4. 一键跑通单课（Stage 2 讲稿 -> Stage 3 本地配音对齐与分镜 -> Stage 4 渲染合成与质检）
-uv run d2l run-lesson react_demo --lesson L001 --mode fast
+# 4. 一键生产单课（Stage 2 讲稿 -> Stage 3 本地配音对齐与分镜 -> Stage 4 渲染合片与质检）
+uv run d2l run-lesson react_demo --lesson L001 --mode pro
 
 # 5. 查看全链路执行状态与成片路径
 uv run d2l status react_demo
@@ -89,7 +128,15 @@ uv run d2l status react_demo
 
 ---
 
-## 详细文档
+## 致谢（Acknowledgements）
 
-- 流水线与状态闸门架构契约：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 零端口本地音视频引擎与模型配置说明：[docs/MEDIA_SERVICES.md](docs/MEDIA_SERVICES.md)
+- **动效渲染引擎与视觉动效风格**：本项目中 Pro 模式的 Remotion 动效渲染能力及核心动效视觉效果深度借鉴并集成了开源项目 **[fourzkw/dsh-drawai](https://github.com/fourzkw/dsh-drawai)**（MIT License，源码及完整第三方许可声明保留于 `src/motion_render/workbuddy/LICENSE`），特此向原作者表示诚挚感谢！
+- **本地语音合成与词级对齐**：基于通义千问开源模型 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)、[Qwen3-ASR 与 Qwen3-ForcedAligner](https://github.com/QwenLM/Qwen3-ASR)。
+- **开源字体**：全链路画面排版与无底框字幕采用 SIL Open Font License 1.1 开源字体 `Noto Sans SC`、`Inter` 与 `JetBrains Mono`。
+
+---
+
+## 详细技术文档
+
+- 全链路架构、状态机与产物契约：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 零端口本地音视频引擎、模型权重与字幕规范：[docs/MEDIA_SERVICES.md](docs/MEDIA_SERVICES.md)
