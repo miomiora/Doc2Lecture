@@ -104,13 +104,16 @@ export function LessonLiveProgressCard({
   } else if (isS3) {
     const s3 = la?.stage3;
     const c1StepStatus = la?.steps?.['C1_audio_pipeline']?.status;
+    const c2StepStatus = la?.steps?.['C2_storyboard_and_timeline']?.status;
     const c1Running = c1StepStatus === 'RUNNING';
+    const c2Running = c2StepStatus === 'RUNNING';
     const totalP = s3?.total_paragraphs || detail.stage2.script_final?.paragraphs.length || 0;
     const rawCnt = s3?.raw_wav_pids?.length || 0;
     const alignCnt = s3?.alignment_pids?.length || 0;
     const hasAudio = !c1Running && Boolean(s3?.has_audio_manifest && s3?.has_narration);
-    const hasSb = Boolean(s3?.has_storyboard);
-    const hasTl = Boolean(s3?.has_timeline);
+    // Ignore stale Fast storyboard/timeline files while C2 is actively regenerating Pro storyboard
+    const hasSb = !c2Running && Boolean(s3?.has_storyboard);
+    const hasTl = !c2Running && Boolean(s3?.has_timeline);
 
     if (totalP > 0 && !hasAudio && rawCnt > 0) {
       computedPct = Math.max(computedPct, 10 + Math.round((rawCnt / totalP) * 40));
@@ -124,10 +127,10 @@ export function LessonLiveProgressCard({
         code: '3A-1',
         title: '逐段 GPU 配音',
         detail: hasAudio
-          ? `全部 ${totalP} 段 WAV 已合成`
+          ? `全部 ${totalP} 段 WAV 已合成（已缓存复用）`
           : rawCnt > 0
             ? `已生成 ${rawCnt} / ${totalP} 段 WAV`
-            : '正在加载 Qwen3-TTS 合成语音…',
+            : '正在加载 Qwen3-TTS 批量合成语音…',
         status: hasAudio || (!c1Running && totalP > 0 && rawCnt >= totalP) ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
@@ -149,7 +152,11 @@ export function LessonLiveProgressCard({
       {
         code: '3B-1',
         title: `${detail.lesson_status.storyboard_mode.toUpperCase()} 视觉分镜设计`,
-        detail: hasSb ? 'storyboard.json + asset_manifest 已生成' : hasAudio ? '大模型按语速节拍设计分镜中…' : '等待 Stage 3A 完成',
+        detail: hasSb
+          ? 'storyboard.json + asset_manifest 已生成'
+          : hasAudio
+            ? `大模型正在规划 ${detail.lesson_status.storyboard_mode.toUpperCase()} 视觉分镜…`
+            : '等待 Stage 3A 完成',
         status: hasSb ? 'done' : hasAudio && isRunning ? 'running' : 'pending',
       },
       {
@@ -161,11 +168,32 @@ export function LessonLiveProgressCard({
     );
   } else if (isS4) {
     const s4 = la?.stage4;
+    const jobPct = typeof liveJob.progress === 'number' ? liveJob.progress : 5;
+    const d1Running =
+      la?.steps?.['D1_render_assets']?.status === 'RUNNING' ||
+      (isRunning && jobPct < 78);
+    const d2Running =
+      !d1Running &&
+      (la?.steps?.['D2_compose_and_qa']?.status === 'RUNNING' ||
+        (isRunning && jobPct >= 78));
     const totalA = s4?.total_assets || 0;
     const doneA = s4?.rendered_assets || 0;
-    const allAssetsDone = totalA > 0 && doneA >= totalA;
-    if (totalA > 0 && !s4?.has_mp4) {
-      computedPct = Math.max(computedPct, 10 + Math.round((doneA / totalA) * 68));
+    const codingA = (s4?.assets || []).filter((a) => a.has_source && !a.is_rendered).length;
+    const allAssetsDone = !d1Running && (d2Running || (totalA > 0 && doneA >= totalA));
+    const d3Started =
+      d2Running &&
+      (jobPct >= 90 || liveJob.logs.some((line) => line.includes('[D3]')));
+
+    // Ignore stale Fast lesson.mp4 / media_qa_report.json while D1 or D2 is actively running!
+    const s4Mp4FreshDone = (!d1Running && !d2Running && Boolean(s4?.has_mp4)) || d3Started;
+    const s4QaFreshDone = !d1Running && !d2Running && Boolean(s4?.has_qa);
+
+    if (d1Running && totalA > 0) {
+      computedPct = Math.min(78, Math.max(8, 10 + Math.round((doneA / totalA) * 68)));
+    } else if (d2Running && !d3Started) {
+      computedPct = Math.max(80, Math.min(90, computedPct));
+    } else if (d3Started) {
+      computedPct = Math.max(92, Math.min(99, computedPct));
     }
 
     subSteps.push(
@@ -174,25 +202,31 @@ export function LessonLiveProgressCard({
         title: '逐镜视觉资产渲染',
         detail:
           totalA > 0
-            ? `已完成 ${doneA} / ${totalA} 个镜头（含防穿模质检）`
-            : '准备渲染镜头资产…',
+            ? allAssetsDone
+              ? `全部 ${totalA} 个镜头已渲染完成`
+              : `已完成 ${doneA} / ${totalA} 镜${codingA > 0 ? ` · ${codingA} 镜渲染中` : ''}（含防穿模质检）`
+            : '准备并发生成与渲染镜头资产…',
         status: allAssetsDone ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
         code: '4-2',
         title: '本地 FFmpeg 合成 MP4',
-        detail: s4?.has_mp4
+        detail: s4Mp4FreshDone
           ? 'lesson.mp4 已合成'
-          : allAssetsDone
-            ? '正在烧录开源字体字幕并压制 1080p MP4…'
-            : '等待全部镜头渲染',
-        status: s4?.has_mp4 ? 'done' : allAssetsDone && isRunning ? 'running' : 'pending',
+          : d2Running
+            ? '正在烧录无底框自适应字幕并压制 1080p MP4…'
+            : '等待 4-1 全部镜头渲染完成',
+        status: s4Mp4FreshDone ? 'done' : d2Running && isRunning ? 'running' : 'pending',
       },
       {
         code: '4-3',
         title: '音画质检与关键帧抽帧',
-        detail: s4?.has_qa ? 'media_qa_report.json 已通过' : s4?.has_mp4 ? '执行音画同步与抽帧检查…' : '等待 MP4 合成',
-        status: s4?.has_qa ? 'done' : s4?.has_mp4 && isRunning ? 'running' : 'pending',
+        detail: s4QaFreshDone
+          ? 'media_qa_report.json 已通过'
+          : d3Started
+            ? '正在执行音画同步质检与关键帧抽帧…'
+            : '等待 4-2 MP4 合成完成',
+        status: s4QaFreshDone ? 'done' : d3Started && isRunning ? 'running' : 'pending',
       },
     );
   }

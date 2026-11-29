@@ -1710,11 +1710,16 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             atype = str(a.get("asset_type", "svg"))
             ext_map = {"svg": ".svg", "html_anim": ".html", "remotion_motion": ".tsx"}
             has_src = (s4_assets_dir / f"{aid}{ext_map.get(atype, '.svg')}").exists()
-            is_rendered = (
-                (s4_assets_dir / f"{aid}.png").exists()
-                or (s4_assets_dir / f"{aid}.mp4").exists()
-                or ((s4_assets_dir / f"{aid}_frames").is_dir() and any((s4_assets_dir / f"{aid}_frames").glob("*.png")))
-            )
+            if atype == "svg":
+                is_rendered = (s4_assets_dir / f"{aid}.png").exists()
+            elif atype == "html_anim":
+                is_rendered = (s4_assets_dir / f"{aid}_preview.png").exists() and (
+                    s4_assets_dir / f"{aid}_frames" / "frame_00001.png"
+                ).exists()
+            elif atype == "remotion_motion":
+                is_rendered = (s4_assets_dir / f"{aid}.mp4").exists()
+            else:
+                is_rendered = (s4_assets_dir / f"{aid}.png").exists() or (s4_assets_dir / f"{aid}.mp4").exists()
             s4_asset_progress.append(
                 {
                     "asset_id": aid,

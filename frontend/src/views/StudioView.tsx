@@ -146,6 +146,13 @@ export function StudioView({
     void loadLesson(false);
   }, [effectivePid, effectiveLid]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Immediately refresh intermediate artifacts whenever live job transitions stage (e.g. stage3 -> stage4)
+  useEffect(() => {
+    if (isLessonRunning && lessonLiveJob?.stage && effectivePid && effectiveLid) {
+      void loadLesson(true);
+    }
+  }, [isLessonRunning, lessonLiveJob?.stage, effectivePid, effectiveLid, loadLesson]);
+
   // Gentle 4-second background polling ONLY while a lesson job is running so intermediate WAVs/assets update live
   useEffect(() => {
     if (!isLessonRunning || !effectivePid || !effectiveLid) return;
