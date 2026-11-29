@@ -7,6 +7,7 @@ and full Stage 1~4 review / manual-edit / full-auto & semi-auto step-gate APIs.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import re
@@ -273,13 +274,42 @@ class DownloadModelsRequest(BaseModel):
     models: list[Literal["tts", "asr", "aligner"]] = Field(default_factory=list)
 
 
+def _install_win_proactor_disconnect_filter() -> None:
+    """Silence harmless Windows ProactorEventLoop WinError 10054 noise when browsers abort video Range/CDP sockets."""
+    if os.name != "nt":
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    prev_handler = loop.get_exception_handler()
+
+    def _handler(cur_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        msg = str(context.get("message") or "")
+        if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+            if "_call_connection_lost" in msg or "_ProactorBasePipeTransport" in msg:
+                return
+        if prev_handler is not None:
+            prev_handler(cur_loop, context)
+        else:
+            cur_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
 def create_web_app(projects_root: Path | None = None) -> FastAPI:
     repo_root = get_repo_root()
     proj_root = (projects_root or (repo_root / "projects")).resolve()
     proj_root.mkdir(parents=True, exist_ok=True)
     jobs = JobManager()
 
-    app = FastAPI(title="Doc2Lecture Local Web Studio", version="1.0.0")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        _install_win_proactor_disconnect_filter()
+        yield
+
+    app = FastAPI(title="Doc2Lecture Local Web Studio", version="1.0.0", lifespan=_lifespan)
 
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
