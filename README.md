@@ -71,7 +71,7 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 
 ```powershell
 # 1. 克隆仓库并安装 Python 依赖
-git clone <your-repo-url>
+git clone https://github.com/miomiora/Doc2Lecture.git
 cd Doc2Lecture
 uv sync --extra dev
 
