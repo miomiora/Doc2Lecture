@@ -73,13 +73,13 @@ export function LessonLiveProgressCard({
     const b2Done = Boolean(s2?.has_final);
     subSteps.push(
       {
-        code: 'B1',
+        code: '2-1',
         title: '教学资料包拼装',
         detail: b1Done ? 'lesson_spec + material_pack 已生成' : '正在抽取知识点与原书页…',
         status: b1Done ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
-        code: 'B2',
+        code: '2-2',
         title: '口播逐字稿撰写',
         detail: b2Done
           ? 'script_final.json 已定稿'
@@ -91,7 +91,7 @@ export function LessonLiveProgressCard({
         status: b2Done || b2Drafts > 0 ? 'done' : b1Done && isRunning ? 'running' : 'pending',
       },
       {
-        code: 'B3',
+        code: '2-3',
         title: '技术/教学并行双审',
         detail: s2?.has_audit
           ? '双审报告已生成'
@@ -103,10 +103,12 @@ export function LessonLiveProgressCard({
     );
   } else if (isS3) {
     const s3 = la?.stage3;
+    const c1StepStatus = la?.steps?.['C1_audio_pipeline']?.status;
+    const c1Running = c1StepStatus === 'RUNNING';
     const totalP = s3?.total_paragraphs || detail.stage2.script_final?.paragraphs.length || 0;
     const rawCnt = s3?.raw_wav_pids?.length || 0;
     const alignCnt = s3?.alignment_pids?.length || 0;
-    const hasAudio = Boolean(s3?.has_audio_manifest && s3?.has_narration);
+    const hasAudio = !c1Running && Boolean(s3?.has_audio_manifest && s3?.has_narration);
     const hasSb = Boolean(s3?.has_storyboard);
     const hasTl = Boolean(s3?.has_timeline);
 
@@ -119,40 +121,40 @@ export function LessonLiveProgressCard({
 
     subSteps.push(
       {
-        code: 'C1-TTS',
-        title: '本地 GPU 逐段配音',
+        code: '3A-1',
+        title: '逐段 GPU 配音',
         detail: hasAudio
           ? `全部 ${totalP} 段 WAV 已合成`
           : rawCnt > 0
             ? `已生成 ${rawCnt} / ${totalP} 段 WAV`
             : '正在加载 Qwen3-TTS 合成语音…',
-        status: hasAudio || (totalP > 0 && rawCnt >= totalP) ? 'done' : isRunning ? 'running' : 'pending',
+        status: hasAudio || (!c1Running && totalP > 0 && rawCnt >= totalP) ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
-        code: 'C1-对齐',
-        title: '响度合并 / 词级对齐 / ASR',
+        code: '3A-2',
+        title: '合并 / 对齐 / ASR',
         detail: hasAudio
           ? `narration.wav + ${alignCnt} 段词级对齐完成`
-          : alignCnt > 0
-            ? `已对齐 ${alignCnt} / ${totalP} 段`
-            : rawCnt >= totalP && totalP > 0
-              ? '正在合并音频、词级对齐与 ASR 校核…'
+          : c1Running && rawCnt >= totalP && totalP > 0
+            ? '正在合并音频、词级对齐与 ASR 校核…'
+            : alignCnt > 0
+              ? `已对齐 ${alignCnt} / ${totalP} 段`
               : '等待逐段配音完成',
         status: hasAudio
           ? 'done'
-          : (alignCnt > 0 || (totalP > 0 && rawCnt >= totalP)) && isRunning
+          : (c1Running && totalP > 0 && rawCnt >= totalP) || (alignCnt > 0 && isRunning)
             ? 'running'
             : 'pending',
       },
       {
-        code: 'C2',
+        code: '3B-1',
         title: `${detail.lesson_status.storyboard_mode.toUpperCase()} 视觉分镜设计`,
-        detail: hasSb ? 'storyboard.json + asset_manifest 已生成' : hasAudio ? '大模型按语速节拍设计分镜中…' : '等待配音与对齐',
+        detail: hasSb ? 'storyboard.json + asset_manifest 已生成' : hasAudio ? '大模型按语速节拍设计分镜中…' : '等待 Stage 3A 完成',
         status: hasSb ? 'done' : hasAudio && isRunning ? 'running' : 'pending',
       },
       {
-        code: 'C3',
-        title: '毫秒时间轴 & 字幕编译',
+        code: '3B-2',
+        title: '时间轴 & 字幕编译',
         detail: hasTl ? 'timeline.json + lesson.srt 已编译' : hasSb ? '编译时间轴中…' : '等待分镜完成',
         status: hasTl ? 'done' : hasSb && isRunning ? 'running' : 'pending',
       },
@@ -168,7 +170,7 @@ export function LessonLiveProgressCard({
 
     subSteps.push(
       {
-        code: 'D1',
+        code: '4-1',
         title: '逐镜视觉资产渲染',
         detail:
           totalA > 0
@@ -177,7 +179,7 @@ export function LessonLiveProgressCard({
         status: allAssetsDone ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
-        code: 'D2',
+        code: '4-2',
         title: '本地 FFmpeg 合成 MP4',
         detail: s4?.has_mp4
           ? 'lesson.mp4 已合成'
@@ -187,7 +189,7 @@ export function LessonLiveProgressCard({
         status: s4?.has_mp4 ? 'done' : allAssetsDone && isRunning ? 'running' : 'pending',
       },
       {
-        code: 'D3',
+        code: '4-3',
         title: '音画质检与关键帧抽帧',
         detail: s4?.has_qa ? 'media_qa_report.json 已通过' : s4?.has_mp4 ? '执行音画同步与抽帧检查…' : '等待 MP4 合成',
         status: s4?.has_qa ? 'done' : s4?.has_mp4 && isRunning ? 'running' : 'pending',
