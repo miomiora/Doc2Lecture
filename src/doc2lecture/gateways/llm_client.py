@@ -88,19 +88,34 @@ class OpenAICompatClient:
 
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
-        api_key = config.resolve_api_key() or "EMPTY_KEY"
+        primary_key = config.resolve_api_key_for_role("default") or "EMPTY_KEY"
+        primary_url = config.resolve_base_url_for_role("default")
         self._client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=config.resolve_base_url(),
+            api_key=primary_key,
+            base_url=primary_url,
             timeout=config.timeout_seconds,
             max_retries=2,
         )
+        visual_key = config.resolve_api_key_for_role("visual_coder") or "EMPTY_KEY"
+        visual_url = config.resolve_base_url_for_role("visual_coder")
+        if visual_key == primary_key and visual_url == primary_url:
+            self._visual_client = self._client
+        else:
+            self._visual_client = AsyncOpenAI(
+                api_key=visual_key,
+                base_url=visual_url,
+                timeout=config.timeout_seconds,
+                max_retries=2,
+            )
         self._json_object_supported: bool = config.structured_mode in ("auto", "json_object")
+
+    def _client_for_role(self, role: str) -> AsyncOpenAI:
+        return self._visual_client if self.config.is_visual_role(role) else self._client
 
     async def ping(self) -> tuple[bool, str]:
         api_key = self.config.resolve_api_key()
         if not api_key:
-            return False, f"Missing API key (set {self.config.api_key_env} in .env or environment)."
+            return False, f"Missing API key (set {self.config.api_key_env} in .env or Settings)."
         try:
             model = self.config.model_for_role("default")
             resp = await self._client.chat.completions.create(
@@ -110,9 +125,26 @@ class OpenAICompatClient:
                 temperature=0.0,
             )
             content = (resp.choices[0].message.content or "").strip()
-            return True, f"Connected ({self.config.resolve_base_url()} | model={model} | reply='{content[:20]}')"
+            msg = f"写稿模型 OK ({self.config.resolve_base_url()} | {model} | '{content[:12]}')"
         except Exception as exc:
-            return False, f"LLM connection failed: {exc}"
+            return False, f"写稿模型连通失败: {exc}"
+
+        vis_url = self.config.resolve_base_url_for_role("visual_coder")
+        vis_model = self.config.model_for_role("visual_coder")
+        vis_own_key = self.config.resolve_visual_own_api_key()
+        if vis_url != self.config.resolve_base_url() or vis_own_key or vis_model != model:
+            try:
+                v_resp = await self._visual_client.chat.completions.create(
+                    model=vis_model,
+                    messages=[{"role": "user", "content": "Reply with OK"}],
+                    max_tokens=8,
+                    temperature=0.0,
+                )
+                v_content = (v_resp.choices[0].message.content or "").strip()
+                msg += f" | 视觉模型 OK ({vis_url} | {vis_model} | '{v_content[:12]}')"
+            except Exception as exc:
+                return False, f"{msg} | 视觉模型连通失败 ({vis_url} | {vis_model}): {exc}"
+        return True, msg
 
     async def complete_structured(
         self,
@@ -136,7 +168,7 @@ class OpenAICompatClient:
 
         last_err: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
-            raw_content = await self._chat_call(model=model, messages=messages, want_json=True)
+            raw_content = await self._chat_call(role=role, model=model, messages=messages, want_json=True)
             json_str = extract_json_payload(raw_content)
             try:
                 return response_model.model_validate_json(json_str)
@@ -168,7 +200,7 @@ class OpenAICompatClient:
             {"role": "system", "content": system_prompt.strip()},
             {"role": "user", "content": user_prompt},
         ]
-        raw = await self._chat_call(model=model, messages=messages, want_json=False)
+        raw = await self._chat_call(role=role, model=model, messages=messages, want_json=False)
         return extract_code_payload(raw, expected_tag=expected_tag)
 
     async def complete_vision_structured(
@@ -180,6 +212,7 @@ class OpenAICompatClient:
         response_model: type[TModel],
     ) -> TModel:
         model = self.config.model_for_role(role)
+        client = self._client_for_role(role)
         schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, indent=2)
         content_parts: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
         for img_path in image_paths[:8]:
@@ -189,7 +222,7 @@ class OpenAICompatClient:
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
                 )
 
-        resp = await self._client.chat.completions.create(
+        resp = await client.chat.completions.create(
             model=model,
             messages=[
                 {
@@ -206,10 +239,12 @@ class OpenAICompatClient:
 
     async def _chat_call(
         self,
+        role: str,
         model: str,
         messages: list[dict[str, str]],
         want_json: bool,
     ) -> str:
+        client = self._client_for_role(role)
         use_json_fmt = want_json and self._json_object_supported and self.config.structured_mode != "prompt_only"
         try:
             kwargs: dict[str, object] = {
@@ -220,16 +255,16 @@ class OpenAICompatClient:
             }
             if use_json_fmt:
                 kwargs["response_format"] = {"type": "json_object"}
-            resp = await self._client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+            resp = await client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
             return resp.choices[0].message.content or ""
         except APIStatusError as exc:
             if exc.status_code in (400, 422) and self.config.max_tokens > 32768 and "max_tokens" in str(exc).lower():
                 self.config.max_tokens = 32768
-                return await self._chat_call(model=model, messages=messages, want_json=want_json)
+                return await self._chat_call(role=role, model=model, messages=messages, want_json=want_json)
             # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
             if use_json_fmt and exc.status_code in (400, 422) and self.config.structured_mode == "auto":
                 self._json_object_supported = False
-                resp = await self._client.chat.completions.create(
+                resp = await client.chat.completions.create(
                     model=model,
                     messages=messages,  # type: ignore[arg-type]
                     temperature=self.config.temperature,

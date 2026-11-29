@@ -1,5 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Activity, Plus, Save, ShieldCheck, Trash2, Volume2 } from 'lucide-react';
+import {
+  Activity,
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Plus,
+  Save,
+  ShieldCheck,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
   Badge,
@@ -10,13 +21,15 @@ import {
   Topbar,
   useToast,
 } from '../components';
-import type { SettingsResponse, StoryboardMode } from '../types';
+import type { EnvHealth, JobRecord, SettingsResponse, StoryboardMode } from '../types';
 
 export interface SettingsViewProps {
+  env: EnvHealth | null;
   onRefreshEnv: (pingLlm?: boolean) => Promise<void>;
+  onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
-export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
+export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProps) {
   const { toast } = useToast();
   const [data, setData] = useState<SettingsResponse | null>(null);
   const [saving, setSaving] = useState(false);
@@ -29,10 +42,20 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
   const [gapMs, setGapMs] = useState(480);
   const [storyboardMode, setStoryboardMode] = useState<StoryboardMode>('fast');
   const [maxSceneSec, setMaxSceneSec] = useState(36);
-  const [enableVisionQa, setEnableVisionQa] = useState(true);
+  const [assetConcurrency, setAssetConcurrency] = useState(6);
+  const [enableVisionQa, setEnableVisionQa] = useState(false);
+
+  // Dual LLM config: Writing/Planning model vs Visual/Video Code model (independent Base URL + API Key)
   const [llmBaseUrl, setLlmBaseUrl] = useState('');
   const [llmDefaultModel, setLlmDefaultModel] = useState('');
+  const [llmApiKeyInput, setLlmApiKeyInput] = useState('');
+  const [showPrimaryKey, setShowPrimaryKey] = useState(false);
+
+  const [llmVisualBaseUrl, setLlmVisualBaseUrl] = useState('');
   const [llmVisualModel, setLlmVisualModel] = useState('');
+  const [llmVisualApiKeyInput, setLlmVisualApiKeyInput] = useState('');
+  const [showVisualKey, setShowVisualKey] = useState(false);
+  const [clearVisualKey, setClearVisualKey] = useState(false);
 
   const [terms, setTerms] = useState<Record<string, string>>({});
   const [newTerm, setNewTerm] = useState('');
@@ -50,9 +73,11 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
         setGapMs(res.config.tts?.gap_ms || 480);
         setStoryboardMode(res.config.pipeline?.storyboard_mode || 'fast');
         setMaxSceneSec(res.config.pipeline?.max_scene_seconds_pro || 36);
+        setAssetConcurrency(res.config.pipeline?.asset_concurrency || 6);
         setEnableVisionQa(Boolean(res.config.pipeline?.enable_vision_qa));
         setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
         setLlmDefaultModel(res.config.llm?.default_model || '');
+        setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
         setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
         setTerms({ ...(res.pronunciation_terms || {}) });
       } catch (err) {
@@ -74,19 +99,43 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
           gap_ms: gapMs,
           storyboard_mode: storyboardMode,
           max_scene_seconds_pro: maxSceneSec,
+          asset_concurrency: assetConcurrency,
           enable_vision_qa: enableVisionQa,
           llm_base_url: llmBaseUrl,
           llm_default_model: llmDefaultModel,
+          llm_api_key: llmApiKeyInput.trim() || undefined,
+          llm_visual_base_url: llmVisualBaseUrl,
           llm_visual_model: llmVisualModel,
+          llm_visual_api_key: clearVisualKey ? undefined : llmVisualApiKeyInput.trim() || undefined,
+          clear_visual_api_key: clearVisualKey,
           pronunciation_terms: terms,
         }),
       });
       setData(updated);
-      toast('画面、声音、术语读音与大模型配置已保存到本地！', 'success');
+      setLlmApiKeyInput('');
+      setLlmVisualApiKeyInput('');
+      setClearVisualKey(false);
+      toast('画面、声音、术语读音与双模型接口/API Key 已保存并立即生效！', 'success');
+      void onRefreshEnv(false);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDownloadMissingModels() {
+    try {
+      const job = await apiRequest<JobRecord>('/api/env/download-models', {
+        method: 'POST',
+        body: JSON.stringify({ models: env?.missing_models || [] }),
+      });
+      toast('已启动 Qwen3 本地模型下载任务，进度见顶部状态栏', 'info');
+      onTrackJob(job, () => {
+        void onRefreshEnv(false);
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
     }
   }
 
@@ -273,8 +322,47 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
                       onChange={(e) => setMaxSceneSec(Number(e.target.value))}
                     />
                   </div>
+
+                  <div>
+                    <div className="field-label">
+                      Stage 4 并发资产生成数（asset_concurrency）：{assetConcurrency} 路
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={10}
+                      value={assetConcurrency}
+                      style={{ width: '100%' }}
+                      onChange={(e) => setAssetConcurrency(Number(e.target.value))}
+                    />
+                    <div className="card-sub" style={{ marginTop: 2 }}>
+                      推荐 6 路：可大幅缩短 Stage 4 多镜头代码生成排队时间；显卡/API 限流时可调低。
+                    </div>
+                  </div>
                 </div>
               </Card>
+
+              {env?.missing_models && env.missing_models.length > 0 && (
+                <Card style={{ borderColor: '#F59E0B', background: '#FFFBEB' }}>
+                  <CardHeader
+                    title="检测到本地 Qwen3 语音/对齐权重缺失"
+                    subtitle={`缺失组件：${env.missing_models.join('、')}（首次部署新环境需下载约 5GB 模型权重）`}
+                    right={
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Download size={14} />}
+                        onClick={() => void handleDownloadMissingModels()}
+                      >
+                        一键下载缺失模型
+                      </Button>
+                    }
+                  />
+                  <div className="card-sub">
+                    将自动从 ModelScope 下载到仓库本地 <span className="mono">models/</span> 目录，下载期间可照常浏览界面。
+                  </div>
+                </Card>
+              )}
             </div>
 
             {/* Right Column: Voice, Pronunciation Dict & LLM */}
@@ -367,7 +455,8 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
 
               <Card>
                 <CardHeader
-                  title="大模型接口与分工配置"
+                  title="大模型接口与独立 API Key 配置"
+                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（密钥仅保存在本地 .env）"
                   right={
                     <Button
                       size="sm"
@@ -377,7 +466,7 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
                         setPinging(true);
                         try {
                           await onRefreshEnv(true);
-                          toast('LLM 连通性测试已完成', 'success');
+                          toast('双模型连通性测试已完成，详情见下方状态', 'success');
                         } finally {
                           setPinging(false);
                         }
@@ -387,31 +476,208 @@ export function SettingsView({ onRefreshEnv }: SettingsViewProps) {
                     </Button>
                   }
                 />
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div>
-                    <label className="field-label">API Base URL</label>
-                    <input
-                      className="input mono"
-                      value={llmBaseUrl}
-                      onChange={(e) => setLlmBaseUrl(e.target.value)}
-                    />
+
+                {env?.llm && (
+                  <div
+                    className="para-card"
+                    style={{
+                      marginBottom: 14,
+                      borderColor: env.llm.ok ? '#A7F3D0' : '#FECACA',
+                      background: env.llm.ok ? '#ECFDF5' : '#FEF2F2',
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong>{env.llm.ok ? '✓ 接口状态：' : '⚠ 接口异常：'}</strong>
+                    <span className="mono">{env.llm.detail}</span>
                   </div>
-                  <div className="grid-2" style={{ gap: 12 }}>
-                    <div>
-                      <label className="field-label">默认主力模型</label>
-                      <input
-                        className="input mono"
-                        value={llmDefaultModel}
-                        onChange={(e) => setLlmDefaultModel(e.target.value)}
-                      />
+                )}
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {/* Model 1: Writing & Planning */}
+                  <div className="para-card" style={{ marginBottom: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>
+                        1. 写稿与课程规划模型（Stage 1~3：大纲 / 讲稿 / 双审 / 分镜）
+                      </div>
+                      {data.llm_secrets?.primary_key_configured ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 已配置 {data.llm_secrets.primary_key_masked}
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">未配置 Key</Badge>
+                      )}
                     </div>
-                    <div>
-                      <label className="field-label">视觉绘图模型（visual_coder）</label>
-                      <input
-                        className="input mono"
-                        value={llmVisualModel}
-                        onChange={(e) => setLlmVisualModel(e.target.value)}
-                      />
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">API Base URL</label>
+                          <input
+                            className="input mono"
+                            placeholder="https://api.deepseek.com"
+                            value={llmBaseUrl}
+                            onChange={(e) => setLlmBaseUrl(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">写稿主力模型 ID</label>
+                          <input
+                            className="input mono"
+                            placeholder="deepseek-v4-pro"
+                            value={llmDefaultModel}
+                            onChange={(e) => setLlmDefaultModel(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="field-label">
+                          写稿模型 API Key（写入本地 <span className="mono">.env</span> 的{' '}
+                          <span className="mono">{data.llm_secrets?.primary_key_env || 'D2L_LLM_API_KEY'}</span>）
+                        </label>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type={showPrimaryKey ? 'text' : 'password'}
+                            className="input mono"
+                            autoComplete="off"
+                            placeholder={
+                              data.llm_secrets?.primary_key_configured
+                                ? `已保存 ${data.llm_secrets.primary_key_masked}（留空保持不变，填写则覆盖）`
+                                : '请输入 sk-... 密钥'
+                            }
+                            value={llmApiKeyInput}
+                            onChange={(e) => setLlmApiKeyInput(e.target.value)}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={showPrimaryKey ? '隐藏密钥' : '显示密钥'}
+                            onClick={() => setShowPrimaryKey((v) => !v)}
+                          >
+                            {showPrimaryKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Model 2: Visual & Video Production */}
+                  <div className="para-card" style={{ marginBottom: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>
+                        2. 视觉画面与动效代码模型（Stage 4：SVG / HTML 动效 / Remotion）
+                      </div>
+                      {clearVisualKey ? (
+                        <Badge tone="blue">保存后将复用写稿模型 Key</Badge>
+                      ) : data.llm_secrets?.visual_key_configured ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 独立 Key {data.llm_secrets.visual_key_masked}
+                        </Badge>
+                      ) : (
+                        <Badge tone="gray">当前复用写稿模型 Key</Badge>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">视觉模型独立 Base URL（可选）</label>
+                          <input
+                            className="input mono"
+                            placeholder="留空则复用上方写稿模型 Base URL"
+                            value={llmVisualBaseUrl}
+                            onChange={(e) => setLlmVisualBaseUrl(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">视觉代码模型 ID（visual_coder）</label>
+                          <input
+                            className="input mono"
+                            placeholder="deepseek-flash / claude / gemini 等"
+                            value={llmVisualModel}
+                            onChange={(e) => setLlmVisualModel(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <label className="field-label">
+                            视觉模型独立 API Key（可选，写入{' '}
+                            <span className="mono">
+                              {data.llm_secrets?.visual_key_env || 'D2L_VISUAL_LLM_API_KEY'}
+                            </span>
+                            ）
+                          </label>
+                          {data.llm_secrets?.visual_key_configured && !clearVisualKey && (
+                            <button
+                              type="button"
+                              style={{
+                                border: 'none',
+                                background: 'none',
+                                color: '#DC2626',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                                padding: 0,
+                              }}
+                              onClick={() => {
+                                setClearVisualKey(true);
+                                setLlmVisualApiKeyInput('');
+                              }}
+                            >
+                              清除独立 Key（改回复用写稿 Key）
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type={showVisualKey ? 'text' : 'password'}
+                            className="input mono"
+                            autoComplete="off"
+                            disabled={clearVisualKey}
+                            placeholder={
+                              clearVisualKey
+                                ? '已标记清除，点击右上角「保存全部配置」后生效'
+                                : data.llm_secrets?.visual_key_configured
+                                  ? `已保存独立 Key ${data.llm_secrets.visual_key_masked}（留空保持不变）`
+                                  : '留空则自动复用写稿模型 API Key；若使用不同服务商请在此填写'
+                            }
+                            value={llmVisualApiKeyInput}
+                            onChange={(e) => setLlmVisualApiKeyInput(e.target.value)}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={showVisualKey ? '隐藏密钥' : '显示密钥'}
+                            onClick={() => setShowVisualKey((v) => !v)}
+                          >
+                            {showVisualKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </Button>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>

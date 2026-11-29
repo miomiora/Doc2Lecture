@@ -210,8 +210,10 @@ async def run_local_audio_pipeline(
     alignments_map: dict[str, dict[str, Any]] = {}
     any_failed = False
 
-    # Step 1 & 2: Local Qwen3-TTS -> FFmpeg loudness preprocess per paragraph
+    # Step 1 & 2: Batched local Qwen3-TTS -> FFmpeg loudness preprocess per paragraph
     try:
+        prepared_items: list[tuple[str, str, Path, Path, str, bool]] = []
+        tts_batch_items: list[tuple[str, Path]] = []
         for pid_raw, narration_raw in script_items:
             pid = pid_raw.strip()
             narration = narration_raw.strip()
@@ -225,16 +227,22 @@ async def run_local_audio_pipeline(
                     need_tts = False
 
             if need_tts:
-                await tts_engine.synthesize_to_file(
-                    text=narration,
-                    output_path=raw_wav,
-                    voice_id=voice_id,
-                    language=language,
-                    instruct=instruct,
-                    apply_pronunciation_dict=True,
-                )
-                hash_file.write_text(cache_key, encoding="utf-8")
+                tts_batch_items.append((narration, raw_wav))
+            prepared_items.append((pid, narration, raw_wav, hash_file, cache_key, need_tts))
 
+        if tts_batch_items:
+            await tts_engine.synthesize_batch(
+                items=tts_batch_items,
+                voice_id=voice_id,
+                language=language,
+                instruct=instruct,
+                apply_pronunciation_dict=True,
+            )
+            for _, _, raw_wav, hash_file, cache_key, need_tts in prepared_items:
+                if need_tts and raw_wav.exists() and raw_wav.stat().st_size > 44:
+                    hash_file.write_text(cache_key, encoding="utf-8")
+
+        for pid, narration, raw_wav, _, _, _ in prepared_items:
             proc_wav = proc_dir / f"{pid}.wav"
             try:
                 await asyncio.to_thread(_preprocess_wav, raw_wav, proc_wav)

@@ -56,6 +56,8 @@ def test_spa_and_fonts_served(tmp_path: Path) -> None:
 
 
 def test_settings_and_env_endpoints(tmp_path: Path) -> None:
+    from doc2lecture.config import LLMConfig, mask_secret
+
     app = create_web_app(projects_root=tmp_path)
     client = TestClient(app)
 
@@ -64,12 +66,40 @@ def test_settings_and_env_endpoints(tmp_path: Path) -> None:
     env_data = env_resp.json()
     assert "llm" in env_data
     assert isinstance(env_data["components"], list)
+    assert isinstance(env_data["missing_models"], list)
 
     settings_resp = client.get("/api/settings")
     assert settings_resp.status_code == 200
     sdata = settings_resp.json()
     assert len(sdata["theme_presets"]) == 3
     assert len(sdata["voices"]) >= 3
+    assert "llm_secrets" in sdata
+    assert sdata["config"]["llm"]["api_key"] is None
+    assert sdata["config"]["llm"]["visual_api_key"] is None
+
+    # Verify independent visual_coder base_url + API key routing and fallback
+    dual_cfg = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-primary-12345678",
+        default_model="deepseek-v4-pro",
+        visual_base_url="https://api.anthropic.example/v1",
+        visual_api_key="sk-visual-99998888",
+        role_models={"visual_coder": "claude-sonnet"},
+    )
+    assert dual_cfg.resolve_base_url_for_role("script_writer") == "https://api.deepseek.com"
+    assert dual_cfg.resolve_api_key_for_role("script_writer") == "sk-primary-12345678"
+    assert dual_cfg.resolve_base_url_for_role("visual_coder") == "https://api.anthropic.example/v1"
+    assert dual_cfg.resolve_api_key_for_role("visual_coder") == "sk-visual-99998888"
+    assert mask_secret("sk-primary-12345678") == "sk-p****5678"
+
+    shared_cfg = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-primary-12345678",
+        visual_base_url=None,
+        visual_api_key=None,
+    )
+    assert shared_cfg.resolve_base_url_for_role("visual_coder") == "https://api.deepseek.com"
+    assert shared_cfg.resolve_api_key_for_role("visual_coder") == "sk-primary-12345678"
 
 
 def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> None:

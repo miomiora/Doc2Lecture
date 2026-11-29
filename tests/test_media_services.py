@@ -8,7 +8,7 @@ import pytest
 
 from audio_processing.app import _compute_cer, _find_term_mismatches
 from media_common.env import escape_ffmpeg_filter_path, safe_resolve_under
-from tts_service.app import _apply_pronunciation, _detect_language
+from tts_service.app import _apply_pronunciation, _detect_language, _split_tts_chunks
 from video_production.app import (
     TimelineAudio,
     TimelineDoc,
@@ -39,6 +39,12 @@ def test_tts_helpers() -> None:
     assert _detect_language("Hello world ReAct") == "English"
     out = _apply_pronunciation("ReAct 和 RAG 的架构", {"ReAct": "Re-Act", "RAG": "R-A-G"})
     assert out == "Re-Act 和 R-A-G 的架构"
+
+    long_para = "这是第一句比较长的讲解内容用于测试断句功能。" * 10
+    chunks = _split_tts_chunks(long_para, max_chars=80)
+    assert len(chunks) >= 3
+    assert all(len(c) <= 80 for c in chunks)
+    assert "".join(chunks) == long_para
 
 
 def test_audio_verification_helpers() -> None:

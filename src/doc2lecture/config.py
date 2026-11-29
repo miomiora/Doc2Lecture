@@ -37,11 +37,59 @@ def _normalize_model_id(raw_model: str, base_url: str) -> str:
     return m
 
 
+def mask_secret(secret: str) -> str:
+    """Mask an API key for safe display in UI/logs (e.g. sk-****8f2a)."""
+    s = (secret or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}****{s[-4:]}"
+
+
+def upsert_dotenv_file(dotenv_path: Path, updates: dict[str, str | None]) -> None:
+    """Update or remove keys in .env and sync os.environ immediately (no server restart needed)."""
+    existing_lines = dotenv_path.read_text(encoding="utf-8").splitlines() if dotenv_path.exists() else []
+    remaining = dict(updates)
+    new_lines: list[str] = []
+
+    for raw_line in existing_lines:
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in remaining:
+                val = remaining.pop(k)
+                if val is None or val == "":
+                    os.environ.pop(k, None)
+                    continue
+                new_lines.append(f'{k}="{val}"')
+                os.environ[k] = val
+                continue
+        new_lines.append(raw_line)
+
+    for k, val in remaining.items():
+        if val is None or val == "":
+            os.environ.pop(k, None)
+            continue
+        new_lines.append(f'{k}="{val}"')
+        os.environ[k] = val
+
+    dotenv_path.parent.mkdir(parents=True, exist_ok=True)
+    dotenv_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+
+
+VISUAL_LLM_ROLES = {"visual_coder", "visual_qa"}
+
+
 class LLMConfig(BaseModel):
     base_url: str = "https://api.deepseek.com"
     api_key_env: str = "D2L_LLM_API_KEY"
     api_key: str | None = None
     default_model: str = "deepseek-flash"
+    # Optional dedicated endpoint & API key for visual/video code generation (visual_coder, visual_qa)
+    visual_base_url: str | None = None
+    visual_api_key_env: str = "D2L_VISUAL_LLM_API_KEY"
+    visual_api_key: str | None = None
     role_models: dict[str, str | None] = Field(default_factory=dict)
     temperature: float = 0.2
     max_tokens: int = 8192
@@ -49,16 +97,41 @@ class LLMConfig(BaseModel):
     max_retries: int = 2
     structured_mode: Literal["auto", "json_object", "prompt_only"] = "auto"
 
+    @staticmethod
+    def is_visual_role(role: str) -> bool:
+        return role in VISUAL_LLM_ROLES
+
     def resolve_api_key(self) -> str:
         if self.api_key:
             return self.api_key
         return os.environ.get(self.api_key_env, "") or os.environ.get("OPENAI_API_KEY", "")
 
+    def resolve_visual_own_api_key(self) -> str:
+        if self.visual_api_key:
+            return self.visual_api_key
+        return os.environ.get(self.visual_api_key_env, "")
+
+    def resolve_api_key_for_role(self, role: str) -> str:
+        if self.is_visual_role(role):
+            own = self.resolve_visual_own_api_key()
+            if own:
+                return own
+        return self.resolve_api_key()
+
     def resolve_base_url(self) -> str:
         return os.environ.get("D2L_LLM_BASE_URL", self.base_url)
 
+    def resolve_base_url_for_role(self, role: str) -> str:
+        if self.is_visual_role(role):
+            env_url = os.environ.get("D2L_VISUAL_LLM_BASE_URL", "").strip()
+            if env_url:
+                return env_url
+            if self.visual_base_url and self.visual_base_url.strip():
+                return self.visual_base_url.strip()
+        return self.resolve_base_url()
+
     def model_for_role(self, role: str) -> str:
-        b_url = self.resolve_base_url()
+        b_url = self.resolve_base_url_for_role(role)
         env_override = os.environ.get(f"D2L_LLM_MODEL_{role.upper()}")
         if env_override:
             return _normalize_model_id(env_override, b_url)
@@ -70,7 +143,7 @@ class LLMConfig(BaseModel):
 
 class PipelineConfig(BaseModel):
     chapter_concurrency: int = 3
-    asset_concurrency: int = 3
+    asset_concurrency: int = 6
     max_stage1_repair_rounds: int = 3
     max_stage2_repair_rounds: int = 3
     max_stage4_asset_repair_rounds: int = 2

@@ -18,6 +18,7 @@ export interface EnvComponent {
 
 export interface EnvHealth {
   llm: { ok: boolean; detail: string };
+  missing_models?: string[];
   components: EnvComponent[];
 }
 
@@ -461,6 +462,16 @@ export interface VoiceOption {
   desc: string;
 }
 
+export interface LlmSecretsStatus {
+  primary_key_configured: boolean;
+  primary_key_masked: string;
+  primary_key_env: string;
+  visual_key_configured: boolean;
+  visual_key_masked: string;
+  visual_key_env: string;
+  visual_uses_primary_key: boolean;
+}
+
 export interface SettingsResponse {
   config: {
     video?: { subtitle_mode?: string; max_subtitle_chars_per_line?: number };
@@ -468,14 +479,17 @@ export interface SettingsResponse {
     pipeline?: {
       storyboard_mode?: StoryboardMode;
       max_scene_seconds_pro?: number;
+      asset_concurrency?: number;
       enable_vision_qa?: boolean;
     };
     llm?: {
       base_url?: string;
       default_model?: string;
+      visual_base_url?: string | null;
       role_models?: Record<string, string>;
     };
   };
+  llm_secrets?: LlmSecretsStatus;
   style_guide: { style_id?: string; style_name?: string; palette?: Record<string, string> };
   theme_presets: ThemePreset[];
   pronunciation_terms: Record<string, string>;

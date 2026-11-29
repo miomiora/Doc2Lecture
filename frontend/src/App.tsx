@@ -214,7 +214,9 @@ function AppShell() {
           />
         )}
 
-        {currentView === 'settings' && <SettingsView onRefreshEnv={refreshEnv} />}
+        {currentView === 'settings' && (
+          <SettingsView env={env} onRefreshEnv={refreshEnv} onTrackJob={trackJob} />
+        )}
       </div>
     </div>
   );

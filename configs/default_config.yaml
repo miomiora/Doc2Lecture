@@ -1,53 +1,45 @@
 llm:
-  base_url: "https://api.deepseek.com"
-  api_key_env: "D2L_LLM_API_KEY"
-  # 实测最优分工：Stage 1~3 大纲/讲稿/分镜使用强推理叙事模型 deepseek-v4-pro，Stage 4 动效编码与高频提取使用前端更稳的 deepseek-flash
-  default_model: "deepseek-v4-pro"
+  base_url: https://api.deepseek.com
+  api_key_env: D2L_LLM_API_KEY
+  default_model: deepseek-v4-pro
   role_models:
-    book_analyst: "deepseek-flash"
+    book_analyst: deepseek-flash
     curriculum_architect: null
     curriculum_auditor: null
     script_writer: null
     script_auditor: null
     storyboard_designer: null
-    visual_coder: "deepseek-flash"
+    visual_coder: deepseek-flash
     visual_qa: null
   temperature: 0.2
   max_tokens: 65536
   timeout_seconds: 360
   max_retries: 2
-  # structured_mode: auto | json_object | prompt_only
-  structured_mode: "auto"
-
+  structured_mode: auto
 pipeline:
   chapter_concurrency: 3
-  asset_concurrency: 3
+  asset_concurrency: 6
   max_stage1_repair_rounds: 3
   max_stage2_repair_rounds: 3
   max_stage4_asset_repair_rounds: 2
-  # 分镜模式开关：fast (静态/SVG 确定性派生+绘制) | pro (预留 HTML renderAt + 8024 Remotion 动效口子)
-  storyboard_mode: "fast"
+  storyboard_mode: pro
   enable_vision_qa: false
-  default_transition_type: "fade"
+  default_transition_type: fade
   default_transition_ms: 300
   max_scene_seconds_fast: 24.0
   max_scene_seconds_pro: 36.0
-
 tts:
-  voice_id: "teacher_01"
+  voice_id: teacher_01
   gap_ms: 480
   reuse_raw: true
-
 video:
-  profile: "1080p30"
+  profile: 1080p30
   width: 1920
   height: 1080
   fps: 30
-  codec: "h264"
-  subtitle_mode: "burn"   # burn | soft
+  codec: h264
+  subtitle_mode: burn
   max_subtitle_chars_per_line: 24
-
 media_services:
-  # 零端口本地进程内音视频运行时目录（共享开源字体与 Remotion 临时工程目录）
-  fonts_dir: "services_data/fonts"
-  motion_render_root: "services_data/motion-render"
+  fonts_dir: services_data/fonts
+  motion_render_root: services_data/motion-render

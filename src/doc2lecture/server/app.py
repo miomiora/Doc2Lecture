@@ -26,7 +26,7 @@ from doc2lecture.compilers.pdf_parser import (
     slice_pdf_book,
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
-from doc2lecture.config import get_repo_root, load_app_config
+from doc2lecture.config import get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
 from doc2lecture.engine.gates import (
     GateError,
     compute_and_validate_curriculum,
@@ -256,11 +256,20 @@ class UpdateSettingsRequest(BaseModel):
     gap_ms: int | None = None
     storyboard_mode: Literal["fast", "pro"] | None = None
     max_scene_seconds_pro: float | None = None
+    asset_concurrency: int | None = None
     enable_vision_qa: bool | None = None
     llm_base_url: str | None = None
     llm_default_model: str | None = None
+    llm_api_key: str | None = None
+    llm_visual_base_url: str | None = None
     llm_visual_model: str | None = None
+    llm_visual_api_key: str | None = None
+    clear_visual_api_key: bool = False
     pronunciation_terms: dict[str, str] | None = None
+
+
+class DownloadModelsRequest(BaseModel):
+    models: list[Literal["tts", "asr", "aligner"]] = Field(default_factory=list)
 
 
 def create_web_app(projects_root: Path | None = None) -> FastAPI:
@@ -315,8 +324,25 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         return FileResponse(fp, media_type=media_type)
 
     # -------------------------------------------------------------------------
-    # Environment Health & Settings
+    # Environment Health, One-Click Model Downloader & Settings
     # -------------------------------------------------------------------------
+    _MODEL_SPECS: dict[str, tuple[str, str]] = {
+        "tts": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice"),
+        "asr": ("Qwen/Qwen3-ASR-0.6B", "Qwen3-ASR-0.6B"),
+        "aligner": ("Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B"),
+    }
+
+    def _detect_missing_models() -> list[str]:
+        from media_common.env import get_models_root
+
+        models_root = get_models_root()
+        missing: list[str] = []
+        for key, (_, folder) in _MODEL_SPECS.items():
+            target = models_root / folder
+            if not target.exists() or not any(target.iterdir()):
+                missing.append(key)
+        return missing
+
     @app.get("/api/env")
     async def get_env_health(ping_llm: bool = False) -> dict[str, Any]:
         cfg = load_app_config()
@@ -326,15 +352,64 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm_ok, llm_detail = await llm.ping()
         else:
             llm_ok = bool(cfg.llm.resolve_api_key())
-            llm_detail = f"{cfg.llm.resolve_base_url()} | {cfg.llm.model_for_role('default')}"
+            vis_model = cfg.llm.model_for_role("visual_coder")
+            llm_detail = (
+                f"写稿: {cfg.llm.model_for_role('default')} | 视觉: {vis_model} ({cfg.llm.resolve_base_url()})"
+                if llm_ok
+                else f"尚未配置写稿模型 API Key（请在「画面与声音偏好」填写或配置 {cfg.llm.api_key_env}）"
+            )
         checks = await runtime.check_all_health()
         return {
             "llm": {"ok": llm_ok, "detail": llm_detail},
+            "missing_models": _detect_missing_models(),
             "components": [
                 {"id": cid, "ok": ok, "detail": detail}
                 for cid, (ok, detail) in checks.items()
             ],
         }
+
+    @app.post("/api/env/download-models")
+    async def api_download_models(req: DownloadModelsRequest) -> dict[str, Any]:
+        targets = req.models or _detect_missing_models() or list(_MODEL_SPECS.keys())
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            from media_common.env import get_models_root
+
+            try:
+                from modelscope import snapshot_download
+            except ImportError as exc:
+                raise RuntimeError("未安装 modelscope 依赖，请先运行 `uv sync` 安装。") from exc
+
+            models_root = get_models_root()
+            models_root.mkdir(parents=True, exist_ok=True)
+            total = len(targets)
+            downloaded: list[str] = []
+
+            for idx, key in enumerate(targets, start=1):
+                model_id, folder = _MODEL_SPECS[key]
+                target_dir = models_root / folder
+                pct = int(((idx - 1) / max(1, total)) * 90) + 5
+                job.log(f"[{idx}/{total}] 正在从 ModelScope 下载 {model_id} → {target_dir} ...", stage="download_models", progress=pct)
+                await asyncio.to_thread(snapshot_download, model_id=model_id, local_dir=str(target_dir))
+                downloaded.append(key)
+                job.log(
+                    f"✓ [{idx}/{total}] {model_id} 下载完成",
+                    stage="download_models",
+                    progress=int((idx / max(1, total)) * 95),
+                )
+
+            job.log("✓ 全部本地 Qwen3 语音与对齐模型下载就绪！", stage="download_models", progress=100)
+            return {
+                "downloaded": downloaded,
+                "missing_models": _detect_missing_models(),
+                "message": f"已完成 {len(downloaded)} 组 Qwen3 本地模型权重下载。",
+            }
+
+        try:
+            rec = jobs.submit("system:download_models", f"下载 Qwen3 本地模型 ({', '.join(targets)})", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
@@ -343,8 +418,23 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         pdict_path = repo_root / "configs" / "pronunciation_dict.json"
         style_guide = _read_json_if_exists(style_path) or {}
         pdict = _read_json_if_exists(pdict_path) or {"terms": {}}
+        primary_key = cfg.llm.resolve_api_key()
+        visual_own_key = cfg.llm.resolve_visual_own_api_key()
+        cfg_dump = cfg.model_dump()
+        # Never expose raw secret keys in API responses
+        cfg_dump["llm"]["api_key"] = None
+        cfg_dump["llm"]["visual_api_key"] = None
         return {
-            "config": cfg.model_dump(),
+            "config": cfg_dump,
+            "llm_secrets": {
+                "primary_key_configured": bool(primary_key),
+                "primary_key_masked": mask_secret(primary_key),
+                "primary_key_env": cfg.llm.api_key_env,
+                "visual_key_configured": bool(visual_own_key),
+                "visual_key_masked": mask_secret(visual_own_key),
+                "visual_key_env": cfg.llm.visual_api_key_env,
+                "visual_uses_primary_key": not bool(visual_own_key),
+            },
             "style_guide": style_guide,
             "theme_presets": [
                 {"style_id": v["style_id"], "style_name": v["style_name"], "palette": v["palette"]}
@@ -377,16 +467,55 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raw_cfg.setdefault("pipeline", {})["storyboard_mode"] = req.storyboard_mode
         if req.max_scene_seconds_pro is not None:
             raw_cfg.setdefault("pipeline", {})["max_scene_seconds_pro"] = max(12.0, min(58.0, req.max_scene_seconds_pro))
+        if req.asset_concurrency is not None:
+            raw_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
         if req.enable_vision_qa is not None:
             raw_cfg.setdefault("pipeline", {})["enable_vision_qa"] = req.enable_vision_qa
         if req.llm_base_url is not None and req.llm_base_url.strip():
             raw_cfg.setdefault("llm", {})["base_url"] = req.llm_base_url.strip()
         if req.llm_default_model is not None and req.llm_default_model.strip():
             raw_cfg.setdefault("llm", {})["default_model"] = req.llm_default_model.strip()
+        if req.llm_visual_base_url is not None:
+            trimmed_vis_url = req.llm_visual_base_url.strip()
+            raw_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
         if req.llm_visual_model is not None and req.llm_visual_model.strip():
             raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = req.llm_visual_model.strip()
 
+        # Persist API keys ONLY in local .env (never in YAML config files)
+        dotenv_updates: dict[str, str | None] = {}
+        primary_key_env = str(raw_cfg.get("llm", {}).get("api_key_env") or "D2L_LLM_API_KEY")
+        visual_key_env = str(raw_cfg.get("llm", {}).get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY")
+        if req.llm_api_key is not None and req.llm_api_key.strip():
+            dotenv_updates[primary_key_env] = req.llm_api_key.strip()
+        if req.clear_visual_api_key:
+            dotenv_updates[visual_key_env] = None
+        elif req.llm_visual_api_key is not None and req.llm_visual_api_key.strip():
+            dotenv_updates[visual_key_env] = req.llm_visual_api_key.strip()
+        if dotenv_updates:
+            upsert_dotenv_file(repo_root / ".env", dotenv_updates)
+
         default_yaml.write_text(yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        # Keep existing projects' config.yaml synced for LLM endpoints/models & asset concurrency
+        if proj_root.exists():
+            for child in proj_root.iterdir():
+                p_cfg_file = child / "config.yaml"
+                if child.is_dir() and p_cfg_file.exists():
+                    try:
+                        p_cfg = yaml.safe_load(p_cfg_file.read_text(encoding="utf-8")) or {}
+                        if req.llm_base_url is not None and req.llm_base_url.strip():
+                            p_cfg.setdefault("llm", {})["base_url"] = req.llm_base_url.strip()
+                        if req.llm_default_model is not None and req.llm_default_model.strip():
+                            p_cfg.setdefault("llm", {})["default_model"] = req.llm_default_model.strip()
+                        if req.llm_visual_base_url is not None:
+                            p_cfg.setdefault("llm", {})["visual_base_url"] = req.llm_visual_base_url.strip() or None
+                        if req.llm_visual_model is not None and req.llm_visual_model.strip():
+                            p_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = req.llm_visual_model.strip()
+                        if req.asset_concurrency is not None:
+                            p_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
+                        p_cfg_file.write_text(yaml.safe_dump(p_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+                    except Exception:
+                        continue
 
         if req.theme_id and req.theme_id in THEME_PRESETS:
             style_path = repo_root / "configs" / "course_style_guide.json"

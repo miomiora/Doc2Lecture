@@ -52,8 +52,29 @@ def _build_gateways(cfg: AppConfig) -> tuple[OpenAICompatClient, MediaServiceGat
 def check_env(
     config_path: Annotated[Path | None, typer.Option("--config", "-c", help="显式 YAML 配置文件路径")] = None,
     ping_llm: Annotated[bool, typer.Option("--ping-llm/--no-ping-llm", help="是否向 LLM 发送探活请求")] = True,
+    download_models: Annotated[
+        bool,
+        typer.Option("--download-models", help="若检测到缺失 Qwen3 语音/对齐权重，自动从 ModelScope 下载"),
+    ] = False,
 ) -> None:
     """检查 OpenAI 兼容接口与本地音视频运行环境（FFmpeg / Chrome / 开源字体 / Qwen3 模型 / Remotion）。"""
+    if download_models:
+        from media_common.env import get_models_root
+        from modelscope import snapshot_download
+
+        models_root = get_models_root()
+        models_root.mkdir(parents=True, exist_ok=True)
+        for model_id, folder in (
+            ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice"),
+            ("Qwen/Qwen3-ASR-0.6B", "Qwen3-ASR-0.6B"),
+            ("Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B"),
+        ):
+            target = models_root / folder
+            if not target.exists() or not any(target.iterdir()):
+                console.print(f"[cyan]正在下载缺失模型 {model_id} -> {target} ...[/cyan]")
+                snapshot_download(model_id=model_id, local_dir=str(target))
+                console.print(f"[green]✓ {model_id} 下载完成[/green]")
+
     cfg = load_app_config(explicit_config_path=config_path)
     llm, media = _build_gateways(cfg)
 

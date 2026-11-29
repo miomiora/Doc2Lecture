@@ -49,6 +49,92 @@ PROFILES: dict[str, dict[str, Any]] = {
 _SRT_TIME_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})")
 
 
+_NVENC_AVAILABLE_CACHE: bool | None = None
+
+
+def _is_nvenc_available() -> bool:
+    """Detect usable h264_nvenc GPU encoder once per process (override via VIDEO_USE_NVENC=0|1|auto)."""
+    global _NVENC_AVAILABLE_CACHE
+    env_val = os.environ.get("VIDEO_USE_NVENC", "auto").strip().lower()
+    if env_val in ("0", "false", "off", "no"):
+        return False
+    if env_val in ("1", "true", "on", "yes"):
+        return True
+    if _NVENC_AVAILABLE_CACHE is not None:
+        return _NVENC_AVAILABLE_CACHE
+    try:
+        code, _, _ = run_ffmpeg(
+            [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=128x128:d=0.05",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=8.0,
+        )
+        _NVENC_AVAILABLE_CACHE = code == 0
+    except Exception:
+        _NVENC_AVAILABLE_CACHE = False
+    return _NVENC_AVAILABLE_CACHE
+
+
+def _build_compose_cmd(
+    ffmpeg_inputs: list[str],
+    filter_script: Path,
+    final_v_label: str,
+    audio_map: str,
+    soft_sub_idx: int | None,
+    vcodec_args: list[str],
+    fps: int,
+    cum_dur_s: float,
+    output_mp4: Path,
+) -> list[str]:
+    cmd: list[str] = [
+        "-y",
+        *ffmpeg_inputs,
+        "-filter_complex_script",
+        str(filter_script),
+        "-map",
+        final_v_label,
+        "-map",
+        audio_map,
+    ]
+    if soft_sub_idx is not None:
+        cmd.extend(["-map", f"{soft_sub_idx}:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=chi"])
+
+    cmd.extend(
+        [
+            *vcodec_args,
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-t",
+            f"{cum_dur_s:.6f}",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    )
+    return cmd
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -433,48 +519,39 @@ def compose_video_sync(
     filter_script = wdir / f"{run_id}_filter.txt"
     filter_script.write_text(filter_complex, encoding="utf-8")
 
-    use_nvenc = os.environ.get("VIDEO_USE_NVENC", "0") == "1"
-    vcodec_args = (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
-        if use_nvenc
-        else ["-c:v", "libx264", "-preset", prof["preset"], "-crf", str(prof["crf"])]
-    )
+    use_nvenc = _is_nvenc_available()
+    cpu_vcodec = ["-c:v", "libx264", "-preset", prof["preset"], "-crf", str(prof["crf"])]
+    nvenc_vcodec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+    vcodec_args = nvenc_vcodec if use_nvenc else cpu_vcodec
 
-    cmd: list[str] = [
-        "-y",
-        *ffmpeg_inputs,
-        "-filter_complex_script",
-        str(filter_script),
-        "-map",
-        final_v_label,
-        "-map",
-        audio_map,
-    ]
-    if soft_sub_idx is not None:
-        cmd.extend(["-map", f"{soft_sub_idx}:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=chi"])
-
-    cmd.extend(
-        [
-            *vcodec_args,
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            str(fps),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-t",
-            f"{cum_dur_s:.6f}",
-            "-movflags",
-            "+faststart",
-            str(output_mp4),
-        ]
+    cmd = _build_compose_cmd(
+        ffmpeg_inputs=ffmpeg_inputs,
+        filter_script=filter_script,
+        final_v_label=final_v_label,
+        audio_map=audio_map,
+        soft_sub_idx=soft_sub_idx,
+        vcodec_args=vcodec_args,
+        fps=fps,
+        cum_dur_s=cum_dur_s,
+        output_mp4=output_mp4,
     )
 
     code, _, err = run_ffmpeg(cmd, timeout=900.0)
+    if (code != 0 or not output_mp4.exists()) and use_nvenc:
+        warnings.append("h264_nvenc encode failed at runtime; fell back to libx264 CPU encoder.")
+        fallback_cmd = _build_compose_cmd(
+            ffmpeg_inputs=ffmpeg_inputs,
+            filter_script=filter_script,
+            final_v_label=final_v_label,
+            audio_map=audio_map,
+            soft_sub_idx=soft_sub_idx,
+            vcodec_args=cpu_vcodec,
+            fps=fps,
+            cum_dur_s=cum_dur_s,
+            output_mp4=output_mp4,
+        )
+        code, _, err = run_ffmpeg(fallback_cmd, timeout=900.0)
+
     if code != 0 or not output_mp4.exists():
         raise RuntimeError(f"FFmpeg compose failed (exit={code}): {err[-1200:]}")
 

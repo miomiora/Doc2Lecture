@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   ClipboardPaste,
+  Download,
   FileText,
   FolderPlus,
   Pause,
@@ -236,6 +237,21 @@ export function ProjectsView({
       toast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function handleDownloadMissingModels() {
+    try {
+      const job = await apiRequest<JobRecord>('/api/env/download-models', {
+        method: 'POST',
+        body: JSON.stringify({ models: env?.missing_models || [] }),
+      });
+      toast('已启动 Qwen3 本地模型下载任务，进度见顶部状态栏', 'info');
+      onTrackJob(job, () => {
+        void onRefreshEnv(false);
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
     }
   }
 
@@ -607,8 +623,29 @@ export function ProjectsView({
 
         {/* Zero-Port Runtime Health Strip */}
         <Card>
-          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>
-            本地零端口运行时状态（按需加载，不占后台常驻端口）
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              marginBottom: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ fontSize: 13, fontWeight: 700 }}>
+              本地零端口运行时状态（按需加载，不占后台常驻端口）
+            </div>
+            {env?.missing_models && env.missing_models.length > 0 && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Download size={13} />}
+                onClick={() => void handleDownloadMissingModels()}
+              >
+                一键下载缺失模型（{env.missing_models.join(' / ')}）
+              </Button>
+            )}
           </div>
           <div className="env-pills">
             {env ? (

@@ -46,6 +46,55 @@ VOICE_ALIASES: dict[str, dict[str, str]] = {
 }
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?;；\n])")
+
+
+def _split_tts_chunks(text: str, max_chars: int = 120) -> list[str]:
+    """Split a long paragraph into uniform sentence-aligned chunks for faster batched GPU TTS."""
+    clean = text.strip()
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+
+    raw_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(clean) if s.strip()]
+    if not raw_sents:
+        return [clean]
+
+    chunks: list[str] = []
+    buf = ""
+    for sent in raw_sents:
+        if len(sent) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            # Soft-split very long sentence on commas/colons
+            sub_parts = [p.strip() for p in re.split(r"(?<=[，,、：:])", sent) if p.strip()]
+            sub_buf = ""
+            for sp in sub_parts:
+                if sub_buf and len(sub_buf) + len(sp) > max_chars:
+                    chunks.append(sub_buf)
+                    sub_buf = sp
+                else:
+                    sub_buf += sp
+            if sub_buf:
+                chunks.append(sub_buf)
+            continue
+
+        if buf and len(buf) + len(sent) > max_chars:
+            chunks.append(buf)
+            buf = sent
+        else:
+            buf += sent
+    if buf:
+        chunks.append(buf)
+    return chunks or [clean]
+
+
+def _default_tts_batch_size() -> int:
+    raw = os.environ.get("D2L_TTS_BATCH_SIZE", "6").strip()
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        return 6
 
 
 def _detect_language(text: str) -> str:
@@ -190,16 +239,165 @@ class TTSEngine:
         instruct: str | None = None,
         apply_pronunciation_dict: bool = True,
     ) -> int:
-        audio_np, sr = self._synthesize_sync(
-            text=text,
+        res = self.synthesize_batch_sync(
+            items=[(text, output_path)],
             voice_id=voice_id,
             language=language,
             instruct=instruct,
             apply_pronunciation_dict=apply_pronunciation_dict,
         )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(output_path), audio_np, sr, subtype="PCM_16")
-        return round(len(audio_np) / max(sr, 1) * 1000)
+        return res[output_path]
+
+    def _generate_chunk_batch_with_oom_fallback(
+        self,
+        texts: list[str],
+        langs: list[str],
+        speakers: list[str],
+        instructs: list[str],
+    ) -> tuple[list[np.ndarray], int]:
+        """Run batched generate_custom_voice with automatic half-batch fallback on CUDA OOM."""
+        if not texts:
+            return [], 24000
+        try:
+            gen_kwargs: dict[str, Any] = {
+                "text": texts if len(texts) > 1 else texts[0],
+                "language": langs if len(texts) > 1 else langs[0],
+                "speaker": speakers if len(texts) > 1 else speakers[0],
+            }
+            if any(instructs):
+                gen_kwargs["instruct"] = instructs if len(texts) > 1 else instructs[0]
+
+            wavs, sr = self._model.generate_custom_voice(**gen_kwargs)
+            if isinstance(wavs, (list, tuple)):
+                arrs = [np.asarray(w, dtype=np.float32).squeeze() for w in wavs]
+            else:
+                arrs = [np.asarray(wavs, dtype=np.float32).squeeze()]
+            return arrs, int(sr)
+        except RuntimeError as exc:
+            if len(texts) > 1 and "out of memory" in str(exc).lower():
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                mid = max(1, len(texts) // 2)
+                left_arrs, sr = self._generate_chunk_batch_with_oom_fallback(
+                    texts[:mid], langs[:mid], speakers[:mid], instructs[:mid]
+                )
+                right_arrs, _ = self._generate_chunk_batch_with_oom_fallback(
+                    texts[mid:], langs[mid:], speakers[mid:], instructs[mid:]
+                )
+                return left_arrs + right_arrs, sr
+            raise
+
+    def synthesize_batch_sync(
+        self,
+        items: list[tuple[str, Path]],
+        voice_id: str = "teacher_01",
+        language: str | None = None,
+        instruct: str | None = None,
+        apply_pronunciation_dict: bool = True,
+        batch_size: int | None = None,
+        max_chunk_chars: int = 120,
+    ) -> dict[Path, int]:
+        """Batch-synthesize multiple paragraphs using sentence chunking + length-sorted GPU batching."""
+        if not items:
+            return {}
+
+        self._ensure_loaded_sync()
+        alias = VOICE_ALIASES.get(voice_id)
+        speaker_name = alias["speaker"] if alias else voice_id
+        effective_instruct = instruct if instruct is not None else (alias["instruct"] if alias else "")
+        speaker = self._match_speaker(speaker_name)
+        pdict = _load_pronunciation_dict() if apply_pronunciation_dict else {}
+
+        # Prepare sentence-aligned chunks per paragraph so batches have uniform short length
+        # Each entry: (para_idx, chunk_idx, chunk_text, lang)
+        chunk_jobs: list[tuple[int, int, str, str]] = []
+        para_chunk_counts: list[int] = []
+        for p_idx, (raw_text, _) in enumerate(items):
+            synth_text = _apply_pronunciation(raw_text, pdict) if pdict else raw_text
+            synth_text = synth_text.strip()
+            if not synth_text:
+                raise ValueError("Input text is empty after stripping.")
+
+            lang = language or _detect_language(synth_text)
+            if self._supported_languages:
+                lang_map = {l.lower(): l for l in self._supported_languages}
+                lang = lang_map.get(lang.lower(), lang_map.get("auto", self._supported_languages[0]))
+
+            chunks = _split_tts_chunks(synth_text, max_chars=max_chunk_chars)
+            para_chunk_counts.append(len(chunks))
+            for c_idx, c_text in enumerate(chunks):
+                chunk_jobs.append((p_idx, c_idx, c_text, lang))
+
+        # Sort chunks by length before batching to minimize GPU sequence padding overhead
+        indexed_jobs = sorted(enumerate(chunk_jobs), key=lambda pair: len(pair[1][2]))
+        eff_batch = max(1, batch_size or _default_tts_batch_size())
+        if self._device == "cpu":
+            eff_batch = 1
+
+        chunk_audio: dict[tuple[int, int], np.ndarray] = {}
+        sample_rate = 24000
+
+        for start in range(0, len(indexed_jobs), eff_batch):
+            batch = indexed_jobs[start : start + eff_batch]
+            b_texts = [job[2] for _, job in batch]
+            b_langs = [job[3] for _, job in batch]
+            b_speakers = [speaker] * len(batch)
+            b_instructs = [effective_instruct] * len(batch)
+            wavs, sr = self._generate_chunk_batch_with_oom_fallback(
+                b_texts, b_langs, b_speakers, b_instructs
+            )
+            sample_rate = sr
+            for (_, job), arr in zip(batch, wavs):
+                chunk_audio[(job[0], job[1])] = arr
+
+        # Reassemble each paragraph's chunks in original order with a natural 140ms inter-sentence breath
+        gap_samples = round(sample_rate * 0.14)
+        silence = np.zeros(gap_samples, dtype=np.float32) if gap_samples > 0 else None
+        durations: dict[Path, int] = {}
+
+        for p_idx, (_, out_path) in enumerate(items):
+            n_chunks = para_chunk_counts[p_idx]
+            parts: list[np.ndarray] = []
+            for c_idx in range(n_chunks):
+                arr = chunk_audio[(p_idx, c_idx)]
+                if arr.ndim > 1:
+                    arr = arr.squeeze()
+                parts.append(arr.astype(np.float32, copy=False))
+                if silence is not None and c_idx < n_chunks - 1:
+                    parts.append(silence)
+            full_audio = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out_path), full_audio, sample_rate, subtype="PCM_16")
+            durations[out_path] = round(len(full_audio) / max(sample_rate, 1) * 1000)
+
+        return durations
+
+    async def synthesize_batch(
+        self,
+        items: list[tuple[str, Path]],
+        voice_id: str = "teacher_01",
+        language: str | None = None,
+        instruct: str | None = None,
+        apply_pronunciation_dict: bool = True,
+        batch_size: int | None = None,
+    ) -> dict[Path, int]:
+        if not items:
+            return {}
+        async with self._lock:
+            return await asyncio.to_thread(
+                self.synthesize_batch_sync,
+                items,
+                voice_id,
+                language,
+                instruct,
+                apply_pronunciation_dict,
+                batch_size,
+            )
 
     async def synthesize_to_file(
         self,
