@@ -1,15 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
   FileText,
   Loader2,
   Play,
+  RotateCcw,
   ShieldCheck,
+  Sparkles,
   Terminal,
 } from 'lucide-react';
 import { apiRequest } from '../../api/client';
@@ -20,9 +24,17 @@ import {
   CardHeader,
   KnowledgeListModal,
   KnowledgePointModal,
+  Modal,
   useToast,
 } from '../../components';
-import type { ChapterProgressItem, JobRecord, KnowledgePoint, ProjectDetail } from '../../types';
+import type {
+  AuditIssueItem,
+  ChapterProgressItem,
+  CurriculumLesson,
+  JobRecord,
+  KnowledgePoint,
+  ProjectDetail,
+} from '../../types';
 
 /* ---------------------------------------------------------------------------
  * A0 · Source Document Parsing & Interactive Page Preview
@@ -471,20 +483,45 @@ export function A2ChaptersPanel({
 }
 
 /* ---------------------------------------------------------------------------
- * A4 · Independent Pedagogical Audit (curriculum_audit.json)
+ * A4 · Independent Pedagogical Audit (curriculum_audit.json) + Surgical Revision
  * -------------------------------------------------------------------------*/
 export function A4AuditPanel({
   detail,
   kpMap,
+  isRunning,
   onSelectKp,
   onJumpToA3,
+  onReload,
+  onTrackJob,
 }: {
   detail: ProjectDetail;
   kpMap: Record<string, KnowledgePoint>;
+  isRunning: boolean;
   onSelectKp: (kp: KnowledgePoint) => void;
-  onJumpToA3: () => void;
+  onJumpToA3: (lessonId?: string) => void;
+  onReload: () => Promise<void>;
+  onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }) {
+  const { toast } = useToast();
   const audit = detail.curriculum_audit;
+
+  const [activeIssue, setActiveIssue] = useState<AuditIssueItem | null>(null);
+  const [selectedKps, setSelectedKps] = useState<Set<string>>(new Set());
+  const [instruction, setInstruction] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const lessonById = useMemo(() => {
+    const map: Record<string, CurriculumLesson> = {};
+    for (const m of detail.curriculum_plan?.modules || []) {
+      for (const ch of m.chapters || []) {
+        for (const les of ch.lessons || []) {
+          map[les.lesson_id] = les;
+        }
+      }
+    }
+    return map;
+  }, [detail.curriculum_plan]);
+
   if (!audit) {
     return (
       <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
@@ -500,8 +537,9 @@ export function A4AuditPanel({
 
   const issues = audit.issues || [];
   const blockingCount = issues.filter(
-    (i) => i.severity === 'critical' || i.severity === 'major',
+    (i) => i.status !== 'resolved' && i.status !== 'accepted' && (i.severity === 'critical' || i.severity === 'major'),
   ).length;
+  const openCount = issues.filter((i) => i.status !== 'resolved' && i.status !== 'accepted').length;
 
   function severityTone(sev?: string): 'red' | 'amber' | 'blue' | 'gray' {
     if (sev === 'critical') return 'red';
@@ -510,87 +548,468 @@ export function A4AuditPanel({
     return 'gray';
   }
 
+  function getIssueCandidateKps(iss: AuditIssueItem): string[] {
+    const ordered: string[] = [];
+    const push = (id: string) => {
+      if (id && !ordered.includes(id)) ordered.push(id);
+    };
+    for (const kid of iss.related_knowledge_ids || []) push(kid);
+    for (const tid of iss.target_ids || []) {
+      const les = lessonById[tid];
+      if (les) {
+        for (const kid of les.knowledge_points || []) push(kid);
+      }
+    }
+    return ordered;
+  }
+
+  function openReviseModal(iss: AuditIssueItem) {
+    const candidates = getIssueCandidateKps(iss);
+    const defaultChecked =
+      iss.related_knowledge_ids && iss.related_knowledge_ids.length > 0
+        ? iss.related_knowledge_ids
+        : candidates;
+    setActiveIssue(iss);
+    setSelectedKps(new Set(defaultChecked));
+    setInstruction(iss.recommended_action || iss.description || '');
+  }
+
+  function toggleKp(kid: string) {
+    setSelectedKps((prev) => {
+      const next = new Set(prev);
+      if (next.has(kid)) next.delete(kid);
+      else next.add(kid);
+      return next;
+    });
+  }
+
+  function appendQuickHint(text: string) {
+    setInstruction((cur) => (cur.trim() ? `${cur.trim()}\n${text}` : text));
+  }
+
+  async function updateIssueStatus(issueId: string, status: 'open' | 'resolved' | 'accepted') {
+    try {
+      await apiRequest(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/audit/issues/${encodeURIComponent(issueId)}/status`,
+        { method: 'POST', body: JSON.stringify({ status }) },
+      );
+      toast(
+        status === 'accepted'
+          ? `已忽略建议 ${issueId}`
+          : status === 'open'
+            ? `已重新打开建议 ${issueId}`
+            : `已标记建议 ${issueId} 为已解决`,
+        'success',
+      );
+      await onReload();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async function submitSurgicalRevision() {
+    if (!activeIssue || !activeIssue.issue_id) return;
+    if (!instruction.trim()) {
+      toast('请填写具体的修改指令', 'error');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const targetLessonIds = (activeIssue.target_ids || []).filter((id) => Boolean(lessonById[id]));
+      const job = await apiRequest<JobRecord>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/curriculum/apply-audit-issue`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            issue_id: activeIssue.issue_id,
+            selected_knowledge_ids: Array.from(selectedKps),
+            instruction: instruction.trim(),
+            target_lesson_ids: targetLessonIds,
+          }),
+        },
+      );
+      setActiveIssue(null);
+      toast(`已提交局部修订任务（仅修改目标课时，不重跑全书）`, 'info');
+      onTrackJob(job, () => void onReload());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const activeCandidates = activeIssue ? getIssueCandidateKps(activeIssue) : [];
+  const activeTargetLessons = activeIssue
+    ? (activeIssue.target_ids || []).map((tid) => lessonById[tid]).filter(Boolean)
+    : [];
+
   return (
-    <Card>
-      <CardHeader
+    <>
+      <Card>
+        <CardHeader
+          title={
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <ShieldCheck size={17} color={audit.verdict === 'PASS' ? '#059669' : '#D97706'} />
+              A4 产物 · 独立教学审计报告（第 {audit.round_index ?? 1} 轮）
+            </span>
+          }
+          subtitle={`共 ${issues.length} 条审计意见 · 待处理 ${openCount} 条（阻断项 ${blockingCount} 条）· 点击任意建议可勾选知识点并局部修订`}
+          right={
+            <>
+              <Badge tone={audit.verdict === 'PASS' ? 'green' : 'amber'}>{audit.verdict}</Badge>
+              <Button size="sm" variant="primary" onClick={() => onJumpToA3()}>
+                返回 A3 审校与放行大纲 →
+              </Button>
+            </>
+          }
+        />
+
+        {audit.summary && (
+          <div className="para-card" style={{ marginBottom: 16, lineHeight: 1.65 }}>
+            <div className="field-label">审计综述</div>
+            <div>{audit.summary}</div>
+          </div>
+        )}
+
+        {issues.length === 0 ? (
+          <div
+            className="para-card"
+            style={{ marginBottom: 0, textAlign: 'center', color: 'var(--accent-green)' }}
+          >
+            ✓ 独立审计未发现任何结构或知识点遗漏问题，可以直接放行生产！
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {issues.map((iss, idx) => {
+              const isResolved = iss.status === 'resolved';
+              const isAccepted = iss.status === 'accepted';
+              const isDone = isResolved || isAccepted;
+              const isBlocking =
+                !isDone && (iss.severity === 'critical' || iss.severity === 'major');
+              const primaryTargetLesson = (iss.target_ids || []).find((tid) => Boolean(lessonById[tid]));
+
+              return (
+                <div
+                  key={iss.issue_id || idx}
+                  className={`para-card ${isBlocking ? 'warn' : ''}`.trim()}
+                  style={{
+                    marginBottom: 0,
+                    opacity: isDone ? 0.72 : 1,
+                    background: isDone ? 'var(--bg-subtle)' : undefined,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      marginBottom: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <Badge tone={severityTone(iss.severity)}>{iss.severity || 'note'}</Badge>
+                      {iss.issue_id && <span className="mono card-sub">{iss.issue_id}</span>}
+                      {iss.issue_type && <Badge tone="gray">{iss.issue_type}</Badge>}
+                      {(iss.target_ids || []).map((tid) =>
+                        lessonById[tid] ? (
+                          <button
+                            key={tid}
+                            type="button"
+                            className="kp-pill"
+                            title="点击定位到 A3 大纲中的这节课"
+                            onClick={() => onJumpToA3(tid)}
+                          >
+                            目标：{tid} · {lessonById[tid].lesson_title}
+                          </button>
+                        ) : (
+                          <Badge key={tid} tone="blue">
+                            目标：{tid}
+                          </Badge>
+                        ),
+                      )}
+                      {isResolved && (
+                        <Badge tone="green">
+                          <Check size={11} /> 已按建议修订
+                        </Badge>
+                      )}
+                      {isAccepted && <Badge tone="gray">已忽略</Badge>}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {!isDone ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={isRunning}
+                            icon={<Sparkles size={13} />}
+                            onClick={() => openReviseModal(iss)}
+                          >
+                            选择知识点并局部修订
+                          </Button>
+                          {iss.issue_id && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void updateIssueStatus(iss.issue_id!, 'accepted')}
+                            >
+                              忽略
+                            </Button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {primaryTargetLesson && (
+                            <Button
+                              size="sm"
+                              onClick={() => onJumpToA3(primaryTargetLesson)}
+                            >
+                              查看修订后的 {primaryTargetLesson} →
+                            </Button>
+                          )}
+                          {iss.issue_id && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<RotateCcw size={12} />}
+                              onClick={() => void updateIssueStatus(iss.issue_id!, 'open')}
+                            >
+                              重新打开
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: 13, lineHeight: 1.65 }}>{iss.description}</div>
+                  {iss.recommended_action && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
+                      <strong>修改建议：</strong>
+                      {iss.recommended_action}
+                    </div>
+                  )}
+                  {(iss.related_knowledge_ids || []).length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                      {iss.related_knowledge_ids!.map((kid) => {
+                        const kp = kpMap[kid];
+                        return kp ? (
+                          <button
+                            key={kid}
+                            type="button"
+                            className="kp-pill"
+                            title="点击查看该知识点完整原文与教学要求"
+                            onClick={() => onSelectKp(kp)}
+                          >
+                            {kid} · {kp.name}
+                          </button>
+                        ) : (
+                          <Badge key={kid} tone="gray">
+                            {kid}
+                          </Badge>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      {/* Interactive Surgical Audit Revision Modal */}
+      <Modal
+        open={Boolean(activeIssue)}
+        onClose={() => setActiveIssue(null)}
         title={
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <ShieldCheck size={17} color={audit.verdict === 'PASS' ? '#059669' : '#D97706'} />
-            A4 产物 · 独立教学审计报告（第 {audit.round_index ?? 1} 轮）
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Sparkles size={17} color="#2563EB" />
+            <span>按建议局部修订 · {activeIssue?.issue_id}</span>
+          </div>
         }
-        subtitle={`共 ${issues.length} 条审计意见（其中阻断项 ${blockingCount} 条）`}
-        right={
+        subtitle="仅局部修改受影响的目标课时（不会重跑整本大纲），完成后自动重算覆盖率并标记本条建议为已解决"
+        maxWidth={820}
+        footer={
           <>
-            <Badge tone={audit.verdict === 'PASS' ? 'green' : 'amber'}>{audit.verdict}</Badge>
-            <Button size="sm" variant="primary" onClick={onJumpToA3}>
-              返回 A3 审校与放行大纲 →
+            <Button onClick={() => setActiveIssue(null)}>取消</Button>
+            <Button
+              variant="primary"
+              loading={submitting}
+              disabled={isRunning || !instruction.trim()}
+              icon={<Sparkles size={14} />}
+              onClick={() => void submitSurgicalRevision()}
+            >
+              AI 仅针对所选知识点局部修订
             </Button>
           </>
         }
-      />
-
-      {audit.summary && (
-        <div className="para-card" style={{ marginBottom: 16, lineHeight: 1.65 }}>
-          <div className="field-label">审计综述</div>
-          <div>{audit.summary}</div>
-        </div>
-      )}
-
-      {issues.length === 0 ? (
-        <div className="para-card" style={{ marginBottom: 0, textAlign: 'center', color: 'var(--accent-green)' }}>
-          ✓ 独立审计未发现任何结构或知识点遗漏问题，可以直接放行生产！
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {issues.map((iss, idx) => (
-            <div
-              key={iss.issue_id || idx}
-              className={`para-card ${iss.severity === 'critical' || iss.severity === 'major' ? 'warn' : ''}`.trim()}
-              style={{ marginBottom: 0 }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
-                <Badge tone={severityTone(iss.severity)}>{iss.severity || 'note'}</Badge>
-                {iss.issue_id && <span className="mono card-sub">{iss.issue_id}</span>}
-                {iss.issue_type && <Badge tone="gray">{iss.issue_type}</Badge>}
-                {(iss.target_ids || []).map((tid) => (
-                  <Badge key={tid} tone="blue">
-                    目标：{tid}
-                  </Badge>
-                ))}
+      >
+        {activeIssue && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {/* Target Lesson Summary & Issue Description */}
+            <div className="para-card" style={{ marginBottom: 0 }}>
+              {activeTargetLessons.length > 0 && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                  {activeTargetLessons.map((les) => (
+                    <Badge key={les.lesson_id} tone="blue">
+                      当前课时：{les.lesson_id} · {les.lesson_title}（{les.duration_minutes} 分钟）
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                {activeIssue.description}
               </div>
-              <div style={{ fontSize: 13, lineHeight: 1.6 }}>{iss.description}</div>
-              {iss.recommended_action && (
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
-                  <strong>修改建议：</strong>
-                  {iss.recommended_action}
-                </div>
-              )}
-              {(iss.related_knowledge_ids || []).length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-                  {iss.related_knowledge_ids!.map((kid) => {
-                    const kp = kpMap[kid];
-                    return kp ? (
-                      <button
-                        key={kid}
-                        type="button"
-                        className="kp-pill"
-                        onClick={() => onSelectKp(kp)}
-                      >
-                        {kid} · {kp.name}
-                      </button>
-                    ) : (
-                      <Badge key={kid} tone="gray">
-                        {kid}
-                      </Badge>
-                    );
-                  })}
-                </div>
-              )}
             </div>
-          ))}
-        </div>
-      )}
-    </Card>
+
+            {/* Step 1: Select Knowledge Points Checkboxes */}
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 8,
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div className="field-label" style={{ marginBottom: 0 }}>
+                  1. 勾选需要重点调整/拆分的知识点（已选 {selectedKps.size} / {activeCandidates.length}）
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedKps(new Set(activeCandidates))}
+                  >
+                    全选
+                  </Button>
+                  {(activeIssue.related_knowledge_ids || []).length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        setSelectedKps(new Set(activeIssue.related_knowledge_ids || []))
+                      }
+                    >
+                      仅选审计提及
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={() => setSelectedKps(new Set())}>
+                    清空
+                  </Button>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  maxHeight: 240,
+                  overflowY: 'auto',
+                }}
+              >
+                {activeCandidates.map((kid) => {
+                  const kp = kpMap[kid];
+                  const checked = selectedKps.has(kid);
+                  return (
+                    <div
+                      key={kid}
+                      className="basket-row clickable-row"
+                      style={{
+                        background: checked ? 'var(--bg-highlight)' : 'var(--bg-canvas)',
+                        borderColor: checked ? '#93C5FD' : 'var(--border-subtle)',
+                      }}
+                      onClick={() => toggleKp(kid)}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleKp(kid)}
+                      />
+                      <Badge tone={kp?.importance === 'core' ? 'blue' : 'amber'}>{kid}</Badge>
+                      <span className="basket-row-name">
+                        {kp ? kp.name : kid}
+                      </span>
+                      {kp?.difficulty && <Badge tone="gray">{kp.difficulty}</Badge>}
+                      {kp && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<Eye size={12} />}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectKp(kp);
+                          }}
+                        >
+                          详情
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Step 2: Revision Instruction + Quick Action Chips */}
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 8,
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <label className="field-label" style={{ marginBottom: 0 }}>
+                  2. 修改指令（已预填审计建议，可直接改写或点快捷指令）
+                </label>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    appendQuickHint('请将我勾选的知识点从原课中独立拆分成一节新课，其余知识点保留在原课中。')
+                  }
+                >
+                  + 将选中知识点拆分为新课
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    appendQuickHint('保留在同一节课内，但将建议时长延长至 15~18 分钟并明确先后讲授节奏。')
+                  }
+                >
+                  + 延长本课时长
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    appendQuickHint('围绕勾选的知识点优化教学顺序、补充对比矩阵白板可视化设计与综合案例。')
+                  }
+                >
+                  + 优化教学顺序与可视化
+                </Button>
+              </div>
+              <textarea
+                className="textarea"
+                rows={4}
+                value={instruction}
+                onChange={(e) => setInstruction(e.target.value)}
+                placeholder="写明你希望如何修改这些知识点对应的课时安排…"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
+    </>
   );
 }

@@ -313,3 +313,40 @@ def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> N
     # Non-existent job cancel returns 404 cleanly
     cancel_missing = client.post("/api/jobs/JOB-DOESNOTEXIST/cancel")
     assert cancel_missing.status_code == 404
+
+    # 8. Audit issue status toggle (accept / reopen)
+    from doc2lecture.schemas.common import AuditIssue, AuditReport, AuditVerdict, Severity
+
+    audit = AuditReport(
+        stage="stage1_curriculum",
+        target_id="demo_tsx_course",
+        round_index=1,
+        verdict=AuditVerdict.PASS,
+        summary="整体良好，仅 1 条建议",
+        issues=[
+            AuditIssue(
+                issue_id="AUD-001",
+                severity=Severity.SUGGESTION,
+                issue_type="curriculum_structure_error",
+                description="建议延长 L001 时长并补充对比图",
+                target_ids=["L001"],
+                related_knowledge_ids=["KP-CH001-001"],
+                recommended_action="将 L001 延长至 15 分钟",
+            )
+        ],
+    )
+    (s1_dir / "curriculum_audit.json").write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+
+    st_resp = client.post(
+        "/api/projects/demo_tsx_course/audit/issues/AUD-001/status",
+        json={"status": "accepted"},
+    )
+    assert st_resp.status_code == 200
+    assert st_resp.json()["curriculum_audit"]["issues"][0]["status"] == "accepted"
+
+    reopen_resp = client.post(
+        "/api/projects/demo_tsx_course/audit/issues/AUD-001/status",
+        json={"status": "open"},
+    )
+    assert reopen_resp.status_code == 200
+    assert reopen_resp.json()["curriculum_audit"]["issues"][0]["status"] == "open"

@@ -813,16 +813,23 @@ export function CurriculumView({
                 </>
               ))}
 
-            {/* A4 Artifact Panel: Independent Pedagogical Audit */}
+            {/* A4 Artifact Panel: Independent Pedagogical Audit + Surgical Revision */}
             {activeTab === 'a4' && (
               <A4AuditPanel
                 detail={detail}
                 kpMap={kpMap}
+                isRunning={isStage1Running}
                 onSelectKp={(kp) => setActiveKp(kp)}
-                onJumpToA3={() => {
+                onJumpToA3={(lessonId) => {
                   setUserPickedTab(true);
                   setActiveTab('a3');
+                  if (lessonId) {
+                    setSelectedLessonId(lessonId);
+                    setEditing(false);
+                  }
                 }}
+                onReload={() => loadDetail(true)}
+                onTrackJob={onTrackJob}
               />
             )}
           </>

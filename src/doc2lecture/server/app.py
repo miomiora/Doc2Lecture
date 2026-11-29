@@ -45,11 +45,13 @@ from doc2lecture.engine.state import (
 )
 from doc2lecture.gateways.llm_client import OpenAICompatClient
 from doc2lecture.gateways.media_gateway import LocalMediaRuntime
-from doc2lecture.prompts import SCRIPT_REVISER_SYSTEM
+from doc2lecture.prompts import CURRICULUM_SURGICAL_REVISER_SYSTEM, SCRIPT_REVISER_SYSTEM
+from doc2lecture.schemas.common import AuditReport
 from doc2lecture.schemas.stage1 import (
     CurriculumPlan,
     KnowledgeDependencyGraph,
     KnowledgeMaster,
+    LessonPlanItem,
 )
 from doc2lecture.schemas.stage2 import LessonScript, LessonSpec, RelatedKnowledgePack
 from doc2lecture.schemas.stage3 import (
@@ -58,7 +60,11 @@ from doc2lecture.schemas.stage3 import (
     ParagraphAlignment,
     Storyboard,
 )
-from doc2lecture.stages.stage1_curriculum import render_curriculum_outline_md, run_stage1_curriculum
+from doc2lecture.stages.stage1_curriculum import (
+    _backfill_plan_source_mapping,
+    render_curriculum_outline_md,
+    run_stage1_curriculum,
+)
 from doc2lecture.stages.stage2_script import run_stage2_script
 from doc2lecture.stages.stage3_audio_storyboard import run_stage3_audio_and_storyboard
 from doc2lecture.stages.stage4_production import (
@@ -156,6 +162,22 @@ class ApproveCurriculumRequest(BaseModel):
 
 class UpdateCurriculumRequest(BaseModel):
     curriculum_plan: dict[str, Any]
+
+
+class ApplyAuditIssueRequest(BaseModel):
+    issue_id: str = Field(min_length=1)
+    selected_knowledge_ids: list[str] = Field(default_factory=list)
+    instruction: str = Field(min_length=2)
+    target_lesson_ids: list[str] = Field(default_factory=list)
+
+
+class UpdateAuditIssueStatusRequest(BaseModel):
+    status: Literal["open", "resolved", "accepted"]
+
+
+class _SurgicalLessonPatch(BaseModel):
+    replacement_lessons: list[LessonPlanItem] = Field(min_length=1)
+    change_summary: str = ""
 
 
 class UpdateLessonModeRequest(BaseModel):
@@ -718,6 +740,202 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         st.current_stage = "curriculum_approved"
         st.save(pdir)
         return {"status": "ok", "approved_lessons": st.approved_lessons}
+
+    @app.post("/api/projects/{project_id}/audit/issues/{issue_id}/status")
+    async def api_update_audit_issue_status(
+        project_id: str,
+        issue_id: str,
+        req: UpdateAuditIssueStatusRequest,
+    ) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        audit_path = pdir / "stage1_curriculum" / "curriculum_audit.json"
+        if not audit_path.exists():
+            raise HTTPException(status_code=404, detail="未找到 A4 审计报告 curriculum_audit.json。")
+        audit = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
+        matched = False
+        for iss in audit.issues:
+            if iss.issue_id == issue_id:
+                iss.status = req.status
+                matched = True
+                break
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"未找到审计意见：{issue_id}")
+        audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+        return {"status": "ok", "issue_id": issue_id, "new_status": req.status, "curriculum_audit": audit.model_dump()}
+
+    @app.post("/api/projects/{project_id}/curriculum/apply-audit-issue")
+    async def api_apply_audit_issue(project_id: str, req: ApplyAuditIssueRequest) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        s1_dir = pdir / "stage1_curriculum"
+        plan_path = s1_dir / "curriculum_plan.json"
+        master_path = s1_dir / "knowledge_master.json"
+        audit_path = s1_dir / "curriculum_audit.json"
+        if not plan_path.exists() or not master_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成课程大纲或知识点主表。")
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+            master = KnowledgeMaster.model_validate_json(master_path.read_text(encoding="utf-8"))
+            dep_path = s1_dir / "knowledge_dependency.json"
+            dep = (
+                KnowledgeDependencyGraph.model_validate_json(dep_path.read_text(encoding="utf-8"))
+                if dep_path.exists()
+                else KnowledgeDependencyGraph()
+            )
+            audit = (
+                AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
+                if audit_path.exists()
+                else None
+            )
+
+            issue_obj = next((i for i in (audit.issues if audit else []) if i.issue_id == req.issue_id), None)
+
+            # Resolve target lesson IDs (from request -> issue.target_ids -> lessons containing selected KPs)
+            all_lessons = plan.iter_lessons()
+            valid_lids = {les.lesson_id for _, _, les in all_lessons}
+            target_lids = [lid for lid in req.target_lesson_ids if lid in valid_lids]
+            if not target_lids and issue_obj:
+                target_lids = [tid for tid in issue_obj.target_ids if tid in valid_lids]
+            if not target_lids and req.selected_knowledge_ids:
+                sel_set = set(req.selected_knowledge_ids)
+                target_lids = [
+                    les.lesson_id
+                    for _, _, les in all_lessons
+                    if sel_set.intersection(les.knowledge_points)
+                ]
+            if not target_lids:
+                raise RuntimeError("未能定位到需要局部修订的目标课时，请确认该条建议关联了具体课时。")
+
+            primary_lid = target_lids[0]
+            target_set = set(target_lids)
+            target_items: list[LessonPlanItem] = []
+            parent_chapter = None
+            neighbor_briefs: list[str] = []
+
+            for mod in plan.modules:
+                for ch in mod.chapters:
+                    for idx_in_ch, les in enumerate(ch.lessons):
+                        if les.lesson_id in target_set:
+                            target_items.append(les)
+                            if les.lesson_id == primary_lid:
+                                parent_chapter = ch
+                                for nb_idx in (idx_in_ch - 1, idx_in_ch + 1):
+                                    if 0 <= nb_idx < len(ch.lessons):
+                                        nb = ch.lessons[nb_idx]
+                                        neighbor_briefs.append(f"{nb.lesson_id}: {nb.lesson_title} ({nb.duration_minutes}m)")
+
+            assert parent_chapter is not None
+            kp_map = {kp.knowledge_id: kp for kp in master.knowledge_points}
+            involved_kp_ids: list[str] = []
+            for les in target_items:
+                for kid in les.knowledge_points:
+                    if kid not in involved_kp_ids:
+                        involved_kp_ids.append(kid)
+            for kid in req.selected_knowledge_ids:
+                if kid in kp_map and kid not in involved_kp_ids:
+                    involved_kp_ids.append(kid)
+
+            kp_details = [kp_map[kid].model_dump() for kid in involved_kp_ids if kid in kp_map]
+
+            # Compute next available Lxxx ID in case the LLM splits a lesson into 2+
+            max_lnum = 0
+            for _, _, les in all_lessons:
+                m = re.match(r"^L(\d+)$", les.lesson_id)
+                if m:
+                    max_lnum = max(max_lnum, int(m.group(1)))
+            next_lid_hint = f"L{max_lnum + 1:03d}"
+
+            job.log(
+                f"正在按建议 {req.issue_id} 局部修订课时 {', '.join(target_lids)}（涉及 {len(req.selected_knowledge_ids) or len(involved_kp_ids)} 个知识点）...",
+                stage="stage1",
+            )
+
+            user_prompt = (
+                f"审计意见编号：{req.issue_id}\n"
+                f"原始审计描述：{issue_obj.description if issue_obj else '用户发起局部修订'}\n"
+                f"用户勾选的重点知识点（需优先调整/拆分）：{json.dumps(req.selected_knowledge_ids, ensure_ascii=False)}\n"
+                f"用户最终修改指令：\n{req.instruction}\n\n"
+                f"当前目标课时原始定义：\n{json.dumps([t.model_dump() for t in target_items], ensure_ascii=False, indent=2)}\n\n"
+                f"相邻课时参考（同章节）：{', '.join(neighbor_briefs) or '无'}\n"
+                f"如需拆分出新课，请从编号 `{next_lid_hint}` 开始顺延命名，第 1 节保留 `{primary_lid}`。\n\n"
+                f"涉及知识点完整详情：\n{json.dumps(kp_details, ensure_ascii=False, indent=2)}"
+            )
+
+            patch = await llm.complete_structured(
+                role="curriculum_architect",
+                system_prompt=CURRICULUM_SURGICAL_REVISER_SYSTEM,
+                user_prompt=user_prompt,
+                response_model=_SurgicalLessonPatch,
+            )
+
+            # Enforce unique lesson_ids & guard against accidentally dropping any original core KP
+            other_lids = valid_lids - target_set
+            used_lids = set(other_lids)
+            next_num = max_lnum + 1
+            for idx_rep, rep in enumerate(patch.replacement_lessons):
+                if idx_rep == 0 and rep.lesson_id not in target_set:
+                    rep.lesson_id = primary_lid
+                if rep.lesson_id in used_lids:
+                    while f"L{next_num:03d}" in used_lids:
+                        next_num += 1
+                    rep.lesson_id = f"L{next_num:03d}"
+                used_lids.add(rep.lesson_id)
+                rep.knowledge_points = [k for k in rep.knowledge_points if k in kp_map]
+
+            # Safety guard: ensure no original core KP in target_items was dropped
+            orig_core = {
+                kid
+                for les in target_items
+                for kid in les.knowledge_points
+                if kid in kp_map and str(kp_map[kid].importance) == "core"
+            }
+            patched_kps = {kid for rep in patch.replacement_lessons for kid in rep.knowledge_points}
+            missing_core = sorted(orig_core - patched_kps)
+            if missing_core:
+                patch.replacement_lessons[0].knowledge_points.extend(missing_core)
+
+            # Splice replacement lessons cleanly in-place inside the curriculum plan
+            inserted = False
+            for mod in plan.modules:
+                for ch in mod.chapters:
+                    new_lessons: list[LessonPlanItem] = []
+                    for les in ch.lessons:
+                        if les.lesson_id in target_set:
+                            if not inserted:
+                                new_lessons.extend(patch.replacement_lessons)
+                                inserted = True
+                        else:
+                            new_lessons.append(les)
+                    ch.lessons = new_lessons
+
+            _backfill_plan_source_mapping(plan, master)
+            cov, errs = compute_and_validate_curriculum(master, dep, plan)
+
+            plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+            (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
+            (s1_dir / "curriculum_outline.md").write_text(render_curriculum_outline_md(plan, cov), encoding="utf-8")
+
+            if audit and issue_obj:
+                issue_obj.status = "resolved"
+                audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+
+            updated_ids = [r.lesson_id for r in patch.replacement_lessons]
+            summary = patch.change_summary or f"已完成局部修订（更新课时：{', '.join(updated_ids)}）"
+            job.log(f"✓ 局部修订完成：{summary}", stage="stage1")
+            return {
+                "issue_id": req.issue_id,
+                "updated_lesson_ids": updated_ids,
+                "warnings": errs,
+                "message": summary,
+            }
+
+        try:
+            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 按建议 {req.issue_id} 局部修订大纲", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
 
     # -------------------------------------------------------------------------
     # Lesson Studio: Full State, Mode Toggle & Auto/Semi-Auto Runner
