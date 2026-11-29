@@ -6,7 +6,7 @@ export default defineConfig(({ mode }) => ({
   plugins: [react()],
   base: mode === 'production' ? '/static/' : '/',
   build: {
-    outDir: path.resolve(__dirname, '../src/doc2lecture/web/static'),
+    outDir: path.resolve(__dirname, '../src/doc2lecture/server/static'),
     emptyOutDir: true,
     sourcemap: false,
   },

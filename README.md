@@ -21,9 +21,9 @@ Copy-Item .env.example .env
 # 2. 启动单进程本地 Web 课程工坊（推荐：支持多 PDF / 纯文本拖入、每阶段审核/手改、全自动/半自动步进）
 uv run d2l ui
 
-# 如需开发前端 TSX（React + TypeScript + Vite，位于 web/ 目录）：
-# npm --prefix web run dev     # 开发热更新（代理 /api 与 /fonts 到 127.0.0.1:8765）
-# npm --prefix web run build   # 编译静态产物到 src/doc2lecture/web/static/
+# 如需开发前端 TSX（React + TypeScript + Vite，位于 frontend/ 目录）：
+# npm --prefix frontend run dev     # 开发热更新（代理 /api 与 /fonts 到 127.0.0.1:8765）
+# npm --prefix frontend run build   # 编译静态产物到 src/doc2lecture/server/static/
 
 # 3. 或者使用纯命令行：一键体检本地运行环境（LLM / FFmpeg / Chrome / 开源字体 / Qwen3 权重 / Remotion）
 uv run d2l check-env

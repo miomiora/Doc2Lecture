@@ -22,7 +22,7 @@ from doc2lecture.schemas.stage3 import (
     SceneSpec,
     Storyboard,
 )
-from doc2lecture.web.app import create_web_app
+from doc2lecture.server.app import create_web_app
 
 
 def _make_sample_pdf(path: Path, pages: int = 4) -> Path:

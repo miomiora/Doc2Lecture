@@ -66,7 +66,7 @@ from doc2lecture.stages.stage4_production import (
     _produce_single_asset,
     run_stage4_production,
 )
-from doc2lecture.web.jobs import JobManager, JobRecord
+from doc2lecture.server.jobs import JobManager, JobRecord
 from media_common.env import find_fonts_dir, safe_resolve_under
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")

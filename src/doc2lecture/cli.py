@@ -469,7 +469,7 @@ def cmd_ui(
 
     import uvicorn
 
-    from doc2lecture.web.app import create_web_app
+    from doc2lecture.server.app import create_web_app
 
     url = f"http://{host}:{port}"
     console.print(
