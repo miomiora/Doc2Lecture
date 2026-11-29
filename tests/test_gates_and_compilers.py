@@ -413,5 +413,63 @@ def test_multi_source_pdf_and_plain_text_parser_and_cli_init(tmp_path) -> None:
     assert len(st.resolved_source_paths(projects_root / "multi_demo")) == 3
 
 
+def test_normalize_chapter_knowledge_repairs_duplicate_ids_and_missing_pages() -> None:
+    from doc2lecture.engine.gates import validate_chapter_knowledge
+    from doc2lecture.schemas.stage1 import ChapterInfo, ChapterKnowledge
+    from doc2lecture.stages.stage1_curriculum import (
+        _format_compact_kp_digest,
+        _normalize_chapter_knowledge,
+    )
+
+    ch = ChapterInfo(chapter_id="CH-010", title="多 Agent 协作", start_pdf_page=290, end_pdf_page=321)
+    ck = ChapterKnowledge(
+        chapter_id="CH-010",
+        chapter_title="多 Agent 协作",
+        start_pdf_page=290,
+        end_pdf_page=321,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id="KP-CH010-044",
+                name="监督者模式",
+                chapter_id="CH-010",
+                description="由 Supervisor Agent 分发任务给子 Agent",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[300]),
+            ),
+            # Exact LLM duplicate ID (different content, missing pdf_pages)
+            KnowledgePoint(
+                knowledge_id="KP-CH010-044",
+                name="去中心化协商模式",
+                chapter_id="CH-010",
+                description="多个对等 Agent 通过共享黑板协商分工",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[]),
+            ),
+            # Exact content duplicate should be dropped
+            KnowledgePoint(
+                knowledge_id="KP-CH010-045",
+                name="监督者模式",
+                chapter_id="CH-010",
+                description="由 Supervisor Agent 分发任务给子 Agent",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[300]),
+            ),
+        ],
+    )
+
+    dropped, renamed = _normalize_chapter_knowledge(ck, ch)
+    assert dropped == 1
+    assert renamed == 1
+    assert len(ck.knowledge_points) == 2
+    assert len({kp.knowledge_id for kp in ck.knowledge_points}) == 2
+    assert ck.knowledge_points[1].source.pdf_pages == [290]
+    assert validate_chapter_knowledge(ck) == []
+
+    master = KnowledgeMaster(project_id="p", total_count=2, knowledge_points=ck.knowledge_points)
+    digest = _format_compact_kp_digest(master)
+    assert "监督者模式" in digest and "去中心化协商模式" in digest
+
+
+
 
 

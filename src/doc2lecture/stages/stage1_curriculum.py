@@ -41,7 +41,86 @@ from doc2lecture.schemas.stage1 import (
     KnowledgeMaster,
     KnowledgePoint,
     ParsedBook,
+    SourceMappingItem,
 )
+
+
+def _normalize_chapter_knowledge(ck: ChapterKnowledge, ch: ChapterInfo) -> tuple[int, int]:
+    """Deterministically deduplicate & repair LLM KP IDs / missing page refs inside a chapter.
+
+    Returns (dropped_exact_dups, renamed_id_count).
+    """
+    prefix = f"KP-{ch.chapter_id.replace('-', '')}-"
+    deduped: list[KnowledgePoint] = []
+    seen_content: set[tuple[str, str]] = set()
+    dropped_dups = 0
+
+    for kp in ck.knowledge_points:
+        key = (kp.name.strip().lower(), kp.description.strip()[:60].lower())
+        if key[0] and key in seen_content:
+            dropped_dups += 1
+            continue
+        seen_content.add(key)
+        deduped.append(kp)
+
+    ck.knowledge_points = deduped
+
+    # Reserve valid, unique canonical IDs already belonging to this chapter
+    existing_canonical: set[str] = {
+        kp.knowledge_id for kp in ck.knowledge_points if kp.knowledge_id.startswith(prefix)
+    }
+    seen_ids: set[str] = set()
+    next_seq = 1
+    renamed_count = 0
+
+    for kp in ck.knowledge_points:
+        kp.chapter_id = ch.chapter_id
+        orig_id = (kp.knowledge_id or "").strip()
+        if not orig_id.startswith(prefix) or orig_id in seen_ids:
+            while True:
+                cand = f"{prefix}{next_seq:03d}"
+                next_seq += 1
+                if cand not in seen_ids and cand not in existing_canonical:
+                    kp.knowledge_id = cand
+                    existing_canonical.add(cand)
+                    renamed_count += 1
+                    break
+        seen_ids.add(kp.knowledge_id)
+        if not kp.source.pdf_pages:
+            kp.source.pdf_pages = [ch.start_pdf_page]
+
+    return dropped_dups, renamed_count
+
+
+def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
+    """Compact 1-line-per-KP representation so 400+ KP books stay well within LLM context limits."""
+    lines: list[str] = []
+    for kp in master.knowledge_points:
+        imp = kp.importance.value if hasattr(kp.importance, "value") else str(kp.importance)
+        diff = kp.difficulty.value if hasattr(kp.difficulty, "value") else str(kp.difficulty)
+        dur = kp.teaching_requirements.recommended_duration
+        pre = ",".join(kp.prerequisites) if kp.prerequisites else "-"
+        pages = ",".join(str(p) for p in kp.source.pdf_pages[:4]) if kp.source.pdf_pages else "-"
+        desc = " ".join(kp.description.split())[:88]
+        lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {imp} | {diff} | {dur}m | {kp.name} | pre:{pre} | P{pages} | {desc}")
+    return "\n".join(lines)
+
+
+def _backfill_plan_source_mapping(plan: CurriculumPlan, master: KnowledgeMaster) -> None:
+    """Deterministically populate LessonPlanItem.source_mapping from KnowledgeMaster."""
+    kp_map = {kp.knowledge_id: kp for kp in master.knowledge_points}
+    for _, _, lesson in plan.iter_lessons():
+        if lesson.source_mapping:
+            continue
+        lesson.source_mapping = [
+            SourceMappingItem(
+                knowledge_id=kid,
+                chapter_id=kp_map[kid].chapter_id,
+                pdf_pages=list(kp_map[kid].source.pdf_pages),
+            )
+            for kid in lesson.knowledge_points
+            if kid in kp_map
+        ]
 
 
 class _ArchitectBundle(BaseModel):
@@ -234,16 +313,31 @@ async def run_stage1_curriculum(
             ck.chapter_id = ch.chapter_id
             ck.start_pdf_page = ch.start_pdf_page
             ck.end_pdf_page = ch.end_pdf_page
-            for idx, kp in enumerate(ck.knowledge_points, start=1):
-                kp.chapter_id = ch.chapter_id
-                if not kp.knowledge_id.startswith("KP-"):
-                    kp.knowledge_id = f"KP-{ch.chapter_id.replace('-', '')}-{idx:03d}"
+            dropped_dups, renamed_cnt = _normalize_chapter_knowledge(ck, ch)
+            if dropped_dups or renamed_cnt:
+                _emit(
+                    f"[A2] {ch.chapter_id} 自动规整：去重 {dropped_dups} 项，顺延重排重复/越界编号 {renamed_cnt} 项"
+                )
 
             errs = validate_chapter_knowledge(ck)
             if errs:
-                mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
-                status.save(project_dir)
-                raise GateError(task_key, errs)
+                # One automatic targeted retry if extraction still failed gate (e.g., empty chapter)
+                _emit(f"[A2] {ch.chapter_id} 首次校验未通过（{errs[0]}），自动重试 1 次...")
+                ck = await llm.complete_structured(
+                    role="book_analyst",
+                    system_prompt=CHAPTER_KP_SYSTEM,
+                    user_prompt=f"{u_prompt}\n\n【上一次输出校验失败，请务必修正】\n" + "\n".join(errs),
+                    response_model=ChapterKnowledge,
+                )
+                ck.chapter_id = ch.chapter_id
+                ck.start_pdf_page = ch.start_pdf_page
+                ck.end_pdf_page = ch.end_pdf_page
+                _normalize_chapter_knowledge(ck, ch)
+                errs = validate_chapter_knowledge(ck)
+                if errs:
+                    mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
+                    status.save(project_dir)
+                    raise GateError(task_key, errs)
 
             ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
             mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file])
@@ -306,11 +400,17 @@ async def run_stage1_curriculum(
         master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
         _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
 
+        kp_payload_text = (
+            _format_compact_kp_digest(master)
+            if master.total_count > 30
+            else master.model_dump_json(indent=2)
+        )
         arch_prompt = (
             f"书籍名称：{book_structure.book_title}\n"
             f"核心主线：{book_structure.core_thread}\n"
-            f"全书提取知识点主表（共 {master.total_count} 项）：\n"
-            f"{master.model_dump_json(indent=2)}\n"
+            f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 重要度 | 难度 | 时长 | 名称 | 前置 | 页码 | 简述）：\n"
+            f"{kp_payload_text}\n\n"
+            "提示：每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码以节省输出长度。"
         )
         if repair_feedback:
             arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
@@ -323,6 +423,7 @@ async def run_stage1_curriculum(
         )
         dep_graph = bundle.dependency_graph
         plan = bundle.curriculum_plan
+        _backfill_plan_source_mapping(plan, master)
         coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)
 
         dep_path.write_text(dep_graph.model_dump_json(indent=2), encoding="utf-8")
@@ -348,7 +449,7 @@ async def run_stage1_curriculum(
         audit_prompt = (
             f"当前轮次：第 {round_idx} 轮\n"
             f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
-            f"知识点主表：\n{master.model_dump_json(indent=2)}\n\n"
+            f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
             f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
         )
         audit = await llm.complete_structured(
