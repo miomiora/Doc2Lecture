@@ -8,7 +8,6 @@ import {
   CardHeader,
   KnowledgeListModal,
   KnowledgePointModal,
-  Stage1ProgressPanel,
   Topbar,
   useToast,
 } from '../components';
@@ -21,6 +20,17 @@ import type {
   ProjectSummary,
   ViewKey,
 } from '../types';
+import {
+  A0SourcePanel,
+  A1StructurePanel,
+  A2ChaptersPanel,
+  A4AuditPanel,
+} from './curriculum/Stage1ArtifactPanels';
+import {
+  computeStage1Statuses,
+  Stage1Stepper,
+  type Stage1TabKey,
+} from './curriculum/Stage1Stepper';
 
 export interface CurriculumViewProps {
   projectId: string | null;
@@ -48,11 +58,13 @@ export function CurriculumView({
 
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<Stage1TabKey>('a3');
+  const [userPickedTab, setUserPickedTab] = useState(false);
+
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [showIntermediate, setShowIntermediate] = useState(false);
   const [activeKp, setActiveKp] = useState<KnowledgePoint | null>(null);
   const [allKpsModalOpen, setAllKpsModalOpen] = useState(false);
 
@@ -60,6 +72,8 @@ export function CurriculumView({
   const inFlightRef = useRef(false);
   const activeGlobalJobIdRef = useRef<string | null>(activeGlobalJob?.job_id || null);
   activeGlobalJobIdRef.current = activeGlobalJob?.job_id || null;
+  const userPickedTabRef = useRef(false);
+  userPickedTabRef.current = userPickedTab;
 
   // Inline LessonSpec edit draft
   const [draftTitle, setDraftTitle] = useState('');
@@ -67,6 +81,13 @@ export function CurriculumView({
   const [draftObjectives, setDraftObjectives] = useState('');
   const [draftVisReqs, setDraftVisReqs] = useState('');
   const [draftExamples, setDraftExamples] = useState('');
+
+  const pickDefaultTab = useCallback((d: ProjectDetail) => {
+    if (d.curriculum_plan) return 'a3' as Stage1TabKey;
+    if ((d.chapter_progress?.length ?? 0) > 0) return 'a2' as Stage1TabKey;
+    if (d.book_structure) return 'a1' as Stage1TabKey;
+    return 'a0' as Stage1TabKey;
+  }, []);
 
   const loadDetail = useCallback(
     async (silent = false) => {
@@ -83,6 +104,10 @@ export function CurriculumView({
         );
         setDetail(d);
         onProjectDetailLoaded(d);
+
+        if (!userPickedTabRef.current) {
+          setActiveTab(pickDefaultTab(d));
+        }
 
         const allIds: string[] = [];
         for (const m of d.curriculum_plan?.modules || []) {
@@ -102,7 +127,6 @@ export function CurriculumView({
           setSelectedLessonId((cur) => (cur && allIds.includes(cur) ? cur : allIds[0] || null));
         }
 
-        // Automatically attach global job banner to an already-running backend job (only once per job_id)
         const aj = d.active_job;
         if (
           aj &&
@@ -111,7 +135,10 @@ export function CurriculumView({
           activeGlobalJobIdRef.current !== aj.job_id
         ) {
           attachedJobIdRef.current = aj.job_id;
-          onTrackJob(aj, () => void loadDetail(true));
+          onTrackJob(aj, () => {
+            setUserPickedTab(false);
+            void loadDetail(true);
+          });
         }
       } catch (err) {
         if (!silent) toast(err instanceof Error ? err.message : String(err), 'error');
@@ -120,25 +147,23 @@ export function CurriculumView({
         if (!silent) setLoading(false);
       }
     },
-    [effectivePid, onProjectDetailLoaded, onTrackJob, toast],
+    [effectivePid, onProjectDetailLoaded, onTrackJob, pickDefaultTab, toast],
   );
 
-  // Sync default projectId only when effectivePid actually changes
   useEffect(() => {
     if (effectivePid && effectivePid !== projectId) {
       onSelectProject(effectivePid);
     }
   }, [effectivePid, projectId, onSelectProject]);
 
-  // Load project detail only when switching project
   useEffect(() => {
     attachedJobIdRef.current = null;
-    setShowIntermediate(false);
+    setUserPickedTab(false);
+    setEditing(false);
     void loadDetail(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectivePid]);
 
-  // Match the live job for this project (prefer live polled global job if same project scope)
   const scopeKey = effectivePid ? `project:${effectivePid}` : '';
   const projectLiveJob: JobRecord | null =
     (activeGlobalJob && activeGlobalJob.scope_key === scopeKey ? activeGlobalJob : null) ||
@@ -150,7 +175,7 @@ export function CurriculumView({
     projectLiveJob && (projectLiveJob.status === 'RUNNING' || projectLiveJob.status === 'PENDING'),
   );
 
-  // Gentle 5-second background polling ONLY while Stage 1 is actively running (and tab is visible)
+  // Gentle 5-second background polling ONLY while Stage 1 is running
   useEffect(() => {
     if (!isStage1Running || !effectivePid) return;
     const timer = window.setInterval(() => {
@@ -176,10 +201,7 @@ export function CurriculumView({
   const selectedEntry =
     flatLessons.find((x) => x.lesson.lesson_id === selectedLessonId) || flatLessons[0] || null;
 
-  const allKps = useMemo(
-    () => detail?.knowledge_master?.knowledge_points || [],
-    [detail],
-  );
+  const allKps = useMemo(() => detail?.knowledge_master?.knowledge_points || [], [detail]);
 
   const kpMap = useMemo(() => {
     const map: Record<string, KnowledgePoint> = {};
@@ -243,7 +265,7 @@ export function CurriculumView({
           : '课程大纲修改已保存并重新校验覆盖率',
         res.warnings?.length ? 'amber' : 'success',
       );
-      await loadDetail();
+      await loadDetail(true);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -254,14 +276,18 @@ export function CurriculumView({
   async function runStage1(forceOverride?: boolean) {
     if (!detail || isStage1Running) return;
     try {
-      const shouldForce = forceOverride !== undefined ? forceOverride : Boolean(detail.curriculum_plan);
+      const shouldForce =
+        forceOverride !== undefined ? forceOverride : Boolean(detail.curriculum_plan);
       const job = await apiRequest<JobRecord>(
         `/api/projects/${encodeURIComponent(detail.project_id)}/stage1/run`,
         { method: 'POST', body: JSON.stringify({ force: shouldForce }) },
       );
       attachedJobIdRef.current = job.job_id;
-      toast('已启动 Stage 1 课程规划任务，正在实时同步进度…', 'info');
-      onTrackJob(job, () => void loadDetail(true));
+      toast('已启动 Stage 1 课程规划任务，可点击 A0~A4 卡片随时查看各步产物', 'info');
+      onTrackJob(job, () => {
+        setUserPickedTab(false);
+        void loadDetail(true);
+      });
       void loadDetail(true);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -302,6 +328,9 @@ export function CurriculumView({
   const totalMin = flatLessons.reduce((acc, x) => acc + (x.lesson.duration_minutes || 0), 0);
   const corePct = cov ? Math.round((cov.core?.coverage_rate ?? 1) * 100) : 100;
   const edgeCount = detail?.dependency_graph?.edges?.length || 0;
+  const hasPartialProgress = Boolean(
+    detail && computeStage1Statuses(detail, projectLiveJob).doneChapters > 0 && !plan,
+  );
 
   return (
     <>
@@ -330,11 +359,6 @@ export function CurriculumView({
         title="Stage 1 · 课程大纲规划与人工放行闸门"
         actions={
           <>
-            {plan && !isStage1Running && (
-              <Button size="sm" onClick={() => setShowIntermediate((v) => !v)}>
-                {showIntermediate ? '隐藏提取过程' : '查看提取过程'}
-              </Button>
-            )}
             {isStage1Running && projectLiveJob ? (
               <>
                 <Button loading disabled>
@@ -354,7 +378,7 @@ export function CurriculumView({
                 icon={plan ? <RefreshCw size={14} /> : <Play size={14} />}
                 onClick={() => void runStage1()}
               >
-                {plan ? '重跑 Stage 1' : '运行 Stage 1 规划'}
+                {plan ? '重跑 Stage 1' : hasPartialProgress ? '断点续跑 Stage 1' : '运行 Stage 1 规划'}
               </Button>
             )}
             <Button
@@ -374,324 +398,435 @@ export function CurriculumView({
           <Card>暂无项目，请先在「课程项目」中导入资料。</Card>
         ) : loading && !detail ? (
           <Card>正在加载 Stage 1 课程规划…</Card>
-        ) : detail && (isStage1Running || (!plan && (projectLiveJob || (detail.chapter_progress?.length ?? 0) > 0 || detail.book_structure))) ? (
-          <Stage1ProgressPanel
-            detail={detail}
-            liveJob={projectLiveJob}
-            onCancelJob={onCancelJob}
-            onRetryStage1={(force) => void runStage1(force)}
-          />
-        ) : !plan ? (
-          <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
-            <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
-              尚未生成 Stage 1 课程规划
-            </div>
-            <div className="card-sub" style={{ marginBottom: 18 }}>
-              已解析资料共 {detail?.total_pages || 0} 页，点击下方按钮自动提取知识点并生成课程大纲
-            </div>
-            <Button variant="primary" icon={<Play size={15} />} onClick={() => void runStage1(false)}>
-              开始提取知识点并规划课程大纲
-            </Button>
-          </Card>
-        ) : (
+        ) : detail ? (
           <>
-            {showIntermediate && detail && (
-              <div style={{ marginBottom: 20 }}>
-                <Stage1ProgressPanel
-                  detail={detail}
-                  liveJob={projectLiveJob}
-                  onCancelJob={onCancelJob}
-                  onRetryStage1={(force) => void runStage1(force)}
-                />
-              </div>
+            {/* 5-Card Clickable Stage 1 Stepper (A0 / A1 / A2 / A3 / A4) */}
+            <Stage1Stepper
+              detail={detail}
+              liveJob={projectLiveJob}
+              activeTab={activeTab}
+              onSelectTab={(tab) => {
+                setUserPickedTab(true);
+                setActiveTab(tab);
+              }}
+              onCancelJob={onCancelJob}
+              onRunStage1={(force) => void runStage1(force)}
+            />
+
+            {/* A0 Artifact Panel */}
+            {activeTab === 'a0' && <A0SourcePanel detail={detail} />}
+
+            {/* A1 Artifact Panel */}
+            {activeTab === 'a1' && (
+              <A1StructurePanel
+                detail={detail}
+                isRunning={isStage1Running}
+                onRunStage1={(force) => void runStage1(force)}
+                onJumpToA2={() => {
+                  setUserPickedTab(true);
+                  setActiveTab('a2');
+                }}
+              />
             )}
-            {/* 4 KPI Cards */}
-            <div className="grid-4" style={{ marginBottom: 20 }}>
-              <Card>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <div className="card-sub">核心知识点覆盖率</div>
-                  {allKps.length > 0 && (
-                    <Button size="sm" variant="ghost" onClick={() => setAllKpsModalOpen(true)}>
-                      全部 {allKps.length} 项 →
+
+            {/* A2 Artifact Panel */}
+            {activeTab === 'a2' && (
+              <A2ChaptersPanel
+                detail={detail}
+                liveJob={projectLiveJob}
+                isRunning={isStage1Running}
+                onRunStage1={(force) => void runStage1(force)}
+              />
+            )}
+
+            {/* A3 Artifact Panel: Curriculum Plan & Approval Gate */}
+            {activeTab === 'a3' &&
+              (!plan ? (
+                <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
+                  <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>
+                    {isStage1Running
+                      ? '正在等待 A2 完成并进入 A3 课程大纲规划…'
+                      : '尚未生成 A3 课程大纲产物（curriculum_plan.json）'}
+                  </div>
+                  <div className="card-sub" style={{ marginBottom: 18 }}>
+                    你可以点击上方 <strong>A0 / A1 / A2</strong> 卡片随时查看已完成的源文档、章节结构与逐章知识点
+                  </div>
+                  {!isStage1Running && (
+                    <Button
+                      variant="primary"
+                      icon={<Play size={15} />}
+                      onClick={() => void runStage1(false)}
+                    >
+                      {hasPartialProgress ? '断点续跑 Stage 1 生成大纲' : '启动 Stage 1 规划课程大纲'}
                     </Button>
                   )}
-                </div>
-                <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--accent-green)', marginTop: 4 }}>
-                  {corePct}%
-                </div>
-                <div className="card-sub">
-                  Core{' '}
-                  {cov?.core?.covered_count ??
-                    cov?.core?.covered ??
-                    (cov?.core ? Math.round((cov.core.coverage_rate ?? 0) * cov.core.total) : '-')}{' '}
-                  / {cov?.core?.total ?? '-'}
-                </div>
-              </Card>
-              <Card>
-                <div className="card-sub">规划课时总数</div>
-                <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>
-                  {flatLessons.length} 节
-                </div>
-                <div className="card-sub">预计总时长 {totalMin} 分钟</div>
-              </Card>
-              <Card>
-                <div className="card-sub">前置依赖关系</div>
-                <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>{edgeCount} 条</div>
-                <div className="card-sub">知识点 DAG 拓扑无环</div>
-              </Card>
-              <Card>
-                <div className="card-sub">大纲审计结论</div>
-                <div style={{ marginTop: 10 }}>
-                  <Badge
-                    tone={
-                      detail?.curriculum_audit?.verdict === 'PASS'
-                        ? 'green'
-                        : detail?.curriculum_audit
-                          ? 'amber'
-                          : 'gray'
-                    }
-                  >
-                    {detail?.curriculum_audit?.verdict || '已规划'}
-                  </Badge>
-                </div>
-                <div className="card-sub" style={{ marginTop: 6 }}>
-                  {detail?.curriculum_approved ? '✓ 已人工放行' : '⏸ 等待勾选放行'}
-                </div>
-              </Card>
-            </div>
-
-            {/* Split Tree + Lesson Spec Inspector */}
-            <div className="split-main-aside">
-              <Card>
-                <CardHeader
-                  title={plan.course_title}
-                  subtitle="勾选要生产的课时，点击任意课时可在右侧审核或手动修改其大纲规格"
-                  right={
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <Button
-                        size="sm"
-                        onClick={() => setCheckedIds(new Set(flatLessons.map((x) => x.lesson.lesson_id)))}
+                </Card>
+              ) : (
+                <>
+                  {/* 4 KPI Cards */}
+                  <div className="grid-4" style={{ marginBottom: 20 }}>
+                    <Card>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                        }}
                       >
-                        全选
-                      </Button>
-                      <Button size="sm" onClick={() => setCheckedIds(new Set())}>
-                        清空
-                      </Button>
-                    </div>
-                  }
-                />
-
-                {plan.modules.map((mod) => (
-                  <div key={mod.module_id} style={{ marginBottom: 14 }}>
-                    <div
-                      style={{
-                        padding: '8px 12px',
-                        borderRadius: 8,
-                        background: 'var(--bg-canvas)',
-                        fontSize: 13,
-                        fontWeight: 700,
-                        color: 'var(--text-secondary)',
-                        marginBottom: 8,
-                      }}
-                    >
-                      {mod.module_id} · {mod.module_title}
-                    </div>
-                    {mod.chapters.flatMap((ch) => ch.lessons).map((les) => {
-                      const isSel = selectedEntry?.lesson.lesson_id === les.lesson_id;
-                      const st = lessonStatusMap[les.lesson_id];
-                      return (
-                        <div
-                          key={les.lesson_id}
-                          className={`lesson-row-card ${isSel ? 'selected' : ''}`.trim()}
-                          onClick={() => {
-                            setSelectedLessonId(les.lesson_id);
-                            setEditing(false);
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                            <input
-                              type="checkbox"
-                              checked={checkedIds.has(les.lesson_id)}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={() => toggleChecked(les.lesson_id)}
-                            />
-                            <Badge tone="blue">{les.lesson_id}</Badge>
-                            <strong style={{ flex: 1 }}>{les.lesson_title}</strong>
-                            <span className="card-sub">{les.duration_minutes} 分钟</span>
-                            {st?.is_delivered && <Badge tone="green">✓ 已出片</Badge>}
-                          </div>
-                          <div
-                            className="card-sub"
-                            style={{ marginTop: 6, paddingLeft: 24, lineHeight: 1.5 }}
-                          >
-                            {(les.learning_objectives || []).join(' · ') || '点击右侧查看或编辑本课大纲'}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ))}
-              </Card>
-
-              {/* Right Inspector & Inline Manual Editor */}
-              <Card>
-                {selectedEntry ? (
-                  <>
-                    <CardHeader
-                      title={`${selectedEntry.lesson.lesson_id} 课时规格`}
-                      subtitle={selectedEntry.chapterTitle}
-                      right={
-                        !editing ? (
-                          <Button
-                            size="sm"
-                            icon={<Edit3 size={13} />}
-                            onClick={() => startEdit(selectedEntry.lesson)}
-                          >
-                            手动编辑
+                        <div className="card-sub">核心知识点覆盖率</div>
+                        {allKps.length > 0 && (
+                          <Button size="sm" variant="ghost" onClick={() => setAllKpsModalOpen(true)}>
+                            全部 {allKps.length} 项 →
                           </Button>
-                        ) : (
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 28,
+                          fontWeight: 700,
+                          color: 'var(--accent-green)',
+                          marginTop: 4,
+                        }}
+                      >
+                        {corePct}%
+                      </div>
+                      <div className="card-sub">
+                        Core{' '}
+                        {cov?.core?.covered_count ??
+                          cov?.core?.covered ??
+                          (cov?.core
+                            ? Math.round((cov.core.coverage_rate ?? 0) * cov.core.total)
+                            : '-')}{' '}
+                        / {cov?.core?.total ?? '-'}
+                      </div>
+                    </Card>
+                    <Card>
+                      <div className="card-sub">规划课时总数</div>
+                      <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>
+                        {flatLessons.length} 节
+                      </div>
+                      <div className="card-sub">预计总时长 {totalMin} 分钟</div>
+                    </Card>
+                    <Card>
+                      <div className="card-sub">前置依赖关系</div>
+                      <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>
+                        {edgeCount} 条
+                      </div>
+                      <div className="card-sub">知识点 DAG 拓扑无环</div>
+                    </Card>
+                    <Card>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                        }}
+                      >
+                        <div className="card-sub">A4 审计结论</div>
+                        {detail.curriculum_audit && (
                           <Button
                             size="sm"
                             variant="ghost"
-                            icon={<X size={13} />}
-                            onClick={() => setEditing(false)}
+                            onClick={() => {
+                              setUserPickedTab(true);
+                              setActiveTab('a4');
+                            }}
                           >
-                            取消
+                            看详情 →
                           </Button>
-                        )
-                      }
-                    />
-
-                    {!editing ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                        <div>
-                          <div className="field-label">课时标题</div>
-                          <div style={{ fontWeight: 700, fontSize: 15 }}>
-                            {selectedEntry.lesson.lesson_title}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="field-label">学习目标</div>
-                          <ul style={{ paddingLeft: 18, color: 'var(--text-secondary)', fontSize: 13 }}>
-                            {(selectedEntry.lesson.learning_objectives || []).map((obj, idx) => (
-                              <li key={idx} style={{ marginBottom: 4 }}>{obj}</li>
-                            ))}
-                          </ul>
-                        </div>
-                        {(selectedEntry.lesson.visualization_requirements || []).length > 0 && (
-                          <div>
-                            <div className="field-label">白板可视化建议</div>
-                            <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-                              {(selectedEntry.lesson.visualization_requirements || []).join('；')}
-                            </div>
-                          </div>
                         )}
-                        <div>
-                          <div className="field-label">
-                            绑定知识点（{(selectedEntry.lesson.knowledge_points || []).length} · 点击查看详情）
+                      </div>
+                      <div style={{ marginTop: 10 }}>
+                        <Badge
+                          tone={
+                            detail.curriculum_audit?.verdict === 'PASS'
+                              ? 'green'
+                              : detail.curriculum_audit
+                                ? 'amber'
+                                : 'gray'
+                          }
+                        >
+                          {detail.curriculum_audit?.verdict || '已规划'}
+                        </Badge>
+                      </div>
+                      <div className="card-sub" style={{ marginTop: 6 }}>
+                        {detail.curriculum_approved ? '✓ 已人工放行' : '⏸ 等待勾选放行'}
+                      </div>
+                    </Card>
+                  </div>
+
+                  {/* Split Tree + Lesson Spec Inspector */}
+                  <div className="split-main-aside">
+                    <Card>
+                      <CardHeader
+                        title={plan.course_title}
+                        subtitle="勾选要生产的课时，点击任意课时可在右侧审核或手动修改其大纲规格"
+                        right={
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <Button
+                              size="sm"
+                              onClick={() =>
+                                setCheckedIds(new Set(flatLessons.map((x) => x.lesson.lesson_id)))
+                              }
+                            >
+                              全选
+                            </Button>
+                            <Button size="sm" onClick={() => setCheckedIds(new Set())}>
+                              清空
+                            </Button>
                           </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {(selectedEntry.lesson.knowledge_points || []).map((kid) => {
-                              const kpObj = kpMap[kid];
-                              return kpObj ? (
-                                <button
-                                  key={kid}
-                                  type="button"
-                                  className="kp-pill"
-                                  title="点击查看知识点详情、原文溯源与教学要求"
-                                  onClick={() => setActiveKp(kpObj)}
+                        }
+                      />
+
+                      {plan.modules.map((mod) => (
+                        <div key={mod.module_id} style={{ marginBottom: 14 }}>
+                          <div
+                            style={{
+                              padding: '8px 12px',
+                              borderRadius: 8,
+                              background: 'var(--bg-canvas)',
+                              fontSize: 13,
+                              fontWeight: 700,
+                              color: 'var(--text-secondary)',
+                              marginBottom: 8,
+                            }}
+                          >
+                            {mod.module_id} · {mod.module_title}
+                          </div>
+                          {mod.chapters
+                            .flatMap((ch) => ch.lessons)
+                            .map((les) => {
+                              const isSel = selectedEntry?.lesson.lesson_id === les.lesson_id;
+                              const st = lessonStatusMap[les.lesson_id];
+                              return (
+                                <div
+                                  key={les.lesson_id}
+                                  className={`lesson-row-card ${isSel ? 'selected' : ''}`.trim()}
+                                  onClick={() => {
+                                    setSelectedLessonId(les.lesson_id);
+                                    setEditing(false);
+                                  }}
                                 >
-                                  {kid} · {kpObj.name}
-                                </button>
-                              ) : (
-                                <Badge key={kid} tone="blue">
-                                  {kid}
-                                </Badge>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checkedIds.has(les.lesson_id)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={() => toggleChecked(les.lesson_id)}
+                                    />
+                                    <Badge tone="blue">{les.lesson_id}</Badge>
+                                    <strong style={{ flex: 1 }}>{les.lesson_title}</strong>
+                                    <span className="card-sub">{les.duration_minutes} 分钟</span>
+                                    {st?.is_delivered && <Badge tone="green">✓ 已出片</Badge>}
+                                  </div>
+                                  <div
+                                    className="card-sub"
+                                    style={{ marginTop: 6, paddingLeft: 24, lineHeight: 1.5 }}
+                                  >
+                                    {(les.learning_objectives || []).join(' · ') ||
+                                      '点击右侧查看或编辑本课大纲'}
+                                  </div>
+                                </div>
                               );
                             })}
-                          </div>
                         </div>
-                        <div style={{ paddingTop: 10, borderTop: '1px solid var(--bg-subtle)' }}>
-                          <Button
-                            variant="primary"
-                            style={{ width: '100%' }}
-                            onClick={() =>
-                              onNavigate('studio', {
-                                projectId: detail!.project_id,
-                                lessonId: selectedEntry.lesson.lesson_id,
-                              })
+                      ))}
+                    </Card>
+
+                    {/* Right Inspector & Inline Manual Editor */}
+                    <Card>
+                      {selectedEntry ? (
+                        <>
+                          <CardHeader
+                            title={`${selectedEntry.lesson.lesson_id} 课时规格`}
+                            subtitle={selectedEntry.chapterTitle}
+                            right={
+                              !editing ? (
+                                <Button
+                                  size="sm"
+                                  icon={<Edit3 size={13} />}
+                                  onClick={() => startEdit(selectedEntry.lesson)}
+                                >
+                                  手动编辑
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  icon={<X size={13} />}
+                                  onClick={() => setEditing(false)}
+                                >
+                                  取消
+                                </Button>
+                              )
                             }
-                          >
-                            进入 {selectedEntry.lesson.lesson_id} 单课生产工坊 →
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                        <div>
-                          <label className="field-label">课时标题</label>
-                          <input
-                            className="input"
-                            value={draftTitle}
-                            onChange={(e) => setDraftTitle(e.target.value)}
                           />
-                        </div>
-                        <div>
-                          <label className="field-label">建议时长（分钟）</label>
-                          <input
-                            className="input mono"
-                            type="number"
-                            min={3}
-                            max={90}
-                            value={draftDuration}
-                            onChange={(e) => setDraftDuration(Number(e.target.value))}
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">学习目标（每行一条）</label>
-                          <textarea
-                            className="textarea"
-                            rows={3}
-                            value={draftObjectives}
-                            onChange={(e) => setDraftObjectives(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">可视化要求（每行一条）</label>
-                          <textarea
-                            className="textarea"
-                            rows={2}
-                            value={draftVisReqs}
-                            onChange={(e) => setDraftVisReqs(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">实战案例（每行一条）</label>
-                          <textarea
-                            className="textarea"
-                            rows={3}
-                            value={draftExamples}
-                            onChange={(e) => setDraftExamples(e.target.value)}
-                          />
-                        </div>
-                        <Button
-                          variant="primary"
-                          loading={saving}
-                          icon={<Save size={14} />}
-                          onClick={saveLessonEdit}
-                        >
-                          保存大纲修改并校验覆盖率
-                        </Button>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="card-sub">请从左侧选择一节课</div>
-                )}
-              </Card>
-            </div>
+
+                          {!editing ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                              <div>
+                                <div className="field-label">课时标题</div>
+                                <div style={{ fontWeight: 700, fontSize: 15 }}>
+                                  {selectedEntry.lesson.lesson_title}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="field-label">学习目标</div>
+                                <ul
+                                  style={{
+                                    paddingLeft: 18,
+                                    color: 'var(--text-secondary)',
+                                    fontSize: 13,
+                                  }}
+                                >
+                                  {(selectedEntry.lesson.learning_objectives || []).map(
+                                    (obj, idx) => (
+                                      <li key={idx} style={{ marginBottom: 4 }}>
+                                        {obj}
+                                      </li>
+                                    ),
+                                  )}
+                                </ul>
+                              </div>
+                              {(selectedEntry.lesson.visualization_requirements || []).length >
+                                0 && (
+                                <div>
+                                  <div className="field-label">白板可视化建议</div>
+                                  <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+                                    {(selectedEntry.lesson.visualization_requirements || []).join(
+                                      '；',
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                              <div>
+                                <div className="field-label">
+                                  绑定知识点（
+                                  {(selectedEntry.lesson.knowledge_points || []).length} · 点击查看详情）
+                                </div>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                  {(selectedEntry.lesson.knowledge_points || []).map((kid) => {
+                                    const kpObj = kpMap[kid];
+                                    return kpObj ? (
+                                      <button
+                                        key={kid}
+                                        type="button"
+                                        className="kp-pill"
+                                        title="点击查看知识点详情、原文溯源与教学要求"
+                                        onClick={() => setActiveKp(kpObj)}
+                                      >
+                                        {kid} · {kpObj.name}
+                                      </button>
+                                    ) : (
+                                      <Badge key={kid} tone="blue">
+                                        {kid}
+                                      </Badge>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                              <div
+                                style={{
+                                  paddingTop: 10,
+                                  borderTop: '1px solid var(--bg-subtle)',
+                                }}
+                              >
+                                <Button
+                                  variant="primary"
+                                  style={{ width: '100%' }}
+                                  onClick={() =>
+                                    onNavigate('studio', {
+                                      projectId: detail.project_id,
+                                      lessonId: selectedEntry.lesson.lesson_id,
+                                    })
+                                  }
+                                >
+                                  进入 {selectedEntry.lesson.lesson_id} 单课生产工坊 →
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                              <div>
+                                <label className="field-label">课时标题</label>
+                                <input
+                                  className="input"
+                                  value={draftTitle}
+                                  onChange={(e) => setDraftTitle(e.target.value)}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-label">建议时长（分钟）</label>
+                                <input
+                                  className="input mono"
+                                  type="number"
+                                  min={3}
+                                  max={90}
+                                  value={draftDuration}
+                                  onChange={(e) => setDraftDuration(Number(e.target.value))}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-label">学习目标（每行一条）</label>
+                                <textarea
+                                  className="textarea"
+                                  rows={3}
+                                  value={draftObjectives}
+                                  onChange={(e) => setDraftObjectives(e.target.value)}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-label">可视化要求（每行一条）</label>
+                                <textarea
+                                  className="textarea"
+                                  rows={2}
+                                  value={draftVisReqs}
+                                  onChange={(e) => setDraftVisReqs(e.target.value)}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-label">实战案例（每行一条）</label>
+                                <textarea
+                                  className="textarea"
+                                  rows={3}
+                                  value={draftExamples}
+                                  onChange={(e) => setDraftExamples(e.target.value)}
+                                />
+                              </div>
+                              <Button
+                                variant="primary"
+                                loading={saving}
+                                icon={<Save size={14} />}
+                                onClick={saveLessonEdit}
+                              >
+                                保存大纲修改并校验覆盖率
+                              </Button>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="card-sub">请从左侧选择一节课</div>
+                      )}
+                    </Card>
+                  </div>
+                </>
+              ))}
+
+            {/* A4 Artifact Panel: Independent Pedagogical Audit */}
+            {activeTab === 'a4' && (
+              <A4AuditPanel
+                detail={detail}
+                kpMap={kpMap}
+                onSelectKp={(kp) => setActiveKp(kp)}
+                onJumpToA3={() => {
+                  setUserPickedTab(true);
+                  setActiveTab('a3');
+                }}
+              />
+            )}
           </>
-        )}
+        ) : null}
       </main>
 
       {/* Browse All Extracted Knowledge Points Modal */}

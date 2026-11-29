@@ -306,6 +306,10 @@ def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> N
     assert ch_kp_resp.status_code == 200
     assert len(ch_kp_resp.json()["knowledge_points"]) == 2
 
+    page_resp = client.get("/api/projects/demo_tsx_course/pages?page=1")
+    assert page_resp.status_code == 200
+    assert page_resp.json()["page"]["pdf_page"] == 1
+
     # Non-existent job cancel returns 404 cleanly
     cancel_missing = client.post("/api/jobs/JOB-DOESNOTEXIST/cancel")
     assert cancel_missing.status_code == 404

@@ -1,0 +1,317 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Play,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import type { JobRecord, ProjectDetail } from '../../types';
+import { Badge, Button, Card, ProgressBar } from '../../components';
+
+export type Stage1TabKey = 'a0' | 'a1' | 'a2' | 'a3' | 'a4';
+
+export interface Stage1StepperProps {
+  detail: ProjectDetail;
+  liveJob: JobRecord | null;
+  activeTab: Stage1TabKey;
+  onSelectTab: (tab: Stage1TabKey) => void;
+  onCancelJob: (jobId: string) => void;
+  onRunStage1: (force?: boolean) => void;
+}
+
+export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord | null) {
+  const isRunning = Boolean(
+    liveJob && (liveJob.status === 'RUNNING' || liveJob.status === 'PENDING'),
+  );
+  const steps = detail.steps || {};
+  const chapters = detail.chapter_progress || [];
+  const totalChapters = chapters.length;
+  const doneChapters = chapters.filter((c) => c.status === 'SUCCESS').length;
+  const failedChapters = chapters.filter((c) => c.status === 'FAILED').length;
+  const runningChapters = chapters.filter((c) => c.status === 'RUNNING').length;
+  const totalKps =
+    detail.knowledge_master?.knowledge_points?.length ||
+    chapters.reduce((acc, c) => acc + (c.kp_count || 0), 0);
+
+  const a0Status = steps['A0_parse_pdf']?.status || (detail.total_pages > 0 ? 'SUCCESS' : 'PENDING');
+  const a1Status =
+    steps['A1_book_structure']?.status || (detail.book_structure ? 'SUCCESS' : 'PENDING');
+  const a2Status =
+    failedChapters > 0 && !isRunning
+      ? 'FAILED'
+      : totalChapters > 0 && doneChapters === totalChapters
+        ? 'SUCCESS'
+        : runningChapters > 0 || doneChapters > 0 || (a1Status === 'SUCCESS' && isRunning)
+          ? 'RUNNING'
+          : 'PENDING';
+
+  const a3Raw = steps['A3_curriculum_and_audit']?.status;
+  const a3Status = detail.curriculum_plan
+    ? 'SUCCESS'
+    : a3Raw === 'RUNNING'
+      ? 'RUNNING'
+      : a3Raw === 'FAILED'
+        ? 'FAILED'
+        : 'PENDING';
+
+  const a4Status = detail.curriculum_audit
+    ? detail.curriculum_audit.verdict === 'PASS'
+      ? 'SUCCESS'
+      : 'NEEDS_REVIEW'
+    : a3Raw === 'RUNNING' && detail.curriculum_plan
+      ? 'RUNNING'
+      : 'PENDING';
+
+  let overallPct = 0;
+  if (a0Status === 'SUCCESS') overallPct = 15;
+  if (a1Status === 'SUCCESS') overallPct = 28;
+  if (totalChapters > 0) overallPct = 28 + Math.round((doneChapters / totalChapters) * 44);
+  if (a3Status === 'RUNNING') overallPct = Math.max(overallPct, 80);
+  if (a3Status === 'SUCCESS') overallPct = 90;
+  if (detail.curriculum_audit) overallPct = 100;
+
+  return {
+    isRunning,
+    totalChapters,
+    doneChapters,
+    failedChapters,
+    totalKps,
+    a0Status,
+    a1Status,
+    a2Status,
+    a3Status,
+    a4Status,
+    overallPct,
+  };
+}
+
+function StatusPill({ status }: { status: string }) {
+  if (status === 'SUCCESS') return <Badge tone="green">✓ 完成</Badge>;
+  if (status === 'RUNNING') {
+    return (
+      <Badge tone="blue">
+        <Loader2 size={11} className="spin" /> 进行中
+      </Badge>
+    );
+  }
+  if (status === 'FAILED') return <Badge tone="red">✗ 失败</Badge>;
+  if (status === 'NEEDS_REVIEW') return <Badge tone="amber">待复核</Badge>;
+  return <Badge tone="gray">等待中</Badge>;
+}
+
+export function Stage1Stepper({
+  detail,
+  liveJob,
+  activeTab,
+  onSelectTab,
+  onCancelJob,
+  onRunStage1,
+}: Stage1StepperProps) {
+  const [logsOpen, setLogsOpen] = useState(false);
+
+  const st = computeStage1Statuses(detail, liveJob);
+  const isFailed = Boolean(liveJob && liveJob.status === 'FAILED');
+  const isCancelled = Boolean(liveJob && liveJob.status === 'CANCELLED');
+
+  const cards: Array<{
+    key: Stage1TabKey;
+    code: string;
+    title: string;
+    desc: string;
+    status: string;
+  }> = [
+    {
+      key: 'a0',
+      code: 'A0',
+      title: '文档解析',
+      desc: `${detail.source_files.length} 份资料 · ${detail.total_pages} 页`,
+      status: st.a0Status,
+    },
+    {
+      key: 'a1',
+      code: 'A1',
+      title: '全书结构',
+      desc: detail.book_structure ? `已识别 ${st.totalChapters} 章` : '待识别目录结构',
+      status: st.a1Status,
+    },
+    {
+      key: 'a2',
+      code: 'A2',
+      title: '逐章知识点',
+      desc:
+        st.totalChapters > 0
+          ? `${st.doneChapters}/${st.totalChapters} 章 · ${st.totalKps} 项`
+          : '待提取知识点',
+      status: st.a2Status,
+    },
+    {
+      key: 'a3',
+      code: 'A3',
+      title: '课程大纲',
+      desc: detail.curriculum_plan
+        ? `已规划 ${detail.lesson_count} 节课`
+        : st.a3Status === 'RUNNING'
+          ? '规划大纲与依赖图中…'
+          : '待规划课程',
+      status: st.a3Status,
+    },
+    {
+      key: 'a4',
+      code: 'A4',
+      title: '独立审计',
+      desc: detail.curriculum_audit
+        ? `${detail.curriculum_audit.verdict} · ${(detail.curriculum_audit.issues || []).length} 条意见`
+        : '待独立教学审计',
+      status: st.a4Status,
+    },
+  ];
+
+  const showRunStrip = st.isRunning || isFailed || isCancelled;
+
+  return (
+    <Card style={{ marginBottom: 20, padding: '16px 20px' }}>
+      {/* Live Run / Error Header Strip (shown when active, failed, or cancelled) */}
+      {showRunStrip && liveJob && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            marginBottom: 12,
+            paddingBottom: 12,
+            borderBottom: '1px solid var(--bg-subtle)',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+            {st.isRunning ? (
+              <Loader2 size={16} className="spin" color="#2563EB" style={{ flexShrink: 0 }} />
+            ) : (
+              <AlertTriangle size={16} color="#DC2626" style={{ flexShrink: 0 }} />
+            )}
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>
+                {st.isRunning
+                  ? `Stage 1 正在后台执行（${st.overallPct}%）· 点击下方任意阶段卡片可随时查看对应产物`
+                  : isFailed
+                    ? 'Stage 1 执行中断（已完成步骤已缓存，可直接断点续跑）'
+                    : 'Stage 1 已手动取消（已完成步骤已缓存）'}
+              </div>
+              <div
+                className="mono card-sub"
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                title={liveJob.error || liveJob.logs[liveJob.logs.length - 1] || ''}
+              >
+                {liveJob.error || liveJob.logs[liveJob.logs.length - 1] || '等待日志输出…'}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {liveJob.logs.length > 0 && (
+              <Button
+                size="sm"
+                icon={logsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                onClick={() => setLogsOpen((v) => !v)}
+              >
+                <Terminal size={12} /> 执行日志 ({liveJob.logs.length})
+              </Button>
+            )}
+            {st.isRunning ? (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={<Square size={12} />}
+                onClick={() => onCancelJob(liveJob.job_id)}
+              >
+                取消任务
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Play size={13} />}
+                onClick={() => onRunStage1(false)}
+              >
+                断点续跑 Stage 1
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Progress Bar */}
+      <div style={{ marginBottom: 14 }}>
+        <ProgressBar
+          percent={st.overallPct}
+          tone={isFailed ? 'amber' : st.overallPct === 100 ? 'green' : 'blue'}
+        />
+      </div>
+
+      {/* 5 Clickable Stage 1 Step Cards */}
+      <div className="grid-5" role="tablist" aria-label="Stage 1 阶段产物切换">
+        {cards.map((c) => {
+          const isSelected = activeTab === c.key;
+          return (
+            <button
+              key={c.key}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              className={`step-tab ${isSelected ? 'active' : ''}`.trim()}
+              style={{
+                flexDirection: 'column',
+                alignItems: 'stretch',
+                gap: 6,
+                padding: '11px 13px',
+              }}
+              onClick={() => onSelectTab(c.key)}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <strong className="mono" style={{ fontSize: 12, color: isSelected ? 'var(--accent-blue-dark)' : 'var(--text-primary)' }}>
+                  {c.code} · {c.title}
+                </strong>
+                <StatusPill status={c.status} />
+              </div>
+              <div
+                className="card-sub"
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                title={c.desc}
+              >
+                {c.desc}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Collapsible Live Log Drawer */}
+      {logsOpen && liveJob && liveJob.logs.length > 0 && (
+        <div
+          className="mono"
+          style={{
+            marginTop: 14,
+            background: '#1E293B',
+            color: '#E2E8F0',
+            borderRadius: 10,
+            padding: '12px 14px',
+            fontSize: 12,
+            lineHeight: 1.65,
+            maxHeight: 240,
+            overflowY: 'auto',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+        >
+          {liveJob.logs.map((line, i) => (
+            <div key={i}>{line}</div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}

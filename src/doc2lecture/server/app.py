@@ -610,6 +610,20 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "dependency_graph": _read_json_if_exists(s1_dir / "knowledge_dependency.json"),
         }
 
+    @app.get("/api/projects/{project_id}/pages")
+    async def get_project_page(project_id: str, page: int = 1) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        parsed = _read_json_if_exists(pdir / "source" / "parsed_pages.json")
+        if not parsed:
+            raise HTTPException(status_code=404, detail="尚未生成文档解析产物 parsed_pages.json。")
+        pages = parsed.get("pages") or []
+        total = int(parsed.get("total_pages") or len(pages))
+        if total == 0:
+            return {"total_pages": 0, "page": None}
+        clamped = max(1, min(total, page))
+        matched = next((p for p in pages if p.get("pdf_page") == clamped), pages[clamped - 1])
+        return {"total_pages": total, "page": matched}
+
     @app.get("/api/projects/{project_id}/chapters/{chapter_id}/knowledge")
     async def get_chapter_knowledge(project_id: str, chapter_id: str) -> dict[str, Any]:
         pdir = _project_dir(project_id)

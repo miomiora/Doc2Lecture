@@ -114,10 +114,25 @@ export interface CoverageReport {
   extended?: { coverage_rate: number; covered?: number; covered_count?: number; total: number };
 }
 
+export interface AuditIssueItem {
+  issue_id?: string;
+  severity?: 'critical' | 'major' | 'minor' | 'suggestion' | string;
+  issue_type?: string;
+  description?: string;
+  target_ids?: string[];
+  related_knowledge_ids?: string[];
+  evidence?: string;
+  recommended_action?: string;
+  status?: string;
+}
+
 export interface CurriculumAudit {
+  stage?: string;
+  target_id?: string;
+  round_index?: number;
   verdict: string;
   summary?: string;
-  issues?: Array<{ severity?: string; description?: string; suggestion?: string }>;
+  issues?: AuditIssueItem[];
 }
 
 export interface KnowledgeSource {

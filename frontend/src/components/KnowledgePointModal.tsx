@@ -14,7 +14,7 @@ function importanceTone(imp?: string): 'blue' | 'amber' | 'gray' {
 function importanceLabel(imp?: string): string {
   if (imp === 'core') return '核心 Core';
   if (imp === 'important') return '重要 Important';
-  if (imp === 'extended') return '拓展 Extended';
+  if (imp === 'extended' || imp === 'supplementary') return '拓展 Supplementary';
   return imp || '知识点';
 }
 
@@ -229,7 +229,13 @@ export function KnowledgeListModal({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return points.filter((kp) => {
-      if (impFilter !== 'all' && kp.importance !== impFilter) return false;
+      if (impFilter !== 'all') {
+        if (impFilter === 'extended') {
+          if (kp.importance !== 'extended' && kp.importance !== 'supplementary') return false;
+        } else if (kp.importance !== impFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         kp.knowledge_id.toLowerCase().includes(q) ||
