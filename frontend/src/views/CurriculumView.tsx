@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Edit3, Play, RefreshCw, Save, Square, X } from 'lucide-react';
+import { Check, Edit3, Pause, Play, RefreshCw, Save, Square, X, Zap } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
   ApprovalGateBar,
@@ -9,12 +9,14 @@ import {
   CardHeader,
   KnowledgeListModal,
   KnowledgePointModal,
+  SegmentedControl,
   Topbar,
   useToast,
 } from '../components';
 import type {
   CurriculumLesson,
   CurriculumPlan,
+  ExecutionMode,
   JobRecord,
   KnowledgePoint,
   ProjectDetail,
@@ -274,6 +276,29 @@ export function CurriculumView({
     }
   }
 
+  async function updateProjectMode(mode: ExecutionMode) {
+    if (!detail) return;
+    try {
+      await apiRequest(`/api/projects/${encodeURIComponent(detail.project_id)}/mode`, {
+        method: 'POST',
+        body: JSON.stringify({ execution_mode: mode, apply_to_lessons: true }),
+      });
+      setDetail((prev) => (prev ? { ...prev, execution_mode: mode } : prev));
+      toast(
+        mode === 'auto'
+          ? isStage1Running
+            ? '已切换为全自动直出：当前阶段结束后将自动放行大纲并连续出片！'
+            : '已切换为全自动直出：可直接一键完成大纲规划与逐课出片'
+          : isStage1Running
+            ? '已切换为半自动步进：当前阶段结束后将自动暂停等待人工审校'
+            : '已切换为半自动步进：每个 Stage 完成后都将暂停等待审校',
+        'success',
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   async function runStage1(forceOverride?: boolean) {
     if (!detail || isStage1Running) return;
     try {
@@ -281,10 +306,21 @@ export function CurriculumView({
         forceOverride !== undefined ? forceOverride : Boolean(detail.curriculum_plan);
       const job = await apiRequest<JobRecord>(
         `/api/projects/${encodeURIComponent(detail.project_id)}/stage1/run`,
-        { method: 'POST', body: JSON.stringify({ force: shouldForce }) },
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            force: shouldForce,
+            auto_produce: detail.execution_mode === 'auto',
+          }),
+        },
       );
       attachedJobIdRef.current = job.job_id;
-      toast('已启动 Stage 1 课程规划任务，可点击 A0~A4 卡片随时查看各步产物', 'info');
+      toast(
+        detail.execution_mode === 'auto'
+          ? '已启动全自动规划与出片任务（随时可切回半自动或取消）'
+          : '已启动 Stage 1 课程规划任务，可点击 A0~A4 卡片随时查看各步产物',
+        'info',
+      );
       onTrackJob(job, () => {
         setUserPickedTab(false);
         void loadDetail(true);
@@ -293,6 +329,31 @@ export function CurriculumView({
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
       void loadDetail(true);
+    }
+  }
+
+  async function produceSelectedAuto() {
+    if (!detail || isStage1Running) return;
+    if (!checkedIds.size) {
+      toast('请至少勾选 1 节要全自动出片的课程', 'error');
+      return;
+    }
+    try {
+      const job = await apiRequest<JobRecord>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/produce`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ lessons: Array.from(checkedIds), force: false }),
+        },
+      );
+      attachedJobIdRef.current = job.job_id;
+      toast(`已启动全自动批量出片：共 ${checkedIds.size} 节课（运行中随时可切回半自动暂停）`, 'info');
+      onTrackJob(job, () => {
+        void loadDetail(true);
+      });
+      void loadDetail(true);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
     }
   }
 
@@ -360,13 +421,39 @@ export function CurriculumView({
             )}
           </div>
         }
-        title="Stage 1 · 课程大纲规划与人工放行闸门"
+        title="Stage 1 · 课程大纲规划与放行控制"
         actions={
           <>
+            {detail && (
+              <SegmentedControl<ExecutionMode>
+                ariaLabel="项目全自动或半自动模式"
+                value={detail.execution_mode || 'semi_auto'}
+                onChange={(m) => void updateProjectMode(m)}
+                options={[
+                  {
+                    value: 'auto',
+                    label: (
+                      <>
+                        <Zap size={12} /> 全自动直出
+                      </>
+                    ),
+                  },
+                  {
+                    value: 'semi_auto',
+                    tone: 'amber',
+                    label: (
+                      <>
+                        <Pause size={12} /> 半自动步进
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            )}
             {isStage1Running && projectLiveJob ? (
               <>
                 <Button loading disabled>
-                  Stage 1 执行中…
+                  {detail?.execution_mode === 'auto' ? '全自动执行中…' : 'Stage 1 执行中…'}
                 </Button>
                 <Button
                   variant="danger"
@@ -382,17 +469,34 @@ export function CurriculumView({
                 icon={plan ? <RefreshCw size={14} /> : <Play size={14} />}
                 onClick={() => void runStage1()}
               >
-                {plan ? '重跑 Stage 1' : hasPartialProgress ? '断点续跑 Stage 1' : '运行 Stage 1 规划'}
+                {plan
+                  ? '重跑 Stage 1'
+                  : hasPartialProgress
+                    ? '断点续跑 Stage 1'
+                    : detail?.execution_mode === 'auto'
+                      ? '⚡ 全自动规划并出片'
+                      : '运行 Stage 1 规划'}
               </Button>
             )}
-            <Button
-              variant="success"
-              disabled={!plan || isStage1Running}
-              icon={<Check size={15} />}
-              onClick={approveCurriculum}
-            >
-              放行已选 {checkedIds.size} 节课生产
-            </Button>
+            {detail?.execution_mode === 'auto' ? (
+              <Button
+                variant="primary"
+                disabled={!plan || isStage1Running}
+                icon={<Zap size={14} />}
+                onClick={() => void produceSelectedAuto()}
+              >
+                全自动出片 ({checkedIds.size} 课)
+              </Button>
+            ) : (
+              <Button
+                variant="success"
+                disabled={!plan || isStage1Running}
+                icon={<Check size={15} />}
+                onClick={approveCurriculum}
+              >
+                放行已选 {checkedIds.size} 节课生产
+              </Button>
+            )}
           </>
         }
       />
@@ -417,12 +521,16 @@ export function CurriculumView({
               onRunStage1={(force) => void runStage1(force)}
             />
 
-            {/* Unmistakable Stage 1 Human Approval Gate Banner */}
-            {plan && !detail.curriculum_approved && !isStage1Running && (
+            {/* Unmistakable Stage 1 Human Approval Gate / Full-Auto Action Banner */}
+            {plan && (!detail.curriculum_approved || detail.execution_mode === 'auto') && !isStage1Running && (
               <ApprovalGateBar
-                approved={false}
-                title="⏸ 待人工审批大纲 · 确认大纲无误后点击放行，即可解锁单课视频生产"
-                description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${openAuditCount > 0 ? ` · A4 有 ${openAuditCount} 条可选优化建议（可直接点「一键全部修订 + 复审」或跳过直接放行）` : ' · 审计已通过，可直接放行'}。`}
+                approved={detail.curriculum_approved}
+                title={
+                  detail.execution_mode === 'auto'
+                    ? '⚡ 全自动直出模式 · 随时可一键全自动批量出片，或切回「半自动步进」逐节精修'
+                    : '⏸ 半自动审核闸门 · 确认大纲无误后点击放行，即可解锁单课视频生产'
+                }
+                description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${openAuditCount > 0 ? ` · A4 有 ${openAuditCount} 条可选优化建议（可直接点「一键全部修订 + 复审」或跳过直接继续）` : ' · 审计已通过'}。`}
                 actions={
                   <>
                     {openAuditCount > 0 && activeTab !== 'a4' && (
@@ -447,13 +555,32 @@ export function CurriculumView({
                         去 A3 勾选课时
                       </Button>
                     )}
-                    <Button
-                      variant="success"
-                      icon={<Check size={15} />}
-                      onClick={approveCurriculum}
-                    >
-                      确认放行已选 {checkedIds.size} 节课生产
-                    </Button>
+                    {detail.execution_mode === 'auto' ? (
+                      <>
+                        <Button
+                          size="sm"
+                          icon={<Check size={14} />}
+                          onClick={approveCurriculum}
+                        >
+                          仅放行进单课工坊
+                        </Button>
+                        <Button
+                          variant="primary"
+                          icon={<Zap size={15} />}
+                          onClick={() => void produceSelectedAuto()}
+                        >
+                          ⚡ 全自动批量出片 ({checkedIds.size} 课)
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="success"
+                        icon={<Check size={15} />}
+                        onClick={approveCurriculum}
+                      >
+                        确认放行已选 {checkedIds.size} 节课生产
+                      </Button>
+                    )}
                   </>
                 }
               />

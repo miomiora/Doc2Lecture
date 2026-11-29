@@ -607,6 +607,13 @@ async def run_stage3_audio_and_storyboard(
             l_status.save(lesson_dir)
             raise GateError("C1_audio_manual_review", [msg])
 
+        if verify_report.transcript_recommendation == "manual_review" and l_status.audio_review_accepted:
+            _emit(
+                f"⚠ [C1] ASR 提示 {len(verify_report.term_mismatches)} 处英文/技术术语识别差异，"
+                "当前为全自动/已确认模式，已自动放行进入分镜设计（详情保留在 transcript_verify.json 供随时复听）",
+                60,
+            )
+
         mark_step_finished(rec_c1, TaskStatus.SUCCESS, [audio_manifest_path, verify_path])
         l_status.save(lesson_dir)
 

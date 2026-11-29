@@ -196,7 +196,13 @@ export function ProjectsView({
       if (autoRunStage1) {
         const job = await apiRequest<JobRecord>(
           `/api/projects/${encodeURIComponent(res.project.project_id)}/stage1/run`,
-          { method: 'POST', body: JSON.stringify({ force: false }) },
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              force: false,
+              auto_produce: executionMode === 'auto',
+            }),
+          },
         );
         onTrackJob(job, () => {
           void onRefreshProjects();
@@ -426,7 +432,9 @@ export function ProjectsView({
                     checked={autoRunStage1}
                     onChange={(e) => setAutoRunStage1(e.target.checked)}
                   />
-                  入库后立即运行 Stage 1 规划
+                  {executionMode === 'auto'
+                    ? '入库后全自动运行（Stage 1 → 自动放行 → 逐课出片 MP4）'
+                    : '入库后运行 Stage 1 规划（完成后停在人工大纲审批闸门）'}
                 </label>
                 <div style={{ flex: 1 }} />
                 <Button
@@ -435,7 +443,9 @@ export function ProjectsView({
                   disabled={!items.length}
                   onClick={handleCreateProject}
                 >
-                  合并解析并开始规划 →
+                  {executionMode === 'auto' && autoRunStage1
+                    ? '⚡ 合并解析并全自动出片 →'
+                    : '合并解析并开始规划 →'}
                 </Button>
               </div>
             </div>
@@ -492,7 +502,10 @@ export function ProjectsView({
                     )}
                   </div>
 
-                  <div className="card-sub" style={{ marginBottom: 12 }}>
+                  <div className="card-sub" style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Badge tone={p.execution_mode === 'auto' ? 'blue' : 'amber'}>
+                      {p.execution_mode === 'auto' ? '⚡ 全自动' : '⏸ 半自动'}
+                    </Badge>
                     <span className="mono">{p.project_id}</span> · 共 {p.total_pages} 页 ·{' '}
                     {srcDesc || '单资料'}
                   </div>

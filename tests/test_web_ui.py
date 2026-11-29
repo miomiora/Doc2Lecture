@@ -350,3 +350,209 @@ def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> N
     )
     assert reopen_resp.status_code == 200
     assert reopen_resp.json()["curriculum_audit"]["issues"][0]["status"] == "open"
+
+
+def test_auto_and_semi_auto_mode_progression_and_live_switching(tmp_path: Path, monkeypatch) -> None:
+    import time
+    from doc2lecture.engine.gates import GateError
+    from doc2lecture.engine.state import LessonStatus
+    from doc2lecture.schemas.common import AuditReport, AuditVerdict
+    from doc2lecture.schemas.stage1 import CoverageReport, CoverageTierStat
+    import doc2lecture.server.app as server_app_mod
+
+    app = create_web_app(projects_root=tmp_path)
+    client = TestClient(app)
+
+    # Create project in semi_auto mode
+    create_resp = client.post(
+        "/api/projects",
+        data={
+            "project_id": "auto_mode_proj",
+            "execution_mode": "semi_auto",
+            "storyboard_mode": "fast",
+            "file_specs_json": "[]",
+            "pasted_texts_json": json.dumps([{"title": "notes.md", "content": "# 第一章\n\nAgent 基础知识。"}]),
+        },
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    pdir = tmp_path / "auto_mode_proj"
+    s1_dir = pdir / "stage1_curriculum"
+    s1_dir.mkdir(parents=True, exist_ok=True)
+
+    plan = CurriculumPlan(
+        course_id="COURSE-AUTO",
+        course_title="Agent 自动化测试课",
+        source_book="notes.md",
+        target_audience="工程师",
+        modules=[
+            CurriculumModule(
+                module_id="MOD-001",
+                module_title="核心",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-001",
+                        chapter_title="基础",
+                        lessons=[
+                            LessonPlanItem(
+                                lesson_id="L001",
+                                lesson_title="自动课一",
+                                duration_minutes=10,
+                                learning_objectives=["掌握自动流程"],
+                                knowledge_points=["KP-CH001-001"],
+                            ),
+                            LessonPlanItem(
+                                lesson_id="L002",
+                                lesson_title="半自动课二",
+                                duration_minutes=10,
+                                learning_objectives=["掌握半自动步进"],
+                                knowledge_points=["KP-CH001-001"],
+                            ),
+                            LessonPlanItem(
+                                lesson_id="L003",
+                                lesson_title="中途切自动课三",
+                                duration_minutes=10,
+                                learning_objectives=["掌握中途切模式"],
+                                knowledge_points=["KP-CH001-001"],
+                            ),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    (s1_dir / "curriculum_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+
+    calls: list[tuple[str, str, bool]] = []
+    switch_l003_during_s2 = {"enabled": False}
+
+    async def fake_stage1(project_dir, cfg, llm, **kwargs):
+        (project_dir / "stage1_curriculum" / "curriculum_plan.json").write_text(
+            plan.model_dump_json(indent=2), encoding="utf-8"
+        )
+        cov = CoverageReport(
+            core=CoverageTierStat(total=1, mapped=1, coverage_rate=1.0),
+            important=CoverageTierStat(total=0, mapped=0, coverage_rate=1.0),
+            supplementary=CoverageTierStat(total=0, mapped=0, coverage_rate=1.0),
+            overall=CoverageTierStat(total=1, mapped=1, coverage_rate=1.0),
+            dag_is_acyclic=True,
+        )
+        audit = AuditReport(stage="stage1_curriculum", target_id="auto_mode_proj", round_index=1, verdict=AuditVerdict.PASS, summary="ok")
+        calls.append(("stage1", "PROJECT", True))
+        return plan, cov, audit
+
+    async def fake_stage2(project_dir, lesson_id, cfg, llm, **kwargs):
+        s2_dir = project_dir / "lessons" / lesson_id / "stage2_script"
+        s2_dir.mkdir(parents=True, exist_ok=True)
+        (s2_dir / "script_final.json").write_text("{}", encoding="utf-8")
+        calls.append(("stage2", lesson_id, False))
+        # Simulate user switching L003 from semi_auto -> auto while Stage 2 is running
+        if lesson_id == "L003" and switch_l003_during_s2["enabled"]:
+            ls = LessonStatus.load_or_create("auto_mode_proj", "L003", project_dir / "lessons" / "L003")
+            ls.execution_mode = "auto"
+            ls.save(project_dir / "lessons" / "L003")
+
+    async def fake_stage3(project_dir, lesson_id, cfg, llm, media, **kwargs):
+        s3_dir = project_dir / "lessons" / lesson_id / "stage3_audio_storyboard"
+        s3_dir.mkdir(parents=True, exist_ok=True)
+        (s3_dir / "audio_manifest.json").write_text("{}", encoding="utf-8")
+        (s3_dir / "narration.wav").write_bytes(b"RIFF")
+        accept_audio = bool(kwargs.get("accept_audio_review", False))
+        calls.append(("stage3", lesson_id, accept_audio))
+        if not accept_audio:
+            raise GateError("C1_audio_manual_review", ["English term mismatch: Bash"])
+        (s3_dir / "storyboard.json").write_text("{}", encoding="utf-8")
+
+    async def fake_stage4(project_dir, lesson_id, cfg, llm, media, **kwargs):
+        delivery = project_dir / "lessons" / lesson_id / "stage4_production" / "delivery"
+        delivery.mkdir(parents=True, exist_ok=True)
+        (delivery / "lesson.mp4").write_bytes(b"MP4")
+        calls.append(("stage4", lesson_id, False))
+
+    monkeypatch.setattr(server_app_mod, "run_stage1_curriculum", fake_stage1)
+    monkeypatch.setattr(server_app_mod, "run_stage2_script", fake_stage2)
+    monkeypatch.setattr(server_app_mod, "run_stage3_audio_and_storyboard", fake_stage3)
+    monkeypatch.setattr(server_app_mod, "run_stage4_production", fake_stage4)
+
+    def _wait_job(job_id: str) -> dict:
+        for _ in range(80):
+            r = client.get(f"/api/jobs/{job_id}")
+            assert r.status_code == 200
+            data = r.json()
+            if data["status"] not in ("PENDING", "RUNNING"):
+                return data
+            time.sleep(0.02)
+        raise AssertionError(f"Job {job_id} timed out")
+
+    # 1. Single lesson AUTO mode: must complete Stage 2 -> 3 (bypassing manual_review!) -> 4 in ONE click
+    r1 = client.post(
+        "/api/projects/auto_mode_proj/lessons/L001/run",
+        json={"action": "run_all", "execution_mode": "auto"},
+    )
+    assert r1.status_code == 200
+    j1 = _wait_job(r1.json()["job_id"])
+    assert j1["status"] == "SUCCESS", j1
+    assert (pdir / "lessons" / "L001" / "stage4_production" / "delivery" / "lesson.mp4").exists()
+    assert ("stage3", "L001", True) in calls
+
+    # 2. Single lesson SEMI_AUTO mode: pauses at Stage 2 -> Stage 3A -> Stage 3B -> finishes Stage 4
+    r2a = client.post(
+        "/api/projects/auto_mode_proj/lessons/L002/run",
+        json={"action": "run_all", "execution_mode": "semi_auto"},
+    )
+    j2a = _wait_job(r2a.json()["job_id"])
+    assert j2a["status"] == "PAUSED_FOR_REVIEW"
+    assert j2a["result"]["stage"] == "stage2"
+
+    # Clicking run_all again advances past Stage 2 (no stuck loop!) and pauses at Stage 3A manual_review
+    r2b = client.post(
+        "/api/projects/auto_mode_proj/lessons/L002/run",
+        json={"action": "run_all", "execution_mode": "semi_auto"},
+    )
+    j2b = _wait_job(r2b.json()["job_id"])
+    assert j2b["status"] == "PAUSED_FOR_REVIEW"
+    assert j2b["result"].get("needs_audio_review") is True
+
+    # Confirm audio -> finishes Stage 3B and pauses at Stage 3B gate
+    r2c = client.post(
+        "/api/projects/auto_mode_proj/lessons/L002/run",
+        json={"action": "run_stage3", "execution_mode": "semi_auto", "accept_audio_review": True},
+    )
+    j2c = _wait_job(r2c.json()["job_id"])
+    assert j2c["status"] == "PAUSED_FOR_REVIEW"
+    assert j2c["result"]["stage"] == "stage3"
+
+    # Final step -> advances to Stage 4 and delivers MP4
+    r2d = client.post(
+        "/api/projects/auto_mode_proj/lessons/L002/run",
+        json={"action": "run_all", "execution_mode": "semi_auto"},
+    )
+    j2d = _wait_job(r2d.json()["job_id"])
+    assert j2d["status"] == "SUCCESS"
+    assert (pdir / "lessons" / "L002" / "stage4_production" / "delivery" / "lesson.mp4").exists()
+
+    # 3. Mid-flight live mode switch: L003 starts in semi_auto, switches to auto during Stage 2 -> straight to MP4!
+    switch_l003_during_s2["enabled"] = True
+    r3 = client.post(
+        "/api/projects/auto_mode_proj/lessons/L003/run",
+        json={"action": "run_all", "execution_mode": "semi_auto"},
+    )
+    j3 = _wait_job(r3.json()["job_id"])
+    assert j3["status"] == "SUCCESS", j3
+    assert (pdir / "lessons" / "L003" / "stage4_production" / "delivery" / "lesson.mp4").exists()
+
+    # 4. Project-level mode switch + Stage 1 full-auto pipeline from start to finish
+    pm = client.post(
+        "/api/projects/auto_mode_proj/mode",
+        json={"execution_mode": "auto", "apply_to_lessons": True},
+    )
+    assert pm.status_code == 200
+    assert pm.json()["execution_mode"] == "auto"
+
+    # Remove L001 mp4 and verify Stage 1 auto_produce runs Stage 1 -> auto-approves -> produces L001 automatically
+    (pdir / "lessons" / "L001" / "stage4_production" / "delivery" / "lesson.mp4").unlink()
+    rs1 = client.post("/api/projects/auto_mode_proj/stage1/run", json={"force": False, "auto_produce": True})
+    assert rs1.status_code == 200
+    js1 = _wait_job(rs1.json()["job_id"])
+    assert js1["status"] == "SUCCESS", js1
+    assert "L001" in js1["result"]["delivered_lessons"]
+    assert (pdir / "lessons" / "L001" / "stage4_production" / "delivery" / "lesson.mp4").exists()

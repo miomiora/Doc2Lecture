@@ -160,6 +160,19 @@ def _read_json_if_exists(path: Path) -> Any:
 class RunStage1Request(BaseModel):
     force: bool = False
     chapters: list[str] | None = None
+    auto_produce: bool | None = None
+
+
+class UpdateProjectModeRequest(BaseModel):
+    execution_mode: Literal["auto", "semi_auto"] | None = None
+    storyboard_mode: Literal["fast", "pro"] | None = None
+    apply_to_lessons: bool = False
+
+
+class ProduceProjectRequest(BaseModel):
+    lessons: list[str] = Field(default_factory=list)
+    force: bool = False
+    storyboard_mode: Literal["fast", "pro"] | None = None
 
 
 class ApproveCurriculumRequest(BaseModel):
@@ -668,17 +681,206 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         return json.loads(ch_file.read_text(encoding="utf-8"))
 
     # -------------------------------------------------------------------------
-    # Stage 1: Run, Manual Curriculum Edit & Approval Gate
+    # Stage 1: Project Mode Switch, Run (+ Full-Auto Pipeline), Manual Edit & Approval Gate
     # -------------------------------------------------------------------------
+    @app.post("/api/projects/{project_id}/mode")
+    async def api_update_project_mode(project_id: str, req: UpdateProjectModeRequest) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        st = ProjectStatus.load(pdir)
+        if req.execution_mode is not None:
+            st.execution_mode = req.execution_mode
+        st.save(pdir)
+
+        if req.storyboard_mode is not None:
+            proj_cfg_file = pdir / "config.yaml"
+            cfg_dict = (
+                yaml.safe_load(proj_cfg_file.read_text(encoding="utf-8")) or {}
+                if proj_cfg_file.exists()
+                else {}
+            )
+            cfg_dict.setdefault("pipeline", {})["storyboard_mode"] = req.storyboard_mode
+            proj_cfg_file.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        if req.apply_to_lessons and (req.execution_mode is not None or req.storyboard_mode is not None):
+            lessons_root = pdir / "lessons"
+            if lessons_root.exists():
+                for child in lessons_root.iterdir():
+                    if child.is_dir() and (child / "lesson_status.json").exists():
+                        try:
+                            ls = LessonStatus.load_or_create(project_id, child.name, child)
+                            if req.execution_mode is not None:
+                                ls.execution_mode = req.execution_mode
+                            if req.storyboard_mode is not None:
+                                ls.storyboard_mode = req.storyboard_mode
+                            ls.save(child)
+                        except Exception:
+                            continue
+
+        return {
+            "status": "ok",
+            "execution_mode": st.execution_mode,
+            "project": _summarize_project(pdir),
+        }
+
+    async def _run_project_lessons_auto(
+        *,
+        project_id: str,
+        pdir: Path,
+        lesson_ids: list[str],
+        force: bool,
+        storyboard_mode_override: str | None,
+        job: JobRecord,
+        progress_start: int = 10,
+    ) -> dict[str, Any]:
+        """Sequentially run Stage 2 -> 3 -> 4 for target lessons, honoring live mode switches at every stage boundary."""
+        cfg = load_app_config(project_dir=pdir)
+        llm = OpenAICompatClient(cfg.llm)
+        media = LocalMediaRuntime(cfg.media_services)
+        sb_mode = storyboard_mode_override or cfg.pipeline.storyboard_mode
+        delivered: list[str] = []
+        skipped_delivered: list[str] = []
+        total = max(1, len(lesson_ids))
+        span = max(1, 100 - progress_start)
+
+        try:
+            for idx, lid in enumerate(lesson_ids, start=1):
+                ldir = safe_resolve_under(pdir / "lessons", lid)
+                ldir.mkdir(parents=True, exist_ok=True)
+                base_p = progress_start + int(((idx - 1) / total) * span)
+                per_lesson = max(1, int(span / total))
+
+                # Check if user switched project back to semi_auto before starting next lesson
+                if ProjectStatus.load(pdir).execution_mode == "semi_auto":
+                    job.log(
+                        f"⏸ 已切换为半自动步进，在 {lid} 开始前暂停（已完成 {len(delivered)} 节新出片）",
+                        stage="project_auto",
+                        progress=base_p,
+                    )
+                    return {
+                        "paused_for_review": True,
+                        "delivered_lessons": delivered,
+                        "skipped_lessons": skipped_delivered,
+                        "stopped_before": lid,
+                        "message": f"已按切换后的半自动模式暂停（已完成 {len(delivered)} 节新出片，待续课时：{lid}）。",
+                    }
+
+                video_file = ldir / "stage4_production" / "delivery" / "lesson.mp4"
+                if not force and video_file.exists():
+                    skipped_delivered.append(lid)
+                    job.log(f"[{idx}/{total}] {lid} 已有成片，自动跳过", stage="project_auto", progress=min(99, base_p + per_lesson))
+                    continue
+
+                ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                ls.execution_mode = "auto"
+                ls.storyboard_mode = sb_mode
+                ls.save(ldir)
+
+                # Stage 2
+                has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
+                if force or not has_s2:
+                    job.log(f"[{idx}/{total}] {lid} · Stage 2 讲稿与双审...", stage="stage2", progress=base_p)
+                    await run_stage2_script(
+                        pdir,
+                        lid,
+                        cfg,
+                        llm,
+                        force=force,
+                        on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage2"),
+                    )
+                ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
+                    job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 2 完成后暂停等待审校", stage="stage2")
+                    return {
+                        "paused_for_review": True,
+                        "delivered_lessons": delivered,
+                        "paused_lesson": lid,
+                        "paused_stage": "stage2",
+                        "message": f"已切换为半自动模式：{lid} Stage 2 讲稿完成，暂停等待审校。",
+                    }
+                if "stage2" not in ls.approved_stages:
+                    ls.approved_stages.append("stage2")
+                    ls.save(ldir)
+
+                # Stage 3 (Full-auto passes accept_audio_review=True so minor English ASR mismatches never halt)
+                job.log(
+                    f"[{idx}/{total}] {lid} · Stage 3 配音对齐与 {sb_mode.upper()} 分镜...",
+                    stage="stage3",
+                    progress=min(99, base_p + int(per_lesson * 0.35)),
+                )
+                await run_stage3_audio_and_storyboard(
+                    pdir,
+                    lid,
+                    cfg,
+                    llm,
+                    media,
+                    mode_override=sb_mode,
+                    accept_audio_review=True,
+                    force=force,
+                    on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage3"),
+                )
+                ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
+                    job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 3 完成后暂停等待审校", stage="stage3")
+                    return {
+                        "paused_for_review": True,
+                        "delivered_lessons": delivered,
+                        "paused_lesson": lid,
+                        "paused_stage": "stage3",
+                        "message": f"已切换为半自动模式：{lid} Stage 3 配音与分镜完成，暂停等待审校。",
+                    }
+                if "stage3" not in ls.approved_stages:
+                    ls.approved_stages.append("stage3")
+                    ls.save(ldir)
+
+                # Stage 4
+                job.log(
+                    f"[{idx}/{total}] {lid} · Stage 4 渲染资产与合成 MP4...",
+                    stage="stage4",
+                    progress=min(99, base_p + int(per_lesson * 0.70)),
+                )
+                await run_stage4_production(
+                    pdir,
+                    lid,
+                    cfg,
+                    llm,
+                    media,
+                    force=force,
+                    on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage4"),
+                )
+                delivered.append(lid)
+                job.log(
+                    f"✓ [{idx}/{total}] {lid} 全自动出片完成！",
+                    stage="stage4",
+                    progress=min(99, base_p + per_lesson),
+                )
+        finally:
+            await media.close()
+
+        job.log(
+            f"✓ 项目全自动批量出片完成：新交付 {len(delivered)} 节，跳过已有成片 {len(skipped_delivered)} 节",
+            stage="project_auto",
+            progress=100,
+        )
+        return {
+            "paused_for_review": False,
+            "delivered_lessons": delivered,
+            "skipped_lessons": skipped_delivered,
+            "message": f"全自动出片完成！共新交付 {len(delivered)} 节课（跳过已有成片 {len(skipped_delivered)} 节）。",
+        }
+
     @app.post("/api/projects/{project_id}/stage1/run")
     async def api_run_stage1(project_id: str, req: RunStage1Request) -> dict[str, Any]:
         pdir = _project_dir(project_id)
+        if req.auto_produce is not None:
+            st_pre = ProjectStatus.load(pdir)
+            st_pre.execution_mode = "auto" if req.auto_produce else "semi_auto"
+            st_pre.save(pdir)
 
         async def _worker(job: JobRecord) -> dict[str, Any]:
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
             ch_filter = set(req.chapters) if req.chapters else None
-            job.log("正在执行 Stage 1（文档结构识别 → 逐章知识点提取 → 课程规划与审计）...", stage="stage1")
+            job.log("正在执行 Stage 1（文档结构识别 → 逐章知识点提取 → 课程规划与审计）...", stage="stage1", progress=5)
             plan, cov, audit = await run_stage1_curriculum(
                 pdir,
                 cfg,
@@ -687,17 +889,87 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 force=req.force,
                 on_progress=lambda msg: job.log(msg, stage="stage1"),
             )
+            all_lids = [les.lesson_id for _, _, les in plan.iter_lessons()]
+            live_st = ProjectStatus.load(pdir)
+            if live_st.execution_mode == "auto":
+                live_st.curriculum_approved = True
+                live_st.approved_lessons = all_lids
+                live_st.current_stage = "curriculum_approved"
+                live_st.save(pdir)
+                job.log(
+                    f"⚡ 全自动模式：Stage 1 规划完成（共 {len(all_lids)} 课，Core 覆盖率 {cov.core.coverage_rate * 100:.0f}%），已自动放行大纲，立即开始逐课全自动出片...",
+                    stage="project_auto",
+                    progress=20,
+                )
+                prod_res = await _run_project_lessons_auto(
+                    project_id=project_id,
+                    pdir=pdir,
+                    lesson_ids=all_lids,
+                    force=req.force,
+                    storyboard_mode_override=None,
+                    job=job,
+                    progress_start=22,
+                )
+                return {
+                    "course_title": plan.course_title,
+                    "lesson_count": len(all_lids),
+                    "core_coverage": cov.core.coverage_rate,
+                    "verdict": str(audit.verdict),
+                    **prod_res,
+                }
+
             return {
                 "course_title": plan.course_title,
-                "lesson_count": len(plan.iter_lessons()),
+                "lesson_count": len(all_lids),
                 "core_coverage": cov.core.coverage_rate,
                 "verdict": str(audit.verdict),
                 "paused_for_review": True,
-                "message": "Stage 1 课程大纲规划完成，请审校并勾选放行课时。",
+                "message": "半自动模式：Stage 1 课程大纲规划完成，暂停等待人工审校与放行。",
             }
 
         try:
-            rec = jobs.submit(f"project:{project_id}", f"{project_id} · Stage 1 课程规划", _worker)
+            st_now = ProjectStatus.load(pdir)
+            title = f"{project_id} · 全自动规划与出片" if st_now.execution_mode == "auto" else f"{project_id} · Stage 1 课程规划"
+            rec = jobs.submit(f"project:{project_id}", title, _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.post("/api/projects/{project_id}/produce")
+    async def api_produce_project(project_id: str, req: ProduceProjectRequest) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        plan_path = pdir / "stage1_curriculum" / "curriculum_plan.json"
+        if not plan_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成课程大纲，请先运行 Stage 1 规划。")
+        plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        all_ids = [item.lesson_id for _, _, item in plan.iter_lessons()]
+        valid_set = set(all_ids)
+        target_ids = [lid for lid in req.lessons if lid in valid_set] if req.lessons else all_ids
+        if not target_ids:
+            raise HTTPException(status_code=400, detail="请至少选择 1 节有效课时进行全自动出片。")
+
+        st = ProjectStatus.load(pdir)
+        st.execution_mode = "auto"
+        st.curriculum_approved = True
+        merged_approved = list(dict.fromkeys([*(st.approved_lessons or []), *target_ids]))
+        st.approved_lessons = merged_approved
+        st.current_stage = "curriculum_approved"
+        st.save(pdir)
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            job.log(f"⚡ 启动全自动批量出片：共 {len(target_ids)} 节课（{', '.join(target_ids[:5])}{'...' if len(target_ids) > 5 else ''}）", stage="project_auto", progress=5)
+            return await _run_project_lessons_auto(
+                project_id=project_id,
+                pdir=pdir,
+                lesson_ids=target_ids,
+                force=req.force,
+                storyboard_mode_override=req.storyboard_mode,
+                job=job,
+                progress_start=8,
+            )
+
+        try:
+            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 全自动出片 ({len(target_ids)} 课)", _worker)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -1436,9 +1708,6 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             ls.storyboard_mode = req.storyboard_mode
         ls.save(ldir)
 
-        exec_mode = ls.execution_mode
-        sb_mode = ls.storyboard_mode
-
         async def _worker(job: JobRecord) -> dict[str, Any]:
             if auto_approved_msg:
                 job.log(auto_approved_msg, stage="stage2", progress=5)
@@ -1446,7 +1715,17 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm = OpenAICompatClient(cfg.llm)
             media = LocalMediaRuntime(cfg.media_services)
             try:
-                cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                def _live_exec_mode() -> str:
+                    return LessonStatus.load_or_create(project_id, lesson_id, ldir).execution_mode
+
+                def _live_sb_mode() -> str:
+                    return LessonStatus.load_or_create(project_id, lesson_id, ldir).storyboard_mode
+
+                def _mark_stage_approved(stage_name: str) -> None:
+                    cur = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                    if stage_name not in cur.approved_stages:
+                        cur.approved_stages.append(stage_name)
+                        cur.save(ldir)
 
                 async def _do_s2(force_flag: bool) -> None:
                     job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2", progress=10)
@@ -1458,11 +1737,23 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         force=force_flag,
                         on_progress=lambda msg, pct=None: job.log(msg, stage="stage2", progress=pct),
                     )
-                    job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if exec_mode == "semi_auto" else 35)
+                    live_m = _live_exec_mode()
+                    job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if live_m == "semi_auto" else 35)
 
-                async def _do_s3(force_flag: bool) -> bool:
+                async def _do_s3(force_flag: bool, accept_audio_override: bool | None = None) -> bool:
                     """Returns True if Stage 3 completed fully, False if paused at Stage 3A audio review."""
-                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3", progress=10)
+                    live_m = _live_exec_mode()
+                    live_sb = _live_sb_mode()
+                    eff_accept_audio = (
+                        accept_audio_override
+                        if accept_audio_override is not None
+                        else (req.accept_audio_review or live_m == "auto")
+                    )
+                    job.log(
+                        f"正在运行 Stage 3（本地 GPU 配音与对齐 → {live_sb.upper()} 分镜与时间轴）...",
+                        stage="stage3",
+                        progress=10,
+                    )
                     try:
                         await run_stage3_audio_and_storyboard(
                             pdir,
@@ -1470,8 +1761,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                             cfg,
                             llm,
                             media,
-                            mode_override=sb_mode,
-                            accept_audio_review=req.accept_audio_review,
+                            mode_override=live_sb,
+                            accept_audio_review=eff_accept_audio,
                             force=force_flag,
                             on_progress=lambda msg, pct=None: job.log(msg, stage="stage3", progress=pct),
                         )
@@ -1484,7 +1775,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                             )
                             return False
                         raise
-                    job.log("✓ Stage 3 配音对齐与分镜时间轴已完成", stage="stage3", progress=100 if exec_mode == "semi_auto" else 70)
+                    live_m_after = _live_exec_mode()
+                    job.log(
+                        "✓ Stage 3 配音对齐与分镜时间轴已完成",
+                        stage="stage3",
+                        progress=100 if live_m_after == "semi_auto" else 70,
+                    )
                     return True
 
                 async def _do_s4(force_flag: bool) -> None:
@@ -1508,7 +1804,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         cur_ls.save(ldir)
                     return {
                         "stage": "stage2",
-                        "paused_for_review": exec_mode == "semi_auto",
+                        "paused_for_review": _live_exec_mode() == "semi_auto",
                         "message": "Stage 2 讲稿已完成，可审校或手动编辑后放行。",
                     }
 
@@ -1527,7 +1823,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         cur_ls.save(ldir)
                     return {
                         "stage": "stage3",
-                        "paused_for_review": exec_mode == "semi_auto",
+                        "paused_for_review": _live_exec_mode() == "semi_auto",
                         "message": "Stage 3 配音对齐与分镜已完成，可试听与微调后放行渲染。",
                     }
 
@@ -1536,11 +1832,15 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     return {"stage": "stage4", "paused_for_review": False, "message": "Stage 4 成片合成与质检完成！"}
 
                 if req.action == "approve_and_next":
+                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
                     has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
+                    has_s3a = (ldir / "stage3_audio_storyboard" / "audio_manifest.json").exists() and (
+                        ldir / "stage3_audio_storyboard" / "narration.wav"
+                    ).exists()
                     has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
+
                     if has_s2 and "stage2" not in cur_ls.approved_stages:
-                        cur_ls.approved_stages.append("stage2")
-                        cur_ls.save(ldir)
+                        _mark_stage_approved("stage2")
                         s3_completed = await _do_s3(req.force)
                         if not s3_completed:
                             return {
@@ -1549,73 +1849,91 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                 "needs_audio_review": True,
                                 "message": "Stage 3A 配音已完成！ASR 提示有英文术语建议试听确认，无误可直接点击继续生成分镜。",
                             }
-                        if exec_mode == "semi_auto":
+                        if _live_exec_mode() == "semi_auto":
                             return {
                                 "stage": "stage3",
                                 "paused_for_review": True,
-                                "message": "Stage 2 已放行，Stage 3 配音与分镜完成，等待审核放行进入渲染。",
+                                "message": "Stage 2 已放行，Stage 3 配音与分镜完成，暂停等待审核放行进入渲染。",
                             }
+                        _mark_stage_approved("stage3")
                         await _do_s4(req.force)
-                        return {"stage": "stage4", "paused_for_review": False, "message": "全链路出片完成！"}
-                    if has_s3 and "stage3" not in cur_ls.approved_stages:
-                        cur_ls.approved_stages.append("stage3")
-                        cur_ls.save(ldir)
+                        return {"stage": "stage4", "paused_for_review": False, "message": "全自动模式：Stage 3 → 4 全部完成！"}
+
+                    if has_s3a and not has_s3:
+                        s3_completed = await _do_s3(req.force, accept_audio_override=True)
+                        if not s3_completed:
+                            return {
+                                "stage": "stage3",
+                                "paused_for_review": True,
+                                "needs_audio_review": True,
+                                "message": "Stage 3A 配音待确认，请试听后继续。",
+                            }
+                        if _live_exec_mode() == "semi_auto":
+                            return {
+                                "stage": "stage3",
+                                "paused_for_review": True,
+                                "message": "Stage 3B 分镜与时间轴已完成，暂停等待审核放行进入渲染。",
+                            }
+                        _mark_stage_approved("stage3")
+                        await _do_s4(req.force)
+                        return {"stage": "stage4", "paused_for_review": False, "message": "全自动模式：Stage 3B → 4 全部完成！"}
+
+                    if has_s3:
+                        _mark_stage_approved("stage3")
                     await _do_s4(req.force)
                     return {"stage": "stage4", "paused_for_review": False, "message": "Stage 3 已放行，Stage 4 成片交付完成！"}
 
                 # Default: action == "run_all"
-                if exec_mode == "auto":
-                    await _do_s2(req.force)
-                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
-                    if "stage2" not in cur_ls.approved_stages:
-                        cur_ls.approved_stages.append("stage2")
-                        cur_ls.save(ldir)
-                    s3_completed = await _do_s3(req.force)
-                    if not s3_completed:
-                        return {
-                            "stage": "stage3",
-                            "paused_for_review": True,
-                            "needs_audio_review": True,
-                            "message": "Stage 3A 配音已完成，ASR 提示有英文术语待试听复核；确认无误后点击继续即可自动完成分镜与出片。",
-                        }
-                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
-                    if "stage3" not in cur_ls.approved_stages:
-                        cur_ls.approved_stages.append("stage3")
-                        cur_ls.save(ldir)
-                    await _do_s4(req.force)
-                    return {"stage": "stage4", "paused_for_review": False, "message": "全自动模式：Stage 2 → 3 → 4 全部完成！"}
-
-                # Semi-auto step-by-step gate progression
+                # Unified stage-by-stage state machine that checks live execution_mode at EVERY stage boundary:
+                # - In "auto": runs Stage 2 -> 3A (auto-bypasses soft manual_review) -> 3B -> 4 uninterrupted.
+                # - In "semi_auto": runs one stage and pauses; clicking again advances past the paused gate cleanly.
+                # - Switching mode mid-flight takes effect immediately at the next stage boundary!
                 has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
-                if not has_s2 or "stage2" not in cur_ls.approved_stages:
+                if req.force or not has_s2:
                     await _do_s2(req.force)
-                    return {
-                        "stage": "stage2",
-                        "paused_for_review": True,
-                        "message": "半自动步进：Stage 2 讲稿已完成，暂停等待审核放行。",
-                    }
+                    if _live_exec_mode() == "semi_auto":
+                        return {
+                            "stage": "stage2",
+                            "paused_for_review": True,
+                            "message": "半自动步进：Stage 2 讲稿已完成，暂停等待审核放行。",
+                        }
+                _mark_stage_approved("stage2")
+
                 has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
-                if not has_s3 or "stage3" not in cur_ls.approved_stages:
+                if req.force or not has_s3:
                     s3_completed = await _do_s3(req.force)
                     if not s3_completed:
                         return {
                             "stage": "stage3",
                             "paused_for_review": True,
                             "needs_audio_review": True,
-                            "message": "Stage 3A 配音已完成，请试听标黄段落；听感无误点击继续即可秒级生成分镜。",
+                            "message": "半自动步进：Stage 3A 配音已完成，请试听标黄段落；听感无误点击继续即可秒级生成分镜。",
                         }
-                    return {
-                        "stage": "stage3",
-                        "paused_for_review": True,
-                        "message": "半自动步进：Stage 3 配音与分镜已完成，暂停等待审核放行。",
-                    }
+                    if _live_exec_mode() == "semi_auto":
+                        return {
+                            "stage": "stage3",
+                            "paused_for_review": True,
+                            "message": "半自动步进：Stage 3 配音与分镜已完成，暂停等待审核放行。",
+                        }
+                _mark_stage_approved("stage3")
+
                 await _do_s4(req.force)
-                return {"stage": "stage4", "paused_for_review": False, "message": "Stage 4 成片合成与质检完成！"}
+                final_mode = _live_exec_mode()
+                return {
+                    "stage": "stage4",
+                    "paused_for_review": False,
+                    "message": "全自动直出：Stage 2 → 3 → 4 全链路出片完成！" if final_mode == "auto" else "Stage 4 成片合成与质检完成！",
+                }
             finally:
                 await media.close()
 
         try:
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · {req.action}", _worker)
+            job_label = (
+                f"{lesson_id} · 全自动出片"
+                if req.action == "run_all" and ls.execution_mode == "auto"
+                else f"{lesson_id} · {req.action}"
+            )
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", job_label, _worker)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()

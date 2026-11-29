@@ -24,7 +24,7 @@ export interface Stage3AudioStoryboardPanelProps {
   isRunning?: boolean;
   onReload: () => Promise<void>;
   onRunAction: (
-    action: 'run_stage3' | 'approve_and_next',
+    action: 'run_stage3' | 'approve_and_next' | 'run_all',
     force?: boolean,
     acceptAudioReview?: boolean,
   ) => Promise<void>;
@@ -140,11 +140,18 @@ export function Stage3AudioStoryboardPanel({
     }
   }
 
+  const execMode = detail.lesson_status.execution_mode || 'semi_auto';
+
   async function acceptAudioReviewAndContinue() {
     try {
       await apiRequest(`${baseUrl}/audio/accept-review`, { method: 'POST' });
-      toast('已确认音频听感无问题，正在直接复用已合成配音继续生成分镜与时间轴…', 'success');
-      await onRunAction('run_stage3', false, true);
+      if (execMode === 'auto') {
+        toast('已确认音频听感无问题，全自动模式将继续完成分镜设计并直接渲染出片！', 'success');
+        await onRunAction('run_all', false, true);
+      } else {
+        toast('已确认音频听感无问题，正在直接复用已合成配音继续生成分镜与时间轴…', 'success');
+        await onRunAction('run_stage3', false, true);
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -220,20 +227,20 @@ export function Stage3AudioStoryboardPanel({
 
   return (
     <>
-      {/* Semi-Auto Approval Gate Bar (Top for immediate visibility) */}
+      {/* Mode-Aware Gate / Auto Action Bar (Top for immediate visibility) */}
       {waitingAudioConfirm ? (
         <ApprovalGateBar
           approved={false}
           title={`⏸ Stage 3A 配音已完成 · ASR 提示 ${(verify?.term_mismatches || []).length} 处英文术语建议试听确认（全部音频已缓存，无需重配）`}
-          description="英文技术词常被 ASR 误听（如 Bash→Batch、Git→get），实际听感通常正常。请试听下方标黄段落：听感没问题请直接点右侧绿色按钮秒进分镜设计；若某段确实读歪，点该段「纠偏 / 仅重配本段」。"
+          description="英文技术词常被 ASR 误听（如 Bash→Batch、Git→get），实际听感通常正常。请试听下方标黄段落：听感没问题请直接点右侧按钮继续；若某段确实读歪，点该段「纠偏 / 仅重配本段」。"
           actions={
             <Button
-              variant="success"
+              variant={execMode === 'auto' ? 'primary' : 'success'}
               disabled={isRunning}
               icon={<Check size={15} />}
               onClick={() => void acceptAudioReviewAndContinue()}
             >
-              听感无误 → 直接继续生成分镜
+              {execMode === 'auto' ? '⚡ 听感无误 → 全自动分镜并出片' : '听感无误 → 直接继续生成分镜'}
             </Button>
           }
         />
@@ -241,9 +248,13 @@ export function Stage3AudioStoryboardPanel({
         <ApprovalGateBar
           approved={isApproved}
           title={
-            isApproved
-              ? 'Stage 3 配音与分镜已放行'
-              : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
+            execMode === 'auto'
+              ? isApproved
+                ? '⚡ 全自动直出模式 · Stage 3 配音与分镜已就绪'
+                : '⚡ 全自动直出模式 · 分镜已就绪，点击右侧按钮直接渲染并合成 1080p MP4'
+              : isApproved
+                ? 'Stage 3 配音与分镜已放行'
+                : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
           }
           description="放行后将逐镜生成开源字体白板画面、执行 DOM 6项防穿模 + Vision QA 审图，并由 FFmpeg 合成 1080p MP4。"
           actions={
@@ -257,12 +268,12 @@ export function Stage3AudioStoryboardPanel({
                 仅保存分镜与时间轴
               </Button>
               <Button
-                variant="success"
+                variant={execMode === 'auto' ? 'primary' : 'success'}
                 disabled={isRunning}
                 icon={<Check size={15} />}
                 onClick={() => void approveAndRender()}
               >
-                审核通过 → 开始渲染出片
+                {execMode === 'auto' ? '⚡ 全自动渲染出片' : '审核通过 → 开始渲染出片'}
               </Button>
             </>
           }

@@ -8,7 +8,11 @@ export interface Stage2ScriptPanelProps {
   detail: LessonDetail;
   isRunning?: boolean;
   onReload: () => Promise<void>;
-  onRunAction: (action: 'run_stage2' | 'approve_and_next', force?: boolean) => Promise<void>;
+  onRunAction: (
+    action: 'run_stage2' | 'approve_and_next' | 'run_all',
+    force?: boolean,
+    acceptAudioReview?: boolean,
+  ) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
@@ -158,12 +162,18 @@ export function Stage2ScriptPanel({
     }
   }
 
+  const execMode = detail.lesson_status.execution_mode || 'semi_auto';
+
   async function handleApproveAndNext() {
     if (dirty) {
       const ok = await saveScript();
       if (!ok) return;
     }
-    await onRunAction('approve_and_next', false);
+    if (execMode === 'auto') {
+      await onRunAction('run_all', false, true);
+    } else {
+      await onRunAction('approve_and_next', false);
+    }
   }
 
   const audit = detail.stage2.script_audit;
@@ -173,30 +183,40 @@ export function Stage2ScriptPanel({
 
   return (
     <>
-      {/* Semi-Auto Gate Bar (Top for immediate visibility) */}
+      {/* Mode-Aware Gate / Auto Action Bar (Top for immediate visibility) */}
       <ApprovalGateBar
         approved={isApproved}
         title={
-          isApproved
-            ? 'Stage 2 讲稿已放行（您仍可随时修改后重新配音）'
-            : '⏸ 半自动审核闸门 · 请确认讲稿无误后放行进入配音与分镜'
+          execMode === 'auto'
+            ? isApproved
+              ? '⚡ 全自动直出模式 · Stage 2 讲稿已就绪（修改后可一键全自动重新出片）'
+              : '⚡ 全自动直出模式 · 讲稿已就绪，点击右侧按钮将一键连续完成配音、分镜与 MP4 成片'
+            : isApproved
+              ? 'Stage 2 讲稿已放行（您仍可随时修改后重新配音）'
+              : '⏸ 半自动审核闸门 · 请确认讲稿无误后放行进入配音与分镜'
         }
-        description="放行后将按当前讲稿启动本地 GPU Qwen3-TTS 配音、强制对齐与视觉分镜规划。"
+        description={
+          execMode === 'auto'
+            ? '全自动模式下将自动跳过轻微英文术语 ASR 提醒，直接完成 Stage 3A → 3B → Stage 4 渲染出片（过程中随时可切回半自动暂停）。'
+            : '放行后将按当前讲稿启动本地 GPU Qwen3-TTS 配音、强制对齐与视觉分镜规划，并在 Stage 3 结束后暂停等待审核。'
+        }
         actions={
           <>
             <Button
               loading={saving}
+              disabled={isRunning}
               icon={<Save size={14} />}
               onClick={() => void saveScript()}
             >
               仅保存草稿
             </Button>
             <Button
-              variant="success"
+              variant={execMode === 'auto' ? 'primary' : 'success'}
+              disabled={isRunning}
               icon={<Check size={15} />}
               onClick={() => void handleApproveAndNext()}
             >
-              审核通过 → 开始配音与分镜
+              {execMode === 'auto' ? '⚡ 保存并全自动出片' : '审核通过 → 开始配音与分镜'}
             </Button>
           </>
         }

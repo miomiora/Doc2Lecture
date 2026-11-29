@@ -156,7 +156,23 @@ export function StudioView({
         { method: 'POST', body: JSON.stringify(patch) },
       );
       setDetail((prev) => (prev ? { ...prev, lesson_status: res.lesson_status } : prev));
-      toast('已切换生产节奏模式', 'success');
+      if (patch.execution_mode === 'auto') {
+        toast(
+          isLessonRunning
+            ? '已切换为全自动直出：当前 Stage 完成后将无缝继续后续阶段直至出片！'
+            : '已切换为全自动直出：点击「全自动出片」将一键直通 MP4 成片',
+          'success',
+        );
+      } else if (patch.execution_mode === 'semi_auto') {
+        toast(
+          isLessonRunning
+            ? '已切换为半自动步进：当前 Stage 完成后将自动暂停等待审校'
+            : '已切换为半自动步进：每个 Stage 完成后都将暂停等待人工审核放行',
+          'success',
+        );
+      } else {
+        toast('已切换视觉分镜模式', 'success');
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -213,6 +229,61 @@ export function StudioView({
 
   const s2EffectivelyDone = Boolean(flags?.stage2_approved || flags?.stage3_done || flags?.stage4_done);
   const s3EffectivelyDone = Boolean(flags?.stage3_approved || flags?.stage4_done);
+  const waitingStage3aAudioConfirm = Boolean(flags?.stage3a_done && !flags?.stage3_done);
+
+  function getPrimaryRunButtonConfig(): {
+    label: string;
+    onClick: () => void;
+  } {
+    if (execMode === 'auto') {
+      return {
+        label: flags?.stage4_done ? '全自动重出片' : '全自动出片',
+        onClick: () => void runAction('run_all', false, true),
+      };
+    }
+    if (!flags?.stage2_done) {
+      return {
+        label: '运行 Stage 2 讲稿',
+        onClick: () => void runAction('run_stage2', false),
+      };
+    }
+    if (!s2EffectivelyDone) {
+      return {
+        label: '放行讲稿 → Stage 3',
+        onClick: () => void runAction('approve_and_next', false),
+      };
+    }
+    if (waitingStage3aAudioConfirm) {
+      return {
+        label: '确认配音 → 生成分镜',
+        onClick: () => void runAction('run_stage3', false, true),
+      };
+    }
+    if (!flags?.stage3_done) {
+      return {
+        label: '运行 Stage 3 配音分镜',
+        onClick: () => void runAction('run_stage3', false),
+      };
+    }
+    if (!s3EffectivelyDone) {
+      return {
+        label: '放行分镜 → Stage 4',
+        onClick: () => void runAction('approve_and_next', false),
+      };
+    }
+    if (!flags?.stage4_done) {
+      return {
+        label: '运行 Stage 4 渲染出片',
+        onClick: () => void runAction('run_stage4', false),
+      };
+    }
+    return {
+      label: '重新渲染成片',
+      onClick: () => void runAction('run_stage4', true),
+    };
+  }
+
+  const primaryRunBtn = getPrimaryRunButtonConfig();
 
   const steps: StageStepItem[] = [
     {
@@ -353,10 +424,10 @@ export function StudioView({
                 <Button
                   variant="primary"
                   size="sm"
-                  icon={<Play size={14} />}
-                  onClick={() => void runAction('run_all', false)}
+                  icon={execMode === 'auto' ? <Zap size={14} /> : <Play size={14} />}
+                  onClick={primaryRunBtn.onClick}
                 >
-                  {execMode === 'auto' ? '全自动出片' : '运行 / 下一步'}
+                  {primaryRunBtn.label}
                 </Button>
               )}
             </>
@@ -393,7 +464,7 @@ export function StudioView({
                 detail={detail}
                 isRunning={isLessonRunning}
                 onReload={() => loadLesson(true)}
-                onRunAction={(act, force) => runAction(act, force)}
+                onRunAction={(act, force, acceptAudio) => runAction(act, force, acceptAudio)}
                 onTrackJob={onTrackJob}
               />
             )}
