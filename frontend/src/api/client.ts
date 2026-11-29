@@ -81,7 +81,7 @@ export function pollJob(
       });
       return;
     }
-    timer = window.setTimeout(tick, 1400);
+    timer = window.setTimeout(tick, 2500);
   }
 
   void tick();

@@ -123,6 +123,22 @@ function AppShell() {
     [toast],
   );
 
+  const handleSelectTarget = useCallback((pid: string, lid: string) => {
+    setCurrentProjectId(pid);
+    setCurrentLessonId(lid);
+  }, []);
+
+  const handleDismissJob = useCallback(() => {
+    setActiveJob(null);
+  }, []);
+
+  const handleCancelJob = useCallback(
+    (jid: string) => {
+      void cancelJob(jid);
+    },
+    [cancelJob],
+  );
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -137,8 +153,8 @@ function AppShell() {
       <div className="main-column">
         <JobBanner
           job={activeJob}
-          onDismiss={() => setActiveJob(null)}
-          onCancel={(jid) => void cancelJob(jid)}
+          onDismiss={handleDismissJob}
+          onCancel={handleCancelJob}
         />
 
         {currentView === 'projects' && (
@@ -157,11 +173,11 @@ function AppShell() {
             projectId={currentProjectId}
             projects={projects}
             activeGlobalJob={activeJob}
-            onSelectProject={(pid) => setCurrentProjectId(pid)}
+            onSelectProject={setCurrentProjectId}
             onProjectDetailLoaded={handleProjectDetailLoaded}
             onNavigate={navigate}
             onTrackJob={trackJob}
-            onCancelJob={(jid) => void cancelJob(jid)}
+            onCancelJob={handleCancelJob}
           />
         )}
 
@@ -171,13 +187,10 @@ function AppShell() {
             lessonId={currentLessonId}
             projects={projects}
             activeGlobalJob={activeJob}
-            onSelectTarget={(pid, lid) => {
-              setCurrentProjectId(pid);
-              setCurrentLessonId(lid);
-            }}
+            onSelectTarget={handleSelectTarget}
             onProjectDetailLoaded={handleProjectDetailLoaded}
             onTrackJob={trackJob}
-            onCancelJob={(jid) => void cancelJob(jid)}
+            onCancelJob={handleCancelJob}
           />
         )}
 

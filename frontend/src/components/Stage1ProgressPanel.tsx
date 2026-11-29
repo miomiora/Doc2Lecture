@@ -1,18 +1,23 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Loader2,
   Play,
   Square,
   Terminal,
 } from 'lucide-react';
-import type { JobRecord, ProjectDetail } from '../types';
+import { apiRequest } from '../api/client';
+import type { ChapterProgressItem, JobRecord, KnowledgePoint, ProjectDetail } from '../types';
 import { Badge } from './Badge';
 import { Button } from './Button';
 import { Card, CardHeader } from './Card';
+import { KnowledgeListModal, KnowledgePointModal } from './KnowledgePointModal';
 import { ProgressBar } from './ProgressBar';
+import { useToast } from './ToastStack';
 
 export interface Stage1ProgressPanelProps {
   detail: ProjectDetail;
@@ -27,6 +32,32 @@ export function Stage1ProgressPanel({
   onCancelJob,
   onRetryStage1,
 }: Stage1ProgressPanelProps) {
+  const { toast } = useToast();
+  const [inspectChapter, setInspectChapter] = useState<ChapterProgressItem | null>(null);
+  const [chapterKps, setChapterKps] = useState<KnowledgePoint[]>([]);
+  const [loadingChapterKps, setLoadingChapterKps] = useState(false);
+  const [activeKp, setActiveKp] = useState<KnowledgePoint | null>(null);
+
+  async function openChapterKps(ch: ChapterProgressItem) {
+    if (ch.status !== 'SUCCESS' || ch.kp_count <= 0) return;
+    setInspectChapter(ch);
+    setChapterKps([]);
+    setLoadingChapterKps(true);
+    try {
+      const res = await apiRequest<{ knowledge_points?: KnowledgePoint[] }>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/chapters/${encodeURIComponent(ch.chapter_id)}/knowledge`,
+      );
+      setChapterKps(res.knowledge_points || []);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+      setInspectChapter(null);
+    } finally {
+      setLoadingChapterKps(false);
+    }
+  }
+
+  const chapterKpMap = Object.fromEntries(chapterKps.map((k) => [k.knowledge_id, k]));
+
   const job = liveJob || detail.active_job || detail.latest_job || null;
   const isRunning = Boolean(job && (job.status === 'RUNNING' || job.status === 'PENDING'));
   const isFailed = Boolean(job && job.status === 'FAILED');
@@ -145,8 +176,8 @@ export function Stage1ProgressPanel({
           }
           subtitle={
             job
-              ? `任务 ${job.job_id} · ${job.logs[job.logs.length - 1] || '实时同步中（每 2 秒自动刷新）'}`
-              : '每 2 秒自动同步后端步骤状态与章节提取结果'
+              ? `任务 ${job.job_id} · ${job.logs[job.logs.length - 1] || '实时同步中（每 5 秒自动刷新）'}`
+              : '每 5 秒自动同步后端步骤状态与章节提取结果'
           }
           right={
             isRunning && job ? (
@@ -246,39 +277,48 @@ export function Stage1ProgressPanel({
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 420, overflowY: 'auto' }}>
-              {chapters.map((ch) => (
-                <div className="basket-row" key={ch.chapter_id}>
-                  <span style={{ flexShrink: 0 }}>
+              {chapters.map((ch) => {
+                const canInspect = ch.status === 'SUCCESS' && ch.kp_count > 0;
+                return (
+                  <div
+                    className={`basket-row ${canInspect ? 'clickable-row' : ''}`.trim()}
+                    key={ch.chapter_id}
+                    title={canInspect ? '点击查看本章已提取的全部知识点与详情' : undefined}
+                    onClick={() => canInspect && void openChapterKps(ch)}
+                  >
+                    <span style={{ flexShrink: 0 }}>
+                      {ch.status === 'SUCCESS' ? (
+                        <CheckCircle2 size={15} color="#059669" />
+                      ) : ch.status === 'RUNNING' ? (
+                        <Loader2 size={15} className="spin" color="#2563EB" />
+                      ) : ch.status === 'FAILED' ? (
+                        <AlertTriangle size={15} color="#DC2626" />
+                      ) : (
+                        <Clock size={15} color="#94A3B8" />
+                      )}
+                    </span>
+                    <Badge tone={ch.status === 'SUCCESS' ? 'green' : ch.status === 'RUNNING' ? 'blue' : 'gray'}>
+                      {ch.chapter_id}
+                    </Badge>
+                    <span className="basket-row-name" title={ch.title}>
+                      {ch.title}
+                    </span>
+                    <span className="mono card-sub" style={{ flexShrink: 0 }}>
+                      P{ch.start_pdf_page ?? '?'}~P{ch.end_pdf_page ?? '?'}
+                    </span>
                     {ch.status === 'SUCCESS' ? (
-                      <CheckCircle2 size={15} color="#059669" />
+                      <Badge tone="green">{ch.kp_count} 个知识点</Badge>
                     ) : ch.status === 'RUNNING' ? (
-                      <Loader2 size={15} className="spin" color="#2563EB" />
+                      <Badge tone="blue">提取中…</Badge>
                     ) : ch.status === 'FAILED' ? (
-                      <AlertTriangle size={15} color="#DC2626" />
+                      <Badge tone="red">失败</Badge>
                     ) : (
-                      <Clock size={15} color="#94A3B8" />
+                      <Badge tone="gray">排队中</Badge>
                     )}
-                  </span>
-                  <Badge tone={ch.status === 'SUCCESS' ? 'green' : ch.status === 'RUNNING' ? 'blue' : 'gray'}>
-                    {ch.chapter_id}
-                  </Badge>
-                  <span className="basket-row-name" title={ch.title}>
-                    {ch.title}
-                  </span>
-                  <span className="mono card-sub" style={{ flexShrink: 0 }}>
-                    P{ch.start_pdf_page ?? '?'}~P{ch.end_pdf_page ?? '?'}
-                  </span>
-                  {ch.status === 'SUCCESS' ? (
-                    <Badge tone="green">{ch.kp_count} 个知识点</Badge>
-                  ) : ch.status === 'RUNNING' ? (
-                    <Badge tone="blue">提取中…</Badge>
-                  ) : ch.status === 'FAILED' ? (
-                    <Badge tone="red">失败</Badge>
-                  ) : (
-                    <Badge tone="gray">排队中</Badge>
-                  )}
-                </div>
-              ))}
+                    {canInspect && <ChevronRight size={14} color="#94A3B8" style={{ flexShrink: 0 }} />}
+                  </div>
+                );
+              })}
             </div>
           )}
         </Card>
@@ -316,6 +356,32 @@ export function Stage1ProgressPanel({
           </div>
         </Card>
       </div>
+      {/* Chapter Knowledge Points List Modal */}
+      <KnowledgeListModal
+        open={Boolean(inspectChapter)}
+        title={
+          inspectChapter
+            ? `${inspectChapter.chapter_id} · ${inspectChapter.title}`
+            : '章节知识点'
+        }
+        subtitle={
+          inspectChapter
+            ? `页码 P${inspectChapter.start_pdf_page ?? '?'}~P${inspectChapter.end_pdf_page ?? '?'} · 共提取 ${inspectChapter.kp_count} 个知识点，点击任意一项查看详情`
+            : undefined
+        }
+        points={chapterKps}
+        loading={loadingChapterKps}
+        onClose={() => setInspectChapter(null)}
+        onSelectKp={(kp) => setActiveKp(kp)}
+      />
+
+      {/* Single Knowledge Point Detail Modal */}
+      <KnowledgePointModal
+        kp={activeKp}
+        kpMap={chapterKpMap}
+        onClose={() => setActiveKp(null)}
+        onSelectKp={(kp) => setActiveKp(kp)}
+      />
     </div>
   );
 }

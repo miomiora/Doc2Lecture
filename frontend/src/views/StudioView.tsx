@@ -51,6 +51,8 @@ export function StudioView({
   const [activeTab, setActiveTab] = useState<StudioStageTab>('stage2');
   const [userPickedTab, setUserPickedTab] = useState(false);
   const attachedJobIdRef = useRef<string | null>(null);
+  const activeGlobalJobIdRef = useRef<string | null>(activeGlobalJob?.job_id || null);
+  activeGlobalJobIdRef.current = activeGlobalJob?.job_id || null;
 
   // Resolve default project/lesson if not explicitly picked
   const effectivePid = projectId || projects[0]?.project_id || null;
@@ -77,7 +79,8 @@ export function StudioView({
       if (
         aj &&
         (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
-        attachedJobIdRef.current !== aj.job_id
+        attachedJobIdRef.current !== aj.job_id &&
+        activeGlobalJobIdRef.current !== aj.job_id
       ) {
         attachedJobIdRef.current = aj.job_id;
         onTrackJob(aj, () => {

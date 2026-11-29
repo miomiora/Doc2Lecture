@@ -435,6 +435,39 @@ button, input, textarea, select {
 .badge-gray { background: #F1F5F9; color: #475569; }
 .badge-red { background: #FEF2F2; color: #DC2626; }
 
+/* Clickable Knowledge Point Pill */
+.kp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #BFDBFE;
+  background: #EFF6FF;
+  color: #1D4ED8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  text-align: left;
+}
+
+.kp-pill:hover {
+  background: #DBEAFE;
+  border-color: #2563EB;
+  transform: translateY(-1px);
+}
+
+.clickable-row {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.clickable-row:hover {
+  border-color: #93C5FD;
+  background: #F8FAFC;
+}
+
 /* Segmented Control */
 .segmented {
   display: inline-flex;

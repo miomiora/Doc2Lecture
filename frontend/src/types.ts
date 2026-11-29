@@ -120,11 +120,32 @@ export interface CurriculumAudit {
   issues?: Array<{ severity?: string; description?: string; suggestion?: string }>;
 }
 
+export interface KnowledgeSource {
+  pdf_pages?: number[];
+  printed_pages?: number[];
+  source_section?: string;
+  evidence?: string;
+}
+
+export interface TeachingRequirements {
+  recommended_duration?: number;
+  visualization?: string[];
+  examples?: string[];
+  must_explain?: string[];
+}
+
 export interface KnowledgePoint {
   knowledge_id: string;
   name: string;
+  chapter_id?: string;
   importance?: string;
+  difficulty?: string;
+  knowledge_type?: string;
   description?: string;
+  prerequisites?: string[];
+  source?: KnowledgeSource;
+  teaching_requirements?: TeachingRequirements;
+  extraction_status?: string;
 }
 
 export interface StepRecordSummary {

@@ -610,6 +610,16 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "dependency_graph": _read_json_if_exists(s1_dir / "knowledge_dependency.json"),
         }
 
+    @app.get("/api/projects/{project_id}/chapters/{chapter_id}/knowledge")
+    async def get_chapter_knowledge(project_id: str, chapter_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        if not re.match(r"^[A-Za-z0-9_\-]+$", chapter_id):
+            raise HTTPException(status_code=400, detail=f"无效的章节 ID：{chapter_id}")
+        ch_file = safe_resolve_under(pdir / "stage1_curriculum" / "chapters", f"{chapter_id}_knowledge.json")
+        if not ch_file.exists():
+            raise HTTPException(status_code=404, detail=f"章节 {chapter_id} 尚未完成知识点提取。")
+        return json.loads(ch_file.read_text(encoding="utf-8"))
+
     # -------------------------------------------------------------------------
     # Stage 1: Run, Manual Curriculum Edit & Approval Gate
     # -------------------------------------------------------------------------

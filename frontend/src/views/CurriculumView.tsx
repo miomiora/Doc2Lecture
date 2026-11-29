@@ -6,6 +6,8 @@ import {
   Button,
   Card,
   CardHeader,
+  KnowledgeListModal,
+  KnowledgePointModal,
   Stage1ProgressPanel,
   Topbar,
   useToast,
@@ -14,6 +16,7 @@ import type {
   CurriculumLesson,
   CurriculumPlan,
   JobRecord,
+  KnowledgePoint,
   ProjectDetail,
   ProjectSummary,
   ViewKey,
@@ -50,8 +53,13 @@ export function CurriculumView({
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showIntermediate, setShowIntermediate] = useState(false);
+  const [activeKp, setActiveKp] = useState<KnowledgePoint | null>(null);
+  const [allKpsModalOpen, setAllKpsModalOpen] = useState(false);
 
   const attachedJobIdRef = useRef<string | null>(null);
+  const inFlightRef = useRef(false);
+  const activeGlobalJobIdRef = useRef<string | null>(activeGlobalJob?.job_id || null);
+  activeGlobalJobIdRef.current = activeGlobalJob?.job_id || null;
 
   // Inline LessonSpec edit draft
   const [draftTitle, setDraftTitle] = useState('');
@@ -66,6 +74,8 @@ export function CurriculumView({
         setDetail(null);
         return;
       }
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
         const d = await apiRequest<ProjectDetail>(
@@ -92,12 +102,13 @@ export function CurriculumView({
           setSelectedLessonId((cur) => (cur && allIds.includes(cur) ? cur : allIds[0] || null));
         }
 
-        // Automatically attach global job banner to an already-running backend job
+        // Automatically attach global job banner to an already-running backend job (only once per job_id)
         const aj = d.active_job;
         if (
           aj &&
           (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
-          attachedJobIdRef.current !== aj.job_id
+          attachedJobIdRef.current !== aj.job_id &&
+          activeGlobalJobIdRef.current !== aj.job_id
         ) {
           attachedJobIdRef.current = aj.job_id;
           onTrackJob(aj, () => void loadDetail(true));
@@ -105,20 +116,27 @@ export function CurriculumView({
       } catch (err) {
         if (!silent) toast(err instanceof Error ? err.message : String(err), 'error');
       } finally {
+        inFlightRef.current = false;
         if (!silent) setLoading(false);
       }
     },
     [effectivePid, onProjectDetailLoaded, onTrackJob, toast],
   );
 
+  // Sync default projectId only when effectivePid actually changes
   useEffect(() => {
-    attachedJobIdRef.current = null;
-    setShowIntermediate(false);
     if (effectivePid && effectivePid !== projectId) {
       onSelectProject(effectivePid);
     }
+  }, [effectivePid, projectId, onSelectProject]);
+
+  // Load project detail only when switching project
+  useEffect(() => {
+    attachedJobIdRef.current = null;
+    setShowIntermediate(false);
     void loadDetail(false);
-  }, [effectivePid, projectId, onSelectProject, loadDetail]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectivePid]);
 
   // Match the live job for this project (prefer live polled global job if same project scope)
   const scopeKey = effectivePid ? `project:${effectivePid}` : '';
@@ -132,12 +150,14 @@ export function CurriculumView({
     projectLiveJob && (projectLiveJob.status === 'RUNNING' || projectLiveJob.status === 'PENDING'),
   );
 
-  // Live poll project detail every 2s while Stage 1 is running so intermediate steps & chapters update in real time!
+  // Gentle 5-second background polling ONLY while Stage 1 is actively running (and tab is visible)
   useEffect(() => {
     if (!isStage1Running || !effectivePid) return;
     const timer = window.setInterval(() => {
-      void loadDetail(true);
-    }, 2000);
+      if (!document.hidden) {
+        void loadDetail(true);
+      }
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [isStage1Running, effectivePid, loadDetail]);
 
@@ -156,13 +176,18 @@ export function CurriculumView({
   const selectedEntry =
     flatLessons.find((x) => x.lesson.lesson_id === selectedLessonId) || flatLessons[0] || null;
 
+  const allKps = useMemo(
+    () => detail?.knowledge_master?.knowledge_points || [],
+    [detail],
+  );
+
   const kpMap = useMemo(() => {
-    const map: Record<string, { name: string; importance?: string }> = {};
-    for (const kp of detail?.knowledge_master?.knowledge_points || []) {
+    const map: Record<string, KnowledgePoint> = {};
+    for (const kp of allKps) {
       map[kp.knowledge_id] = kp;
     }
     return map;
-  }, [detail]);
+  }, [allKps]);
 
   const lessonStatusMap = useMemo(() => {
     return Object.fromEntries((detail?.lessons || []).map((l) => [l.lesson_id, l]));
@@ -383,7 +408,14 @@ export function CurriculumView({
             {/* 4 KPI Cards */}
             <div className="grid-4" style={{ marginBottom: 20 }}>
               <Card>
-                <div className="card-sub">核心知识点覆盖率</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div className="card-sub">核心知识点覆盖率</div>
+                  {allKps.length > 0 && (
+                    <Button size="sm" variant="ghost" onClick={() => setAllKpsModalOpen(true)}>
+                      全部 {allKps.length} 项 →
+                    </Button>
+                  )}
+                </div>
                 <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--accent-green)', marginTop: 4 }}>
                   {corePct}%
                 </div>
@@ -556,14 +588,27 @@ export function CurriculumView({
                         )}
                         <div>
                           <div className="field-label">
-                            绑定知识点（{(selectedEntry.lesson.knowledge_points || []).length}）
+                            绑定知识点（{(selectedEntry.lesson.knowledge_points || []).length} · 点击查看详情）
                           </div>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {(selectedEntry.lesson.knowledge_points || []).map((kid) => (
-                              <Badge key={kid} tone="blue">
-                                {kid} {kpMap[kid]?.name ? `· ${kpMap[kid].name}` : ''}
-                              </Badge>
-                            ))}
+                            {(selectedEntry.lesson.knowledge_points || []).map((kid) => {
+                              const kpObj = kpMap[kid];
+                              return kpObj ? (
+                                <button
+                                  key={kid}
+                                  type="button"
+                                  className="kp-pill"
+                                  title="点击查看知识点详情、原文溯源与教学要求"
+                                  onClick={() => setActiveKp(kpObj)}
+                                >
+                                  {kid} · {kpObj.name}
+                                </button>
+                              ) : (
+                                <Badge key={kid} tone="blue">
+                                  {kid}
+                                </Badge>
+                              );
+                            })}
                           </div>
                         </div>
                         <div style={{ paddingTop: 10, borderTop: '1px solid var(--bg-subtle)' }}>
@@ -648,6 +693,23 @@ export function CurriculumView({
           </>
         )}
       </main>
+
+      {/* Browse All Extracted Knowledge Points Modal */}
+      <KnowledgeListModal
+        open={allKpsModalOpen}
+        title={`${detail?.course_title || ''} · 全部提取知识点`}
+        points={allKps}
+        onClose={() => setAllKpsModalOpen(false)}
+        onSelectKp={(kp) => setActiveKp(kp)}
+      />
+
+      {/* Single Knowledge Point Detail Modal */}
+      <KnowledgePointModal
+        kp={activeKp}
+        kpMap={kpMap}
+        onClose={() => setActiveKp(null)}
+        onSelectKp={(kp) => setActiveKp(kp)}
+      />
     </>
   );
 }
