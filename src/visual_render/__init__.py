@@ -1,1 +1,1 @@
-"""Visual render microservice (port 8023)."""
+"""In-process local Playwright visual renderer & DOM layout auditor."""

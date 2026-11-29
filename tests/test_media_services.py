@@ -1,4 +1,4 @@
-"""Unit & contract tests for local media microservices (8016, 8012, 8020, 8021, 8022, 8023)."""
+"""Unit & integration tests for zero-port local media engines (TTS, ASR, Audio, Video, QA, Visual Render)."""
 
 from __future__ import annotations
 
@@ -178,4 +178,87 @@ async def test_visual_render_layout_collision_gate() -> None:
     finally:
         await context.close()
         await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_local_media_runtime_svg_compose_and_qa_end_to_end(tmp_path: Path) -> None:
+    """Real zero-port integration test: Playwright SVG render -> FFmpeg compose -> FFprobe/FFmpeg QA."""
+    import numpy as np
+    import soundfile as sf
+
+    from doc2lecture.gateways.media_gateway import LocalMediaRuntime
+    from doc2lecture.schemas.stage3 import (
+        Timeline,
+        TimelineAudio,
+        TimelineScene,
+        TimelineSource,
+        TimelineSubtitles,
+    )
+
+    runtime = LocalMediaRuntime()
+    try:
+        health = await runtime.check_all_health()
+        assert health["ffmpeg"][0] is True
+        assert health["chrome/playwright"][0] is True
+        assert health["open-source-fonts"][0] is True
+
+        lesson_dir = tmp_path / "L001"
+        s3_dir = lesson_dir / "stage3_audio_storyboard"
+        s4_dir = lesson_dir / "stage4_production"
+        assets_dir = s4_dir / "assets"
+        delivery_dir = s4_dir / "delivery"
+        s3_dir.mkdir(parents=True)
+
+        # Create a 2-second 48kHz test tone wav (audible so QA audio check passes cleanly)
+        sr = 48000
+        t = np.linspace(0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+        wave = 0.15 * np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+        wav_path = s3_dir / "narration.wav"
+        sf.write(str(wav_path), wave, sr, subtype="PCM_16")
+
+        svg_code = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+            '<rect x="0" y="0" width="1920" height="1080" fill="#FAF8F5"/>'
+            '<rect x="260" y="240" width="1400" height="480" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>'
+            '<text x="960" y="130" fill="#1E293B" font-family="Noto Sans SC" font-size="50" text-anchor="middle">零端口本地引擎测试</text>'
+            '<text x="960" y="490" fill="#475569" font-family="Noto Sans SC" font-size="30" text-anchor="middle">直接进程内渲染并合成 MP4</text>'
+            "</svg>"
+        )
+        png_path, rel_path = await runtime.render_svg("L001", "ASSET-001", svg_code, assets_dir)
+        assert png_path.exists()
+        assert rel_path == "assets/ASSET-001.png"
+
+        tl = Timeline(
+            lesson_id="L001",
+            profile="1080p30",
+            audio=TimelineAudio(path="assets/narration.wav"),
+            subtitles=TimelineSubtitles(path="assets/lesson.srt", mode="burn"),
+            scenes=[
+                TimelineScene(
+                    scene_id="SCENE-001",
+                    start_ms=0,
+                    duration_ms=2000,
+                    source=TimelineSource(type="image", path=rel_path),
+                )
+            ],
+        )
+        srt_text = "1\n00:00:00,000 --> 00:00:01,900\n零端口本地进程内直调测试字幕\n"
+        mp4_path, report = await runtime.compose_video("L001", tl, srt_text, delivery_dir)
+        assert mp4_path.exists() and mp4_path.stat().st_size > 1000
+        assert report["status"] == "SUCCESS"
+        assert abs(report["drift_ms"]) <= 100
+
+        qa_report, frames_manifest = await runtime.validate_and_extract_frames(
+            lesson_id="L001",
+            timeline=tl,
+            expected_width=1920,
+            expected_height=1080,
+            expected_fps=30,
+            expected_codec="h264",
+            delivery_dir=delivery_dir,
+        )
+        assert qa_report.overall_status in ("PASS", "WARN")
+        assert len(frames_manifest.frames) >= 1
+    finally:
+        await runtime.close()
 

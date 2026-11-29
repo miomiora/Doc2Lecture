@@ -209,21 +209,19 @@ async def _produce_single_asset(
                 expected_height=asset.height,
             )
         ):
-            vp_png = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
-            if vp_png.exists():
-                return ProducedAsset(
-                    asset_id=asset.asset_id,
-                    scene_ids=asset.scene_ids,
-                    asset_type="svg",
-                    source_code_path=str(svg_file),
-                    rendered_path=str(png_file),
-                    staged_timeline_source_type="image",
-                    staged_timeline_rel_path=f"assets/{asset.asset_id}.png",
-                    width=asset.width,
-                    height=asset.height,
-                    duration_ms=asset.duration_ms,
-                    render_status="SUCCESS",
-                )
+            return ProducedAsset(
+                asset_id=asset.asset_id,
+                scene_ids=asset.scene_ids,
+                asset_type="svg",
+                source_code_path=str(svg_file),
+                rendered_path=str(png_file),
+                staged_timeline_source_type="image",
+                staged_timeline_rel_path=f"assets/{asset.asset_id}.png",
+                width=asset.width,
+                height=asset.height,
+                duration_ms=asset.duration_ms,
+                render_status="SUCCESS",
+            )
 
         error_feedback = ""
         for attempt in range(max_repair_rounds + 1):
@@ -295,7 +293,7 @@ async def _produce_single_asset(
     if asset.asset_type == "html_anim":
         html_file = project_assets_dir / f"{asset.asset_id}.html"
         render_ms = max(1000, asset.duration_ms + 150)
-        vr_frames_dir = media.config.resolve_path(media.config.visual_render_root) / "output" / lesson_id / f"{asset.asset_id}_frames"
+        frames_dir = project_assets_dir / f"{asset.asset_id}_frames"
         expected_min_frames = max(1, round((asset.duration_ms / 1000.0) * fps))
 
         if (
@@ -303,17 +301,17 @@ async def _produce_single_asset(
             and html_file.exists()
             and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
             and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
-            and (vr_frames_dir / "frame_00001.png").exists()
-            and (vr_frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
+            and (frames_dir / "frame_00001.png").exists()
+            and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
         ):
             return ProducedAsset(
                 asset_id=asset.asset_id,
                 scene_ids=asset.scene_ids,
                 asset_type="html_anim",
                 source_code_path=str(html_file),
-                rendered_path=str(vr_frames_dir),
+                rendered_path=str(frames_dir),
                 staged_timeline_source_type="frames",
-                staged_timeline_rel_path=f"{lesson_id}/{asset.asset_id}_frames/frame_%05d.png",
+                staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
                 width=asset.width,
                 height=asset.height,
                 duration_ms=render_ms,
@@ -399,7 +397,6 @@ async def _produce_single_asset(
         tsx_file = project_assets_dir / f"{asset.asset_id}.tsx"
         mp4_file = project_assets_dir / f"{asset.asset_id}.mp4"
         duration_seconds = max(2, min(60, math.ceil((asset.duration_ms + 250) / 1000.0)))
-        staged_mp4 = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"motion_{asset.asset_id}.mp4"
 
         if (
             not force
@@ -408,9 +405,6 @@ async def _produce_single_asset(
             and mp4_file.stat().st_size > 0
             and not validate_remotion_tsx_code(tsx_file.read_text(encoding="utf-8"))
         ):
-            if not staged_mp4.exists():
-                staged_mp4.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mp4_file, staged_mp4)
             return ProducedAsset(
                 asset_id=asset.asset_id,
                 scene_ids=asset.scene_ids,
@@ -418,7 +412,7 @@ async def _produce_single_asset(
                 source_code_path=str(tsx_file),
                 rendered_path=str(mp4_file),
                 staged_timeline_source_type="video",
-                staged_timeline_rel_path=f"assets/motion_{asset.asset_id}.mp4",
+                staged_timeline_rel_path=f"assets/{asset.asset_id}.mp4",
                 width=asset.width,
                 height=asset.height,
                 duration_ms=duration_seconds * 1000,
@@ -617,15 +611,7 @@ async def run_stage4_production(
 
     (delivery_dir / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
 
-    # Ensure narration.wav is staged in 8021 lesson assets directory (important when Stage 3 C1 was cached)
-    archived_wav = s3_dir / "narration.wav"
-    if archived_wav.exists() and hasattr(media, "config"):
-        vp_wav = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / "narration.wav"
-        if not vp_wav.exists():
-            vp_wav.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(archived_wav, vp_wav)
-
-    # Compose MP4 via 8021
+    # Compose MP4 directly via local FFmpeg
     delivered_mp4, _ = await media.compose_video(
         lesson_id=lesson_id,
         timeline=timeline,

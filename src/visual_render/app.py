@@ -1,50 +1,22 @@
-"""FastAPI Visual Render Service (port 8023).
+"""In-process Visual Render Engine (headless Chrome via Playwright, zero HTTP server).
 
 Renders local SVG / HTML / deterministic window.renderAt(seconds) animations
-into crisp 1080p PNGs or PNG frame sequences using headless Chrome via Playwright.
-Strictly blocks & audits external network requests (must be 0) and sandboxes output paths.
-
-Endpoints:
-  GET  /render/health
-  POST /render/svg
-  POST /render/html
-  POST /render/frames
+into crisp 1080p PNGs or PNG frame sequences with bundled offline open-source fonts,
+zero external network requests, and deterministic DOM layout collision auditing.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from pathlib import Path
 from typing import Any
 
-import uvicorn
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-
-from media_common.env import (
-    find_chrome,
-    find_fonts_dir,
-    get_services_data_root,
-    load_theme_background,
-    safe_resolve_under,
-)
-
-DEFAULT_PORT = int(os.environ.get("VISUAL_RENDER_PORT", "8023"))
-DEFAULT_HOST = os.environ.get("VISUAL_RENDER_HOST", "127.0.0.1")
-
-
-def _visual_render_root() -> Path:
-    env_dir = os.environ.get("VISUAL_RENDER_ROOT")
-    root = Path(env_dir).resolve() if env_dir else (get_services_data_root() / "visual-render")
-    (root / "assets").mkdir(parents=True, exist_ok=True)
-    (root / "output").mkdir(parents=True, exist_ok=True)
-    return root
+from media_common.env import find_chrome, find_fonts_dir, load_theme_background
 
 
 class _BrowserPool:
-    """Manages a persistent headless Chrome instance with per-render isolated contexts."""
+    """Manages a reusable headless Chrome instance with per-render isolated contexts."""
 
     def __init__(self) -> None:
         self._playwright: Any = None
@@ -96,35 +68,6 @@ class _BrowserPool:
 
 
 pool = _BrowserPool()
-app = FastAPI(title="Doc2Lecture Visual Render Service (8023)", version="1.0.0")
-
-
-class RenderSvgRequest(BaseModel):
-    svg_path: str = Field(..., min_length=1)
-    output_path: str = Field(..., min_length=1)
-    width: int = Field(default=1920, ge=64, le=3840)
-    height: int = Field(default=1080, ge=64, le=2160)
-    background: str = Field(default_factory=lambda: load_theme_background("#FAF8F5"))
-    check_layout: bool = True
-
-
-class RenderHtmlRequest(BaseModel):
-    html_path: str = Field(..., min_length=1)
-    output_path: str = Field(..., min_length=1)
-    width: int = Field(default=1920, ge=64, le=3840)
-    height: int = Field(default=1080, ge=64, le=2160)
-    at_seconds: float | None = None
-    check_layout: bool = True
-
-
-class RenderFramesRequest(BaseModel):
-    html_path: str = Field(..., min_length=1)
-    output_dir: str = Field(..., min_length=1)
-    duration_ms: int = Field(..., gt=0, le=600_000)
-    fps: int = Field(default=30, ge=1, le=60)
-    width: int = Field(default=1920, ge=64, le=3840)
-    height: int = Field(default=1080, ge=64, le=2160)
-    check_layout: bool = True
 
 
 def _build_local_font_css() -> str:
@@ -232,7 +175,6 @@ _LAYOUT_AUDIT_JS = """
 
   if (!document.body) return null;
 
-  // 1. Collect all visible text bounding boxes (including low-opacity watermarks >= 0.18)
   const textBoxes = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
@@ -251,17 +193,14 @@ _LAYOUT_AUDIT_JS = """
     const r = range.getBoundingClientRect();
     if (r.width < 6 || r.height < 8) continue;
 
-    // 1a. Off-screen viewport overflow check
     if (r.right > width - 4 || r.left < 4 || r.bottom > height - 4 || r.top < 4) {
       return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds safe ${width}x${height} viewport.`;
     }
 
-    // 1b. Subtitle safe-zone intrusion (y > 935 on 1080p)
     if (r.bottom > subtitleSafeTop) {
       return `Subtitle safe-zone intrusion: visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) reaches y=${Math.round(r.bottom)} > ${subtitleSafeTop}px. Keep all text above y=${subtitleSafeTop}.`;
     }
 
-    // 1c. Low-contrast / unreadable text against its solid background (HTML elements)
     const isSvgText = parent.namespaceURI === 'http://www.w3.org/2000/svg';
     if (!isSvgText && op >= 0.65) {
       const fg = parseRgba(window.getComputedStyle(parent).color);
@@ -274,7 +213,6 @@ _LAYOUT_AUDIT_JS = """
       }
     }
 
-    // 1d. Text overflowing its own visible HTML container card/pill
     if (!isSvgText && op >= 0.5) {
       let boxEl = parent;
       while (boxEl && boxEl !== document.body && boxEl !== document.documentElement) {
@@ -295,7 +233,6 @@ _LAYOUT_AUDIT_JS = """
     textBoxes.push({ parent, txt: txt.slice(0, 24), r, area: r.width * r.height, op, isSvgText });
   }
 
-  // 2. Text-vs-Text collision (including watermark vs foreground text)
   for (let i = 0; i < textBoxes.length; i++) {
     for (let j = i + 1; j < textBoxes.length; j++) {
       const a = textBoxes[i], b = textBoxes[j];
@@ -311,7 +248,6 @@ _LAYOUT_AUDIT_JS = """
     }
   }
 
-  // 3. Sibling HTML Card / Pill / Badge Box collision
   const htmlBoxes = [];
   const allEls = document.body.querySelectorAll('div, section, article, span, p, aside, header, li');
   for (const el of allEls) {
@@ -323,7 +259,6 @@ _LAYOUT_AUDIT_JS = """
     const r = el.getBoundingClientRect();
     if (r.width < 36 || r.height < 20) continue;
     if (r.width > width * 0.78 || r.height > height * 0.72) continue;
-    // Skip thin progress bars / dividers
     if (r.height <= 12 || r.width <= 12) continue;
     if (!(el.textContent || '').trim()) continue;
     htmlBoxes.push({ el, r, area: r.width * r.height });
@@ -343,7 +278,6 @@ _LAYOUT_AUDIT_JS = """
     }
   }
 
-  // 4. SVG stroked path / line / circle / ellipse piercing through visible text
   const svgShapes = document.body.querySelectorAll('svg path, svg line, svg circle, svg ellipse');
   for (const shape of svgShapes) {
     if (shape.closest && shape.closest('defs, marker')) continue;
@@ -353,7 +287,6 @@ _LAYOUT_AUDIT_JS = """
     if (!st.stroke || st.stroke === 'none' || st.stroke === 'transparent') continue;
     const sw = parseFloat(st.strokeWidth) || 0;
     if (sw < 1.2) continue;
-    // Only check connector lines / rings (non-filled or near-transparent fill)
     const fill = parseRgba(st.fill);
     if (fill && fill.a > 0.35) continue;
     if (typeof shape.getTotalLength !== 'function' || typeof shape.getPointAtLength !== 'function') continue;
@@ -371,7 +304,6 @@ _LAYOUT_AUDIT_JS = """
       const vy = pt.x * ctm.b + pt.y * ctm.d + ctm.f;
       for (const tb of textBoxes) {
         if (tb.op < 0.45) continue;
-        // Shrink text rect slightly so borders/edges touching a label don't false-trigger
         const padX = Math.min(6, tb.r.width * 0.15);
         const padY = Math.min(4, tb.r.height * 0.2);
         if (
@@ -389,30 +321,6 @@ _LAYOUT_AUDIT_JS = """
 """
 
 
-def _resolve_input_file(rel_or_abs: str) -> Path:
-    root = _visual_render_root()
-    p = Path(rel_or_abs)
-    if p.is_absolute():
-        if not p.exists():
-            raise HTTPException(status_code=422, detail=f"Input file not found: {p}")
-        return p.resolve()
-    try:
-        resolved = safe_resolve_under(root, rel_or_abs)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not resolved.exists():
-        raise HTTPException(status_code=422, detail=f"Input file not found under {root}: {rel_or_abs}")
-    return resolved
-
-
-def _resolve_output_path(rel_path: str) -> Path:
-    output_root = _visual_render_root() / "output"
-    try:
-        return safe_resolve_under(output_root, rel_path)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=f"Output path must stay under output/: {exc}") from exc
-
-
 async def _attach_offline_guard(page: Any) -> list[str]:
     blocked_urls: list[str] = []
 
@@ -428,50 +336,35 @@ async def _attach_offline_guard(page: Any) -> list[str]:
     return blocked_urls
 
 
-@app.on_event("shutdown")
-async def _shutdown() -> None:
-    await pool.shutdown()
-
-
-@app.get("/render/health")
-async def render_health() -> dict[str, Any]:
-    root = _visual_render_root()
-    chrome = find_chrome()
-    return {
-        "status": "ok",
-        "service": "visual-render",
-        "visual_render_root": str(root),
-        "output_root": str(root / "output"),
-        "browser_path": chrome,
-        "browser_connected": bool(pool._browser and pool._browser.is_connected()),
-    }
-
-
-@app.post("/render/svg")
-async def render_svg(req: RenderSvgRequest) -> dict[str, Any]:
+async def render_svg_to_png(
+    svg_path: Path,
+    output_path: Path,
+    width: int = 1920,
+    height: int = 1080,
+    background: str | None = None,
+    check_layout: bool = True,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
-    svg_file = _resolve_input_file(req.svg_path)
-    out_png = _resolve_output_path(req.output_path)
-    out_png.parent.mkdir(parents=True, exist_ok=True)
+    if not svg_path.exists():
+        raise FileNotFoundError(f"SVG file not found: {svg_path}")
+    bg = background or load_theme_background("#FAF8F5")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    svg_text = svg_file.read_text(encoding="utf-8")
+    svg_text = svg_path.read_text(encoding="utf-8")
     font_css = _build_local_font_css()
     html_doc = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><style>"
         f"{font_css}"
-        f"html,body{{margin:0;padding:0;width:{req.width}px;height:{req.height}px;"
-        f"overflow:hidden;background:{req.background};font-family:'Noto Sans SC','Inter',sans-serif;}}"
-        f"svg{{display:block;width:{req.width}px;height:{req.height}px;}}"
+        f"html,body{{margin:0;padding:0;width:{width}px;height:{height}px;"
+        f"overflow:hidden;background:{bg};font-family:'Noto Sans SC','Inter',sans-serif;}}"
+        f"svg{{display:block;width:{width}px;height:{height}px;}}"
         "</style></head><body>"
         f"{svg_text}"
         "</body></html>"
     )
 
     browser = await pool.get_browser()
-    context = await browser.new_context(
-        viewport={"width": req.width, "height": req.height},
-        device_scale_factor=1,
-    )
+    context = await browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
     try:
         page = await context.new_page()
         external_reqs = await _attach_offline_guard(page)
@@ -479,108 +372,100 @@ async def render_svg(req: RenderSvgRequest) -> dict[str, Any]:
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
 
         if external_reqs:
-            raise HTTPException(
-                status_code=422,
-                detail=f"SVG attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}",
-            )
+            raise ValueError(f"SVG attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}")
 
-        if req.check_layout:
-            collision_err = await page.evaluate(
-                _LAYOUT_AUDIT_JS,
-                {"width": req.width, "height": req.height},
-            )
+        if check_layout:
+            collision_err = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": width, "height": height})
             if collision_err:
-                raise HTTPException(status_code=422, detail=f"SVG layout check failed: {collision_err}")
+                raise ValueError(f"SVG layout check failed: {collision_err}")
 
-        await page.screenshot(path=str(out_png), type="png", full_page=False)
+        await page.screenshot(path=str(output_path), type="png", full_page=False)
     finally:
         await context.close()
 
     return {
         "status": "ok",
-        "output_path": str(out_png),
-        "width": req.width,
-        "height": req.height,
+        "output_path": str(output_path),
+        "width": width,
+        "height": height,
         "external_requests": 0,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
 
 
-@app.post("/render/html")
-async def render_html(req: RenderHtmlRequest) -> dict[str, Any]:
+async def render_html_to_png(
+    html_path: Path,
+    output_path: Path,
+    width: int = 1920,
+    height: int = 1080,
+    at_seconds: float | None = None,
+    check_layout: bool = True,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
-    html_file = _resolve_input_file(req.html_path)
-    out_png = _resolve_output_path(req.output_path)
-    out_png.parent.mkdir(parents=True, exist_ok=True)
+    if not html_path.exists():
+        raise FileNotFoundError(f"HTML file not found: {html_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     browser = await pool.get_browser()
-    context = await browser.new_context(
-        viewport={"width": req.width, "height": req.height},
-        device_scale_factor=1,
-    )
+    context = await browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
     try:
         page = await context.new_page()
         external_reqs = await _attach_offline_guard(page)
-        await page.goto(html_file.as_uri(), wait_until="load")
+        await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()
         if font_css:
             await page.add_style_tag(content=font_css)
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
 
-        if req.at_seconds is not None:
+        if at_seconds is not None:
             has_fn = await page.evaluate("() => typeof window.renderAt === 'function'")
             if not has_fn:
-                raise HTTPException(
-                    status_code=422,
-                    detail="at_seconds was specified, but HTML page does not define window.renderAt(seconds).",
-                )
-            await page.evaluate("(t) => window.renderAt(t)", float(req.at_seconds))
+                raise ValueError("at_seconds was specified, but HTML page does not define window.renderAt(seconds).")
+            await page.evaluate("(t) => window.renderAt(t)", float(at_seconds))
 
         if external_reqs:
-            raise HTTPException(
-                status_code=422,
-                detail=f"HTML attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}",
-            )
+            raise ValueError(f"HTML attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}")
 
-        if req.check_layout:
-            collision_err = await page.evaluate(
-                _LAYOUT_AUDIT_JS,
-                {"width": req.width, "height": req.height},
-            )
+        if check_layout:
+            collision_err = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": width, "height": height})
             if collision_err:
-                raise HTTPException(status_code=422, detail=f"HTML layout check failed: {collision_err}")
+                raise ValueError(f"HTML layout check failed: {collision_err}")
 
-        await page.screenshot(path=str(out_png), type="png", full_page=False)
+        await page.screenshot(path=str(output_path), type="png", full_page=False)
     finally:
         await context.close()
 
     return {
         "status": "ok",
-        "output_path": str(out_png),
-        "width": req.width,
-        "height": req.height,
+        "output_path": str(output_path),
+        "width": width,
+        "height": height,
         "external_requests": 0,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
 
 
-@app.post("/render/frames")
-async def render_frames(req: RenderFramesRequest) -> dict[str, Any]:
+async def render_html_to_frames(
+    html_path: Path,
+    output_dir: Path,
+    duration_ms: int,
+    fps: int = 30,
+    width: int = 1920,
+    height: int = 1080,
+    check_layout: bool = True,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
-    html_file = _resolve_input_file(req.html_path)
-    out_dir = _resolve_output_path(req.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not html_path.exists():
+        raise FileNotFoundError(f"HTML file not found: {html_path}")
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    total_frames = max(1, round((req.duration_ms / 1000.0) * req.fps))
+    total_frames = max(1, round((duration_ms / 1000.0) * fps))
     browser = await pool.get_browser()
-    context = await browser.new_context(
-        viewport={"width": req.width, "height": req.height},
-        device_scale_factor=1,
-    )
+    context = await browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
     try:
         page = await context.new_page()
         external_reqs = await _attach_offline_guard(page)
-        await page.goto(html_file.as_uri(), wait_until="load")
+        await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()
         if font_css:
             await page.add_style_tag(content=font_css)
@@ -588,63 +473,46 @@ async def render_frames(req: RenderFramesRequest) -> dict[str, Any]:
 
         has_render_at = await page.evaluate("() => typeof window.renderAt === 'function'")
         if not has_render_at:
-            raise HTTPException(
-                status_code=422,
-                detail="HTML animation MUST implement window.renderAt(seconds) for deterministic frame rendering.",
-            )
+            raise ValueError("HTML animation MUST implement window.renderAt(seconds) for deterministic frame rendering.")
 
-        if req.check_layout:
-            dur_sec = req.duration_ms / 1000.0
-            sample_fracs = (0.15, 0.35, 0.55, 0.75, 0.92)
-            for frac in sample_fracs:
+        if check_layout:
+            dur_sec = duration_ms / 1000.0
+            for frac in (0.15, 0.35, 0.55, 0.75, 0.92):
                 t_probe = round(dur_sec * frac, 3)
                 await page.evaluate(
                     "async (t) => { await window.renderAt(t); await new Promise(r => requestAnimationFrame(() => r())); }",
                     t_probe,
                 )
-                collision_err = await page.evaluate(
-                    _LAYOUT_AUDIT_JS,
-                    {"width": req.width, "height": req.height},
-                )
+                collision_err = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": width, "height": height})
                 if collision_err:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Layout collision check failed at t={t_probe}s: {collision_err}",
-                    )
+                    raise ValueError(f"Layout collision check failed at t={t_probe}s: {collision_err}")
 
         for idx in range(total_frames):
-            t_sec = idx / float(req.fps)
+            t_sec = idx / float(fps)
             await page.evaluate(
                 "async (t) => { await window.renderAt(t); await new Promise(r => requestAnimationFrame(() => r())); }",
                 t_sec,
             )
-            frame_file = out_dir / f"frame_{idx + 1:05d}.png"
+            frame_file = output_dir / f"frame_{idx + 1:05d}.png"
             await page.screenshot(path=str(frame_file), type="png", full_page=False)
 
         if external_reqs:
-            raise HTTPException(
-                status_code=422,
-                detail=f"HTML animation attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}",
-            )
+            raise ValueError(f"HTML animation attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}")
     finally:
         await context.close()
 
     return {
         "status": "ok",
-        "output_dir": str(out_dir),
-        "frame_pattern": str(out_dir / "frame_%05d.png"),
+        "output_dir": str(output_dir),
+        "frame_pattern": str(output_dir / "frame_%05d.png"),
         "frame_count": total_frames,
-        "fps": req.fps,
-        "width": req.width,
-        "height": req.height,
+        "fps": fps,
+        "width": width,
+        "height": height,
         "external_requests": 0,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
 
 
-def main() -> None:
-    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT, log_level="info")
-
-
-if __name__ == "__main__":
-    main()
+async def shutdown_browser_pool() -> None:
+    await pool.shutdown()

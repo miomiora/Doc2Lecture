@@ -1,1 +1,1 @@
-"""Video production microservice (port 8021)."""
+"""In-process local FFmpeg video composer & subtitle burner."""

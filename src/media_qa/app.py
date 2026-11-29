@@ -1,34 +1,18 @@
-"""FastAPI Media QA & Keyframe Extraction Service (port 8022).
+"""In-process Media QA & Keyframe Extraction Engine (zero HTTP server).
 
 Provides objective stream inspection, decode integrity, expected spec verification,
 freeze/silence/clipping detection, and scene-boundary + interval keyframe extraction.
-
-Endpoints:
-  GET  /media/health
-  POST /media/inspect
-  POST /media/validate
-  POST /media/extract-frames
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import re
 import time
 from pathlib import Path
 from typing import Any
 
-import uvicorn
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-
-from media_common.env import find_ffmpeg, find_ffprobe, get_services_data_root, safe_resolve_under
-from media_common.ffmpeg_utils import ffprobe_json, get_binary_version, parse_fps, run_ffmpeg
-
-DEFAULT_PORT = int(os.environ.get("MEDIA_QA_PORT", "8022"))
-DEFAULT_HOST = os.environ.get("MEDIA_QA_HOST", "127.0.0.1")
+from media_common.ffmpeg_utils import ffprobe_json, parse_fps, run_ffmpeg
 
 _FREEZE_START_RE = re.compile(r"freeze_start:\s*([0-9.]+)")
 _FREEZE_END_RE = re.compile(r"freeze_end:\s*([0-9.]+)")
@@ -40,36 +24,7 @@ _MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?[0-9.]+)\s*dB")
 _SRT_TIME_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})")
 
 
-def _qa_data_root() -> Path:
-    env_dir = os.environ.get("MEDIA_QA_DATA_ROOT")
-    root = Path(env_dir).resolve() if env_dir else (get_services_data_root() / "media-qa" / "data")
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def _vp_data_root() -> Path:
-    env_dir = os.environ.get("VIDEO_PRODUCTION_DATA_ROOT")
-    return Path(env_dir).resolve() if env_dir else (get_services_data_root() / "video-production" / "data")
-
-
-def _resolve_media_path(rel_or_abs: str) -> Path:
-    p = Path(rel_or_abs)
-    if p.is_absolute():
-        if p.exists():
-            return p.resolve()
-        raise HTTPException(status_code=422, detail=f"Media file not found: {p}")
-
-    for root in (_qa_data_root(), _vp_data_root()):
-        try:
-            cand = safe_resolve_under(root, rel_or_abs)
-            if cand.exists():
-                return cand
-        except ValueError:
-            continue
-    raise HTTPException(status_code=422, detail=f"Media file not found under qa/video data roots: {rel_or_abs}")
-
-
-def _inspect_media(media_path: Path) -> dict[str, Any]:
+def inspect_media(media_path: Path) -> dict[str, Any]:
     raw = ffprobe_json(media_path)
     fmt = raw.get("format", {})
     streams = raw.get("streams", [])
@@ -114,14 +69,14 @@ def _inspect_media(media_path: Path) -> dict[str, Any]:
     }
 
 
-def _validate_sync(
+def validate_media_sync(
     lesson_id: str,
     media_path: Path,
     subtitles_path: Path | None,
     expected: dict[str, Any],
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    info = _inspect_media(media_path)
+    info = inspect_media(media_path)
     failures: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
 
@@ -142,21 +97,15 @@ def _validate_sync(
             {"type": "resolution_mismatch", "expected": expected["height"], "actual": v.get("height"), "field": "height"}
         )
     if expected.get("fps") and abs(float(v.get("fps") or 0) - float(expected["fps"])) > 0.5:
-        failures.append(
-            {"type": "fps_mismatch", "expected": expected["fps"], "actual": v.get("fps")}
-        )
+        failures.append({"type": "fps_mismatch", "expected": expected["fps"], "actual": v.get("fps")})
     if expected.get("codec") and str(v.get("codec") or "").lower() != str(expected["codec"]).lower():
-        failures.append(
-            {"type": "codec_mismatch", "expected": expected["codec"], "actual": v.get("codec")}
-        )
+        failures.append({"type": "codec_mismatch", "expected": expected["codec"], "actual": v.get("codec")})
 
-    # Decode integrity check
     dec_code, _, dec_err = run_ffmpeg(["-v", "error", "-i", str(media_path), "-f", "null", "-"], timeout=180.0)
     err_lines = [ln.strip() for ln in dec_err.splitlines() if ln.strip()]
     if dec_code != 0 or err_lines:
         failures.append({"type": "decode_error", "message": "; ".join(err_lines[:5]) or f"exit={dec_code}"})
 
-    # Freeze detection (normal for static slides -> WARN, never auto-FAIL)
     if info["has_video"]:
         _, _, f_err = run_ffmpeg(
             ["-i", str(media_path), "-vf", "freezedetect=n=0.003:d=2.0", "-map", "0:v:0", "-f", "null", "-"],
@@ -175,41 +124,20 @@ def _validate_sync(
                 end_s = float(me.group(1)) if me else ((cur_start or 0.0) + dur_s)
                 start_s = cur_start if cur_start is not None else max(0.0, end_s - dur_s)
                 anomalies.append(
-                    {
-                        "type": "frozen_frames",
-                        "start_s": round(start_s, 3),
-                        "end_s": round(end_s, 3),
-                        "duration_s": round(dur_s, 3),
-                    }
+                    {"type": "frozen_frames", "start_s": round(start_s, 3), "end_s": round(end_s, 3), "duration_s": round(dur_s, 3)}
                 )
                 cur_start = None
         if cur_start is not None:
             rem = max(0.0, info["duration_s"] - cur_start)
             if rem >= 2.0:
                 anomalies.append(
-                    {
-                        "type": "frozen_frames",
-                        "start_s": round(cur_start, 3),
-                        "end_s": round(info["duration_s"], 3),
-                        "duration_s": round(rem, 3),
-                    }
+                    {"type": "frozen_frames", "start_s": round(cur_start, 3), "end_s": round(info["duration_s"], 3), "duration_s": round(rem, 3)}
                 )
 
-    # Audio loudness, clipping & silence detection
     audio_stats: dict[str, Any] = {}
     if info["has_audio"]:
         _, _, a_err = run_ffmpeg(
-            [
-                "-i",
-                str(media_path),
-                "-af",
-                "silencedetect=noise=-45dB:d=1.0,volumedetect",
-                "-map",
-                "0:a:0",
-                "-f",
-                "null",
-                "-",
-            ],
+            ["-i", str(media_path), "-af", "silencedetect=noise=-45dB:d=1.0,volumedetect", "-map", "0:a:0", "-f", "null", "-"],
             timeout=180.0,
         )
         m_max = _MAX_VOL_RE.search(a_err)
@@ -234,16 +162,10 @@ def _validate_sync(
                 dur_s = float(me.group(2))
                 start_s = s_start if s_start is not None else max(0.0, end_s - dur_s)
                 anomalies.append(
-                    {
-                        "type": "silence_regions",
-                        "start_s": round(start_s, 3),
-                        "end_s": round(end_s, 3),
-                        "duration_s": round(dur_s, 3),
-                    }
+                    {"type": "silence_regions", "start_s": round(start_s, 3), "end_s": round(end_s, 3), "duration_s": round(dur_s, 3)}
                 )
                 s_start = None
 
-    # Subtitle SRT verification
     sub_check: dict[str, Any] = {"checked": False}
     if subtitles_path is not None and subtitles_path.exists():
         raw_srt = subtitles_path.read_text(encoding="utf-8-sig")
@@ -264,14 +186,8 @@ def _validate_sync(
                 }
             )
 
-    if failures:
-        overall_status = "FAIL"
-    elif anomalies:
-        overall_status = "WARN"
-    else:
-        overall_status = "PASS"
-
-    report = {
+    overall_status = "FAIL" if failures else ("WARN" if anomalies else "PASS")
+    return {
         "lesson_id": lesson_id,
         "overall_status": overall_status,
         "media_info": info,
@@ -282,29 +198,21 @@ def _validate_sync(
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
 
-    qa_dir = safe_resolve_under(_qa_data_root(), f"{lesson_id}/qa")
-    qa_dir.mkdir(parents=True, exist_ok=True)
-    report_path = qa_dir / "media_qa_report.json"
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    report["report_path"] = str(report_path)
-    return report
 
-
-def _extract_frames_sync(
+def extract_frames_sync(
     lesson_id: str,
     video_path: Path,
-    interval_seconds: float,
-    scene_boundaries: list[dict[str, Any]],
-    output_dir_name: str,
+    output_dir: Path,
+    interval_seconds: float = 5.0,
+    scene_boundaries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    info = _inspect_media(video_path)
+    info = inspect_media(video_path)
     dur_ms = max(1, info["duration_ms"])
-    qa_dir = safe_resolve_under(_qa_data_root(), f"{lesson_id}/qa")
-    out_dir = safe_resolve_under(qa_dir, output_dir_name)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    boundaries = scene_boundaries or []
 
-    targets: list[tuple[int, str, str]] = []  # (timestamp_ms, scene_id, role)
-    for sc in scene_boundaries:
+    targets: list[tuple[int, str, str]] = []
+    for sc in boundaries:
         sid = str(sc.get("scene_id", ""))
         s_ms = int(sc.get("start_ms", 0))
         e_ms = int(sc.get("end_ms", s_ms))
@@ -324,14 +232,13 @@ def _extract_frames_sync(
         t = 0
         while t < dur_ms:
             matched_sid = ""
-            for sc in scene_boundaries:
+            for sc in boundaries:
                 if int(sc.get("start_ms", 0)) <= t < int(sc.get("end_ms", 0)):
                     matched_sid = str(sc.get("scene_id", ""))
                     break
             targets.append((t, matched_sid, "interval"))
             t += step_ms
 
-    # Deduplicate timestamps within 150ms for identical role/scene while always preserving scene start/mid/end
     targets.sort(key=lambda x: (x[0], 0 if x[2] != "interval" else 1))
     deduped: list[tuple[int, str, str]] = []
     for ts_ms, sid, role in targets:
@@ -343,9 +250,9 @@ def _extract_frames_sync(
     for idx, (ts_ms, sid, role) in enumerate(deduped, start=1):
         safe_sid = re.sub(r"[^A-Za-z0-9_\-]", "_", sid) if sid else "GLOBAL"
         fname = f"frame_{idx:03d}_{safe_sid}_{role}_{ts_ms}ms.png"
-        fpath = out_dir / fname
+        fpath = output_dir / fname
         ts_sec = ts_ms / 1000.0
-        code, _, err = run_ffmpeg(
+        code, _, _ = run_ffmpeg(
             ["-y", "-ss", f"{ts_sec:.3f}", "-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(fpath)],
             timeout=60.0,
         )
@@ -363,98 +270,9 @@ def _extract_frames_sync(
     manifest = {
         "lesson_id": lesson_id,
         "video_path": str(video_path),
-        "output_dir": str(out_dir),
+        "output_dir": str(output_dir),
         "frame_count": len(frames_out),
         "frames": frames_out,
     }
-    (out_dir / "frames.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (output_dir / "frames.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
-
-
-app = FastAPI(title="Doc2Lecture Media QA Service (8022)", version="1.0.0")
-
-
-class InspectRequest(BaseModel):
-    path: str = Field(..., min_length=1)
-
-
-class ExpectedSpec(BaseModel):
-    width: int | None = 1920
-    height: int | None = 1080
-    fps: float | None = 30
-    codec: str | None = "h264"
-
-
-class ValidateRequest(BaseModel):
-    lesson_id: str = Field(..., min_length=1)
-    path: str = Field(..., min_length=1)
-    subtitles_path: str | None = None
-    expected: ExpectedSpec = Field(default_factory=ExpectedSpec)
-
-
-class SceneBoundary(BaseModel):
-    scene_id: str
-    start_ms: int
-    end_ms: int
-    transition_in_ms: int = 0
-
-
-class ExtractFramesRequest(BaseModel):
-    lesson_id: str = Field(..., min_length=1)
-    video_path: str = Field(..., min_length=1)
-    interval_seconds: float = Field(default=5.0, ge=0.0)
-    scene_boundaries: list[SceneBoundary] = Field(default_factory=list)
-    output_dir: str = "frames"
-
-
-@app.get("/media/health")
-async def media_health() -> dict[str, Any]:
-    ffmpeg_ver = get_binary_version(find_ffmpeg())
-    ffprobe_ver = get_binary_version(find_ffprobe())
-    return {
-        "status": "ok" if (ffmpeg_ver and ffprobe_ver) else "degraded",
-        "service": "media-qa",
-        "data_root": str(_qa_data_root()),
-        "ffmpeg_version": ffmpeg_ver,
-        "ffprobe_version": ffprobe_ver,
-    }
-
-
-@app.post("/media/inspect")
-async def media_inspect(req: InspectRequest) -> dict[str, Any]:
-    media_p = _resolve_media_path(req.path)
-    return await asyncio.to_thread(_inspect_media, media_p)
-
-
-@app.post("/media/validate")
-async def media_validate(req: ValidateRequest) -> dict[str, Any]:
-    media_p = _resolve_media_path(req.path)
-    sub_p: Path | None = None
-    if req.subtitles_path:
-        try:
-            sub_p = _resolve_media_path(req.subtitles_path)
-        except HTTPException:
-            sub_p = None
-    return await asyncio.to_thread(_validate_sync, req.lesson_id, media_p, sub_p, req.expected.model_dump())
-
-
-@app.post("/media/extract-frames")
-async def media_extract_frames(req: ExtractFramesRequest) -> dict[str, Any]:
-    video_p = _resolve_media_path(req.video_path)
-    boundaries = [b.model_dump() for b in req.scene_boundaries]
-    return await asyncio.to_thread(
-        _extract_frames_sync,
-        req.lesson_id,
-        video_p,
-        req.interval_seconds,
-        boundaries,
-        req.output_dir,
-    )
-
-
-def main() -> None:
-    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT, log_level="info")
-
-
-if __name__ == "__main__":
-    main()

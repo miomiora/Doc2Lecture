@@ -1,1 +1,1 @@
-"""Audio processing microservice (port 8020)."""
+"""In-process local audio processing pipeline."""

@@ -357,9 +357,6 @@ class FakeMediaGateway:
         project_assets_dir.mkdir(parents=True, exist_ok=True)
         out_png = project_assets_dir / f"{asset_id}.png"
         out_png.write_bytes(b"\x89PNG\r\n\x1a\nFAKE_1080P_IMAGE")
-        vp_png = Path(self.config.video_production_data_root) / lesson_id / "assets" / f"{asset_id}.png"
-        vp_png.parent.mkdir(parents=True, exist_ok=True)
-        vp_png.write_bytes(b"\x89PNG\r\n\x1a\nFAKE_1080P_IMAGE")
         return out_png, f"assets/{asset_id}.png"
 
     async def compose_video(
@@ -416,7 +413,6 @@ async def test_full_4_stage_pipeline_and_idempotent_rerun(tmp_path: Path) -> Non
 
     pdir = projects_root / "demo_proj"
     cfg = AppConfig()
-    cfg.media_services.video_production_data_root = str(tmp_path / "vp_data")
 
     fake_llm = FakeLLMGateway()
     fake_media = FakeMediaGateway(tmp_path, cfg)
@@ -535,7 +531,6 @@ async def test_single_asset_vision_qa_triggers_targeted_repair(tmp_path: Path) -
             )  # type: ignore[return-value]
 
     cfg = AppConfig()
-    cfg.media_services.video_production_data_root = str(tmp_path / "vp_data")
     fake_media = FakeMediaGateway(tmp_path, cfg)
     v_llm = _VisionRepairLLM()
 

@@ -1,1 +1,1 @@
-"""Media QA & keyframe extraction microservice (port 8022)."""
+"""In-process local FFprobe/FFmpeg media QA & keyframe extractor."""

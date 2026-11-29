@@ -48,18 +48,6 @@ video:
   max_subtitle_chars_per_line: 24
 
 media_services:
-  # 当所需本地微服务未启动时，自动通过 scripts/services.py 按需拉起
-  auto_start_local: true
-  tts_url: "http://127.0.0.1:8016"
-  asr_url: "http://127.0.0.1:8012"
-  audio_url: "http://127.0.0.1:8020"
-  video_url: "http://127.0.0.1:8021"
-  qa_url: "http://127.0.0.1:8022"
-  render_url: "http://127.0.0.1:8023"
-  motion_url: "http://127.0.0.1:8024"
-  # 本地音视频工具链运行数据目录（相对路径自动解析到当前仓库根目录下的 services_data/）
-  audio_data_root: "services_data/audio-processing/data"
-  visual_render_root: "services_data/visual-render"
-  video_production_data_root: "services_data/video-production/data"
-  media_qa_data_root: "services_data/media-qa/data"
+  # 零端口本地进程内音视频运行时目录（共享开源字体与 Remotion 临时工程目录）
+  fonts_dir: "services_data/fonts"
   motion_render_root: "services_data/motion-render"

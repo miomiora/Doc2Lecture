@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -44,40 +44,12 @@ def _build_gateways(cfg: AppConfig) -> tuple[OpenAICompatClient, MediaServiceGat
     return OpenAICompatClient(cfg.llm), MediaServiceGateway(cfg.media_services)
 
 
-@app.command("services")
-def cmd_services(
-    action: Annotated[str, typer.Argument(help="操作：start | stop | status")],
-    only: Annotated[str | None, typer.Option("--only", help="仅操作指定服务，逗号分隔如 tts,asr,audio,video,qa,render,motion")] = None,
-    wait: Annotated[int, typer.Option("--wait", help="start 时等待健康检查的秒数")] = 25,
-) -> None:
-    """管理本机音视频微服务链（8016 TTS / 8012 ASR / 8020~8024）。"""
-    import subprocess
-    import sys
-
-    script = get_repo_root() / "scripts" / "services.py"
-    if not script.exists():
-        console.print(f"[red]未找到服务管理脚本：{script}[/red]")
-        raise typer.Exit(code=1)
-
-    cmd = [sys.executable, str(script), action]
-    if action == "start":
-        cmd.extend(["--wait", str(wait)])
-    if only:
-        names = [x.strip() for x in only.split(",") if x.strip()]
-        if names:
-            cmd.append("--only")
-            cmd.extend(names)
-
-    res = subprocess.run(cmd, check=False)
-    raise typer.Exit(code=res.returncode)
-
-
 @app.command("check-env")
 def check_env(
     config_path: Annotated[Path | None, typer.Option("--config", "-c", help="显式 YAML 配置文件路径")] = None,
     ping_llm: Annotated[bool, typer.Option("--ping-llm/--no-ping-llm", help="是否向 LLM 发送探活请求")] = True,
 ) -> None:
-    """检查 OpenAI 兼容接口与本地 7 个音视频微服务（8016/8012/8020~8024）健康状态。"""
+    """检查 OpenAI 兼容接口与本地音视频运行环境（FFmpeg / Chrome / 开源字体 / Qwen3 模型 / Remotion）。"""
     cfg = load_app_config(explicit_config_path=config_path)
     llm, media = _build_gateways(cfg)
 
@@ -88,7 +60,7 @@ def check_env(
 
     llm_status, media_status = asyncio.run(_probe())
 
-    table = Table(title="Doc2Lecture 运行环境探活报告")
+    table = Table(title="Doc2Lecture 本地运行环境体检报告（零端口直调架构）")
     table.add_column("组件", style="cyan", no_wrap=True)
     table.add_column("状态", no_wrap=True)
     table.add_column("详情")
@@ -98,11 +70,11 @@ def check_env(
         "[green]READY[/green]" if llm_status[0] else "[red]ERROR[/red]",
         llm_status[1],
     )
-    for service_id, (ok, detail) in media_status.items():
-        mark = "[green]UP[/green]" if ok else "[yellow]DOWN[/yellow]"
-        if service_id == "media-motion" and cfg.pipeline.storyboard_mode == "fast":
+    for comp_id, (ok, detail) in media_status.items():
+        mark = "[green]READY[/green]" if ok else "[yellow]MISSING[/yellow]"
+        if comp_id == "remotion-workbuddy" and cfg.pipeline.storyboard_mode == "fast":
             detail += " （Fast 模式下可选）"
-        table.add_row(service_id, mark, detail)
+        table.add_row(comp_id, mark, detail)
 
     console.print(table)
 
@@ -281,27 +253,31 @@ def cmd_stage3(
     project_id: Annotated[str, typer.Argument(help="项目 ID")],
     lesson: Annotated[str, typer.Option("--lesson", "-l", help="课时 ID，如 L001")],
     mode: Annotated[str | None, typer.Option("--mode", help="分镜模式覆盖：fast | pro")] = None,
-    accept_audio_review: Annotated[bool, typer.Option("--accept-audio-review", help="人工复核通过 8020 manual_review 音频")] = False,
+    accept_audio_review: Annotated[bool, typer.Option("--accept-audio-review", help="人工复核通过 ASR manual_review 音频")] = False,
     projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
     force: Annotated[bool, typer.Option("--force")] = False,
 ) -> None:
-    """阶段 3（先音后画）：调用 8020 生成配音与词级对齐 -> 分镜设计 -> 编译毫秒时间轴与 SRT。"""
+    """阶段 3（先音后画）：本地 GPU 配音与词级对齐 -> 分镜设计 -> 编译毫秒时间轴与 SRT。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
     llm, media = _build_gateways(cfg)
 
-    audio_m, storyboard, manifest, _, tl_val = asyncio.run(
-        run_stage3_audio_and_storyboard(
-            project_dir=pdir,
-            lesson_id=lesson,
-            config=cfg,
-            llm=llm,
-            media=media,
-            mode_override=mode,
-            accept_audio_review=accept_audio_review,
-            force=force,
-        )
-    )
+    async def _run() -> Any:
+        try:
+            return await run_stage3_audio_and_storyboard(
+                project_dir=pdir,
+                lesson_id=lesson,
+                config=cfg,
+                llm=llm,
+                media=media,
+                mode_override=mode,
+                accept_audio_review=accept_audio_review,
+                force=force,
+            )
+        finally:
+            await media.close()
+
+    audio_m, storyboard, manifest, _, tl_val = asyncio.run(_run())
     console.print(
         Panel(
             f"真实配音总长：[cyan]{audio_m.total_duration_ms / 1000:.2f}s[/cyan]\n"
@@ -319,18 +295,24 @@ def cmd_stage4(
     projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
     force: Annotated[bool, typer.Option("--force")] = False,
 ) -> None:
-    """阶段 4：单资产隔离生成 SVG 并调 8023 渲染 -> 8021 合成 MP4 -> 8022 质检与关键帧抽帧交付。"""
+    """阶段 4：单资产渲染与防穿模质检 -> 本地 FFmpeg 合成 MP4 -> 媒体质检与关键帧抽帧交付。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
     llm, media = _build_gateways(cfg)
 
-    prod_manifest = asyncio.run(run_stage4_production(pdir, lesson, cfg, llm, media, force=force))
+    async def _run() -> Any:
+        try:
+            return await run_stage4_production(pdir, lesson, cfg, llm, media, force=force)
+        finally:
+            await media.close()
+
+    prod_manifest = asyncio.run(_run())
     console.print(
         Panel(
             f"成片路径：[bold green]{prod_manifest.video_path}[/bold green]\n"
             f"字幕路径：{prod_manifest.srt_path}\n"
             f"成片时长：{prod_manifest.total_duration_ms / 1000:.2f}s | 镜头数：{prod_manifest.scene_count}\n"
-            f"8022 媒体质检：[bold]{prod_manifest.qa_status}[/bold]\n"
+            f"媒体质检：[bold]{prod_manifest.qa_status}[/bold]\n"
             f"SHA256：{prod_manifest.video_sha256[:24]}...",
             title=f"Stage 4 教学视频交付完成 ({lesson})",
         )
@@ -346,28 +328,31 @@ def cmd_run_lesson(
     projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
     force: Annotated[bool, typer.Option("--force")] = False,
 ) -> None:
-    """串联执行单节课完整流水线（Stage 2 -> Stage 3 -> Stage 4），自动跳过输入未变的已完成步骤。"""
+    """串联执行单节课完整流水线（Stage 2 -> Stage 3 -> Stage 4），零端口进程内直调，跑完自动释放显存与浏览器。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
     llm, media = _build_gateways(cfg)
 
     async def _run_all() -> None:
-        console.print(f"[cyan]>>> [1/3] 正在执行 {lesson} Stage 2（资料拼装 + 讲稿生成与双审）...[/cyan]")
-        await run_stage2_script(pdir, lesson, cfg, llm, force=force)
-        console.print(f"[cyan]>>> [2/3] 正在执行 {lesson} Stage 3（8020 配音对齐 + 分镜与时间轴编译）...[/cyan]")
-        await run_stage3_audio_and_storyboard(
-            pdir, lesson, cfg, llm, media, mode_override=mode, accept_audio_review=accept_audio_review, force=force
-        )
-        console.print(f"[cyan]>>> [3/3] 正在执行 {lesson} Stage 4（单资产 SVG 渲染 + 8021 合成 + 8022 质检）...[/cyan]")
-        pm = await run_stage4_production(pdir, lesson, cfg, llm, media, force=force)
-        console.print(
-            Panel(
-                f"交付视频：[bold green]{pm.video_path}[/bold green]\n"
-                f"交付字幕：{pm.srt_path}\n"
-                f"质检状态：{pm.qa_status} | 时长：{pm.total_duration_ms / 1000:.2f}s",
-                title=f"单课全链路生产成功 ({lesson})",
+        try:
+            console.print(f"[cyan]>>> [1/3] 正在执行 {lesson} Stage 2（资料拼装 + 讲稿生成与双审）...[/cyan]")
+            await run_stage2_script(pdir, lesson, cfg, llm, force=force)
+            console.print(f"[cyan]>>> [2/3] 正在执行 {lesson} Stage 3（本地配音对齐 + 分镜与时间轴编译）...[/cyan]")
+            await run_stage3_audio_and_storyboard(
+                pdir, lesson, cfg, llm, media, mode_override=mode, accept_audio_review=accept_audio_review, force=force
             )
-        )
+            console.print(f"[cyan]>>> [3/3] 正在执行 {lesson} Stage 4（单资产渲染与防穿模质检 + FFmpeg 合成）...[/cyan]")
+            pm = await run_stage4_production(pdir, lesson, cfg, llm, media, force=force)
+            console.print(
+                Panel(
+                    f"交付视频：[bold green]{pm.video_path}[/bold green]\n"
+                    f"交付字幕：{pm.srt_path}\n"
+                    f"质检状态：{pm.qa_status} | 时长：{pm.total_duration_ms / 1000:.2f}s",
+                    title=f"单课全链路生产成功 ({lesson})",
+                )
+            )
+        finally:
+            await media.close()
 
     asyncio.run(_run_all())
 
