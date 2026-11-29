@@ -2,7 +2,13 @@ export type ViewKey = 'projects' | 'curriculum' | 'studio' | 'settings';
 export type ExecutionMode = 'auto' | 'semi_auto';
 export type StoryboardMode = 'fast' | 'pro';
 export type AssetType = 'svg' | 'html_anim' | 'remotion_motion';
-export type JobStatus = 'PENDING' | 'RUNNING' | 'PAUSED_FOR_REVIEW' | 'SUCCESS' | 'FAILED';
+export type JobStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'PAUSED_FOR_REVIEW'
+  | 'SUCCESS'
+  | 'FAILED'
+  | 'CANCELLED';
 
 export interface EnvComponent {
   id: string;
@@ -121,7 +127,43 @@ export interface KnowledgePoint {
   description?: string;
 }
 
+export interface StepRecordSummary {
+  task_id: string;
+  status: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  error_message?: string;
+  retry_count?: number;
+}
+
+export interface BookStructureSummary {
+  book_title?: string;
+  core_thread?: string;
+  total_pages?: number;
+  chapters?: Array<{
+    chapter_id: string;
+    title: string;
+    start_pdf_page: number;
+    end_pdf_page: number;
+  }>;
+}
+
+export interface ChapterProgressItem {
+  chapter_id: string;
+  title: string;
+  start_pdf_page?: number;
+  end_pdf_page?: number;
+  status: string;
+  kp_count: number;
+  error_message?: string;
+}
+
 export interface ProjectDetail extends ProjectSummary {
+  steps?: Record<string, StepRecordSummary>;
+  unresolved_issues?: string[];
+  book_structure?: BookStructureSummary | null;
+  chapter_progress?: ChapterProgressItem[];
+  latest_job?: JobRecord | null;
   toc: Array<Record<string, unknown>>;
   curriculum_plan: CurriculumPlan | null;
   coverage_report: CoverageReport | null;

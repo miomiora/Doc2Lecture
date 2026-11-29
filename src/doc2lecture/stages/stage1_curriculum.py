@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Callable
 
 from pydantic import BaseModel, Field
 
@@ -88,7 +89,15 @@ async def run_stage1_curriculum(
     llm: LLMGatewayProtocol,
     chapter_filter: set[str] | None = None,
     force: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> tuple[CurriculumPlan, CoverageReport, AuditReport]:
+    def _emit(msg: str) -> None:
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
     status = ProjectStatus.load(project_dir)
     status.current_stage = "stage1_running"
     status.save(project_dir)
@@ -110,13 +119,16 @@ async def run_stage1_curriculum(
     a0_step = status.steps.get("A0_parse_pdf")
     if not force and a0_step and a0_step.can_skip(a0_hash):
         parsed_book = ParsedBook.model_validate_json(parsed_json_path.read_text(encoding="utf-8"))
+        _emit(f"[A0] 命中文档解析缓存：共 {parsed_book.total_pages} 页（{len(source_paths)} 份资料）")
     else:
+        _emit(f"[A0] 正在解析 {len(source_paths)} 份源文档...")
         rec = mark_step_running(status.steps, "A0_parse_pdf", source_paths, a0_hash)
         status.save(project_dir)
         parsed_book = parse_source_documents(source_paths)
         parsed_json_path.write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
         mark_step_finished(rec, TaskStatus.SUCCESS, [parsed_json_path])
         status.save(project_dir)
+        _emit(f"[A0] 文档解析完成：共 {parsed_book.total_pages} 页")
 
     # -------------------------------------------------------------------------
     # A1: Book Structure Identification
@@ -126,7 +138,9 @@ async def run_stage1_curriculum(
     a1_step = status.steps.get("A1_book_structure")
     if not force and a1_step and a1_step.can_skip(a1_hash):
         book_structure = BookStructure.model_validate_json(structure_path.read_text(encoding="utf-8"))
+        _emit(f"[A1] 命中全书结构缓存：共识别 {len(book_structure.chapters)} 个章节")
     else:
+        _emit(f"[A1] 正在调用大模型识别全书目录与章节结构（共 {parsed_book.total_pages} 页）...")
         rec = mark_step_running(status.steps, "A1_book_structure", [parsed_json_path], a1_hash)
         status.save(project_dir)
         toc_text = "\n".join(
@@ -166,6 +180,7 @@ async def run_stage1_curriculum(
         structure_path.write_text(book_structure.model_dump_json(indent=2), encoding="utf-8")
         mark_step_finished(rec, TaskStatus.SUCCESS, [structure_path])
         status.save(project_dir)
+        _emit(f"[A1] 全书结构识别完成：《{book_structure.book_title}》，共 {len(book_structure.chapters)} 章")
 
     # -------------------------------------------------------------------------
     # A2: Per-Chapter Knowledge Extraction (bounded concurrency = 3)
@@ -179,8 +194,12 @@ async def run_stage1_curriculum(
         raise ValueError(f"No chapters matched filter {chapter_filter} (available: {available_chs}).")
 
     sem = asyncio.Semaphore(max(1, config.pipeline.chapter_concurrency))
+    total_ch_count = len(target_chapters)
+    done_ch_count = 0
+    _emit(f"[A2] 开始逐章提取知识点（共 {total_ch_count} 章，并发数 {max(1, config.pipeline.chapter_concurrency)}）...")
 
     async def _extract_one_chapter(ch: ChapterInfo, extra_hint: str = "") -> ChapterKnowledge:
+        nonlocal done_ch_count
         ch_file = chapters_dir / f"{ch.chapter_id}_knowledge.json"
         task_key = f"A2_extract_{ch.chapter_id}"
         ch_hash = compute_inputs_hash(
@@ -189,9 +208,13 @@ async def run_stage1_curriculum(
         )
         existing_step = status.steps.get(task_key)
         if not force and not extra_hint and existing_step and existing_step.can_skip(ch_hash):
-            return ChapterKnowledge.model_validate_json(ch_file.read_text(encoding="utf-8"))
+            ck = ChapterKnowledge.model_validate_json(ch_file.read_text(encoding="utf-8"))
+            done_ch_count += 1
+            _emit(f"[A2] ({done_ch_count}/{total_ch_count}) 命中缓存：{ch.chapter_id} 《{ch.title}》({len(ck.knowledge_points)} 个知识点)")
+            return ck
 
         async with sem:
+            _emit(f"[A2] 正在提取 {ch.chapter_id} 《{ch.title}》(P{ch.start_pdf_page}~P{ch.end_pdf_page})...")
             rec = mark_step_running(status.steps, task_key, [parsed_json_path, structure_path], ch_hash)
             status.save(project_dir)
             pages_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
@@ -225,6 +248,9 @@ async def run_stage1_curriculum(
             ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
             mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file])
             status.save(project_dir)
+            if not extra_hint:
+                done_ch_count += 1
+            _emit(f"[A2] ({done_ch_count}/{total_ch_count}) 完成 {ch.chapter_id} 《{ch.title}》：提取 {len(ck.knowledge_points)} 个知识点")
             return ck
 
     # Preserve deterministic chapter order on gather
@@ -278,6 +304,7 @@ async def run_stage1_curriculum(
             knowledge_points=all_kps,
         )
         master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
+        _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
 
         arch_prompt = (
             f"书籍名称：{book_structure.book_title}\n"
@@ -306,6 +333,7 @@ async def run_stage1_curriculum(
         last_plan, last_coverage = plan, coverage
 
         if gate_errors:
+            _emit(f"[A3] 第 {round_idx} 轮硬闸门未通过（{len(gate_errors)} 项），准备自动修复...")
             repair_feedback = "程序硬闸门未通过：\n- " + "\n- ".join(gate_errors)
             if round_idx == max_rounds:
                 mark_step_finished(rec_a3, TaskStatus.NEEDS_REVIEW, error_message=repair_feedback)
@@ -316,6 +344,7 @@ async def run_stage1_curriculum(
             continue
 
         # Independent semantic audit (A4)
+        _emit(f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(plan.iter_lessons())} 节课），正在执行独立教学审计...")
         audit_prompt = (
             f"当前轮次：第 {round_idx} 轮\n"
             f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
@@ -335,6 +364,7 @@ async def run_stage1_curriculum(
         last_audit = audit
 
         if audit.is_passed:
+            _emit(f"[A4] 课程大纲通过独立审计（共 {len(plan.iter_lessons())} 节课），等待人工确认放行！")
             mark_step_finished(
                 rec_a3,
                 TaskStatus.SUCCESS,
@@ -347,6 +377,7 @@ async def run_stage1_curriculum(
 
         # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
         blocking = audit.blocking_issues
+        _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发自动修订...")
         flagged_chapters = {
             tid for issue in blocking
             if issue.issue_type in ("missing_knowledge", "source_error")

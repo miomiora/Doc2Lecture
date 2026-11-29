@@ -1,4 +1,4 @@
-"""Lightweight in-process background job tracker with live logs for `d2l ui`."""
+"""Lightweight in-process background job tracker with live logs and cancellation for `d2l ui`."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ class JobRecord:
     job_id: str
     scope_key: str
     title: str
-    status: str = "PENDING"  # PENDING | RUNNING | PAUSED_FOR_REVIEW | SUCCESS | FAILED
+    status: str = "PENDING"  # PENDING | RUNNING | PAUSED_FOR_REVIEW | SUCCESS | FAILED | CANCELLED
     stage: str = ""
     message: str = ""
     logs: list[str] = field(default_factory=list)
@@ -32,8 +32,8 @@ class JobRecord:
             self.stage = stage
         self.message = text
         self.logs.append(f"[{self.updated_at[11:19]}] {text}")
-        if len(self.logs) > 200:
-            self.logs = self.logs[-200:]
+        if len(self.logs) > 300:
+            self.logs = self.logs[-300:]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,7 +58,8 @@ class JobManager:
     def __init__(self) -> None:
         self._jobs: dict[str, JobRecord] = {}
         self._active_scopes: dict[str, str] = {}
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._latest_scopes: dict[str, str] = {}
+        self._task_by_id: dict[str, asyncio.Task[Any]] = {}
 
     def get(self, job_id: str) -> JobRecord | None:
         return self._jobs.get(job_id)
@@ -70,6 +71,27 @@ class JobManager:
     def active_job_for(self, scope_key: str) -> JobRecord | None:
         jid = self._active_scopes.get(scope_key)
         return self._jobs.get(jid) if jid else None
+
+    def latest_job_for(self, scope_key: str) -> JobRecord | None:
+        jid = self._latest_scopes.get(scope_key)
+        return self._jobs.get(jid) if jid else None
+
+    def cancel(self, job_id: str) -> JobRecord | None:
+        rec = self._jobs.get(job_id)
+        if not rec:
+            return None
+        task = self._task_by_id.get(job_id)
+        if task and not task.done():
+            rec.log("正在取消当前任务...")
+            task.cancel()
+        elif rec.status in ("PENDING", "RUNNING"):
+            rec.status = "CANCELLED"
+            rec.finished_at = utc_now_iso()
+            rec.updated_at = rec.finished_at
+            rec.log("任务已取消")
+            if self._active_scopes.get(rec.scope_key) == job_id:
+                self._active_scopes.pop(rec.scope_key, None)
+        return rec
 
     def submit(
         self,
@@ -85,6 +107,7 @@ class JobManager:
         rec = JobRecord(job_id=jid, scope_key=scope_key, title=title, status="PENDING")
         self._jobs[jid] = rec
         self._active_scopes[scope_key] = jid
+        self._latest_scopes[scope_key] = jid
 
         async def _runner() -> None:
             rec.status = "RUNNING"
@@ -98,6 +121,10 @@ class JobManager:
                 else:
                     rec.status = "SUCCESS"
                     rec.log(str((res or {}).get("message") or "任务执行完成"))
+            except asyncio.CancelledError:
+                rec.status = "CANCELLED"
+                rec.error = "任务已由用户取消"
+                rec.log("任务已由用户手动取消（已完成步骤的缓存仍会保留，下次可断点续跑）")
             except Exception as exc:
                 rec.status = "FAILED"
                 rec.error = str(exc)
@@ -108,10 +135,10 @@ class JobManager:
             finally:
                 rec.finished_at = utc_now_iso()
                 rec.updated_at = rec.finished_at
+                self._task_by_id.pop(jid, None)
                 if self._active_scopes.get(scope_key) == jid:
                     self._active_scopes.pop(scope_key, None)
 
         task = asyncio.create_task(_runner())
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._task_by_id[jid] = task
         return rec

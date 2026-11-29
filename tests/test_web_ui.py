@@ -270,3 +270,38 @@ def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> N
     assert d["lesson_meta"]["lesson_title"] == "useEffect 深度剖析（手动修订）"
     assert d["stage_flags"]["stage2_done"] is True
     assert d["stage2"]["script_final"]["version"] == 2
+
+    # 7. Project detail exposes live Stage 1 intermediate fields (steps, book_structure, chapter_progress)
+    (s1_dir / "book_structure.json").write_text(
+        json.dumps(
+            {
+                "book_title": "React Hooks 实战",
+                "core_thread": "Hooks 状态与副作用模型",
+                "total_pages": 4,
+                "chapters": [
+                    {"chapter_id": "CH-001", "title": "第1章 Hooks 基础", "start_pdf_page": 1, "end_pdf_page": 2},
+                    {"chapter_id": "CH-002", "title": "第2章 useEffect 深入", "start_pdf_page": 3, "end_pdf_page": 4},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (s1_dir / "chapters").mkdir(parents=True, exist_ok=True)
+    (s1_dir / "chapters" / "CH-001_knowledge.json").write_text(
+        json.dumps({"chapter_id": "CH-001", "knowledge_points": [{"knowledge_id": "KP-1"}, {"knowledge_id": "KP-2"}]}),
+        encoding="utf-8",
+    )
+    pdetail = client.get("/api/projects/demo_tsx_course")
+    assert pdetail.status_code == 200
+    pd = pdetail.json()
+    assert "A0_parse_pdf" in pd["steps"]
+    assert pd["book_structure"]["book_title"] == "React Hooks 实战"
+    assert len(pd["chapter_progress"]) == 2
+    assert pd["chapter_progress"][0]["status"] == "SUCCESS"
+    assert pd["chapter_progress"][0]["kp_count"] == 2
+    assert pd["chapter_progress"][1]["status"] == "PENDING"
+
+    # Non-existent job cancel returns 404 cleanly
+    cancel_missing = client.post("/api/jobs/JOB-DOESNOTEXIST/cancel")
+    assert cancel_missing.status_code == 404

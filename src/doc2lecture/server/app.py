@@ -373,6 +373,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
         return rec.to_dict()
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str) -> dict[str, Any]:
+        rec = jobs.cancel(job_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return rec.to_dict()
+
     # -------------------------------------------------------------------------
     # Projects & Multi-Source Basket (PDF + TXT/MD + Pasted Text)
     # -------------------------------------------------------------------------
@@ -560,11 +567,41 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     @app.get("/api/projects/{project_id}")
     async def get_project_detail(project_id: str) -> dict[str, Any]:
         pdir = _project_dir(project_id)
+        st = ProjectStatus.load(pdir)
         summary = _summarize_project(pdir)
         s1_dir = pdir / "stage1_curriculum"
+        chapters_dir = s1_dir / "chapters"
         parsed = _read_json_if_exists(pdir / "source" / "parsed_pages.json") or {}
+        book_structure = _read_json_if_exists(s1_dir / "book_structure.json")
+
+        chapter_progress: list[dict[str, Any]] = []
+        if book_structure and isinstance(book_structure.get("chapters"), list):
+            for ch in book_structure["chapters"]:
+                cid = str(ch.get("chapter_id", ""))
+                step_rec = st.steps.get(f"A2_extract_{cid}")
+                ch_data = _read_json_if_exists(chapters_dir / f"{cid}_knowledge.json")
+                kp_list = (ch_data or {}).get("knowledge_points") or []
+                step_status = step_rec.status.value if step_rec else ("SUCCESS" if ch_data else "PENDING")
+                chapter_progress.append(
+                    {
+                        "chapter_id": cid,
+                        "title": ch.get("title", cid),
+                        "start_pdf_page": ch.get("start_pdf_page"),
+                        "end_pdf_page": ch.get("end_pdf_page"),
+                        "status": step_status,
+                        "kp_count": len(kp_list),
+                        "error_message": step_rec.error_message if step_rec else "",
+                    }
+                )
+
+        latest = jobs.latest_job_for(f"project:{project_id}")
         return {
             **summary,
+            "steps": {k: v.model_dump() for k, v in st.steps.items()},
+            "unresolved_issues": st.unresolved_issues,
+            "book_structure": book_structure,
+            "chapter_progress": chapter_progress,
+            "latest_job": latest.to_dict() if latest else None,
             "toc": parsed.get("toc", []),
             "curriculum_plan": _read_json_if_exists(s1_dir / "curriculum_plan.json"),
             "coverage_report": _read_json_if_exists(s1_dir / "coverage_report.json"),
@@ -585,7 +622,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm = OpenAICompatClient(cfg.llm)
             ch_filter = set(req.chapters) if req.chapters else None
             job.log("正在执行 Stage 1（文档结构识别 → 逐章知识点提取 → 课程规划与审计）...", stage="stage1")
-            plan, cov, audit = await run_stage1_curriculum(pdir, cfg, llm, chapter_filter=ch_filter, force=req.force)
+            plan, cov, audit = await run_stage1_curriculum(
+                pdir,
+                cfg,
+                llm,
+                chapter_filter=ch_filter,
+                force=req.force,
+                on_progress=lambda msg: job.log(msg, stage="stage1"),
+            )
             return {
                 "course_title": plan.course_title,
                 "lesson_count": len(plan.iter_lessons()),

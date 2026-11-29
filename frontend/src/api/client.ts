@@ -59,7 +59,12 @@ export function pollJob(
       const job = await apiRequest<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}`);
       if (stopped) return;
       callbacks.onUpdate?.(job);
-      if (job.status === 'SUCCESS' || job.status === 'PAUSED_FOR_REVIEW' || job.status === 'FAILED') {
+      if (
+        job.status === 'SUCCESS' ||
+        job.status === 'PAUSED_FOR_REVIEW' ||
+        job.status === 'FAILED' ||
+        job.status === 'CANCELLED'
+      ) {
         stopped = true;
         callbacks.onDone?.(job);
         return;

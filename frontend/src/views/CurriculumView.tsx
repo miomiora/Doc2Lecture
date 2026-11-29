@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Edit3, Play, RefreshCw, Save, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Edit3, Play, RefreshCw, Save, Square, X } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import { Badge, Button, Card, CardHeader, Topbar, useToast } from '../components';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  Stage1ProgressPanel,
+  Topbar,
+  useToast,
+} from '../components';
 import type {
   CurriculumLesson,
   CurriculumPlan,
@@ -14,19 +22,23 @@ import type {
 export interface CurriculumViewProps {
   projectId: string | null;
   projects: ProjectSummary[];
+  activeGlobalJob: JobRecord | null;
   onSelectProject: (projectId: string) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
+  onCancelJob: (jobId: string) => void;
 }
 
 export function CurriculumView({
   projectId,
   projects,
+  activeGlobalJob,
   onSelectProject,
   onProjectDetailLoaded,
   onNavigate,
   onTrackJob,
+  onCancelJob,
 }: CurriculumViewProps) {
   const { toast } = useToast();
   const effectivePid = projectId || projects[0]?.project_id || null;
@@ -37,6 +49,9 @@ export function CurriculumView({
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [showIntermediate, setShowIntermediate] = useState(false);
+
+  const attachedJobIdRef = useRef<string | null>(null);
 
   // Inline LessonSpec edit draft
   const [draftTitle, setDraftTitle] = useState('');
@@ -45,42 +60,86 @@ export function CurriculumView({
   const [draftVisReqs, setDraftVisReqs] = useState('');
   const [draftExamples, setDraftExamples] = useState('');
 
-  const loadDetail = useCallback(async () => {
-    if (!effectivePid) {
-      setDetail(null);
-      return;
-    }
-    setLoading(true);
-    try {
-      const d = await apiRequest<ProjectDetail>(`/api/projects/${encodeURIComponent(effectivePid)}`);
-      setDetail(d);
-      onProjectDetailLoaded(d);
+  const loadDetail = useCallback(
+    async (silent = false) => {
+      if (!effectivePid) {
+        setDetail(null);
+        return;
+      }
+      if (!silent) setLoading(true);
+      try {
+        const d = await apiRequest<ProjectDetail>(
+          `/api/projects/${encodeURIComponent(effectivePid)}`,
+        );
+        setDetail(d);
+        onProjectDetailLoaded(d);
 
-      const allIds: string[] = [];
-      for (const m of d.curriculum_plan?.modules || []) {
-        for (const ch of m.chapters || []) {
-          for (const les of ch.lessons || []) {
-            allIds.push(les.lesson_id);
+        const allIds: string[] = [];
+        for (const m of d.curriculum_plan?.modules || []) {
+          for (const ch of m.chapters || []) {
+            for (const les of ch.lessons || []) {
+              allIds.push(les.lesson_id);
+            }
           }
         }
+        if (allIds.length > 0) {
+          setCheckedIds((prev) => {
+            if (prev.size > 0 && Array.from(prev).some((id) => allIds.includes(id))) return prev;
+            return new Set(
+              d.approved_lessons && d.approved_lessons.length ? d.approved_lessons : allIds,
+            );
+          });
+          setSelectedLessonId((cur) => (cur && allIds.includes(cur) ? cur : allIds[0] || null));
+        }
+
+        // Automatically attach global job banner to an already-running backend job
+        const aj = d.active_job;
+        if (
+          aj &&
+          (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
+          attachedJobIdRef.current !== aj.job_id
+        ) {
+          attachedJobIdRef.current = aj.job_id;
+          onTrackJob(aj, () => void loadDetail(true));
+        }
+      } catch (err) {
+        if (!silent) toast(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        if (!silent) setLoading(false);
       }
-      setCheckedIds(
-        new Set(d.approved_lessons && d.approved_lessons.length ? d.approved_lessons : allIds),
-      );
-      setSelectedLessonId((cur) => (cur && allIds.includes(cur) ? cur : allIds[0] || null));
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [effectivePid, onProjectDetailLoaded, toast]);
+    },
+    [effectivePid, onProjectDetailLoaded, onTrackJob, toast],
+  );
 
   useEffect(() => {
+    attachedJobIdRef.current = null;
+    setShowIntermediate(false);
     if (effectivePid && effectivePid !== projectId) {
       onSelectProject(effectivePid);
     }
-    void loadDetail();
+    void loadDetail(false);
   }, [effectivePid, projectId, onSelectProject, loadDetail]);
+
+  // Match the live job for this project (prefer live polled global job if same project scope)
+  const scopeKey = effectivePid ? `project:${effectivePid}` : '';
+  const projectLiveJob: JobRecord | null =
+    (activeGlobalJob && activeGlobalJob.scope_key === scopeKey ? activeGlobalJob : null) ||
+    detail?.active_job ||
+    detail?.latest_job ||
+    null;
+
+  const isStage1Running = Boolean(
+    projectLiveJob && (projectLiveJob.status === 'RUNNING' || projectLiveJob.status === 'PENDING'),
+  );
+
+  // Live poll project detail every 2s while Stage 1 is running so intermediate steps & chapters update in real time!
+  useEffect(() => {
+    if (!isStage1Running || !effectivePid) return;
+    const timer = window.setInterval(() => {
+      void loadDetail(true);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [isStage1Running, effectivePid, loadDetail]);
 
   const flatLessons = useMemo(() => {
     const out: Array<{ moduleTitle: string; chapterTitle: string; lesson: CurriculumLesson }> = [];
@@ -167,17 +226,21 @@ export function CurriculumView({
     }
   }
 
-  async function runStage1() {
-    if (!detail) return;
+  async function runStage1(forceOverride?: boolean) {
+    if (!detail || isStage1Running) return;
     try {
+      const shouldForce = forceOverride !== undefined ? forceOverride : Boolean(detail.curriculum_plan);
       const job = await apiRequest<JobRecord>(
         `/api/projects/${encodeURIComponent(detail.project_id)}/stage1/run`,
-        { method: 'POST', body: JSON.stringify({ force: Boolean(detail.curriculum_plan) }) },
+        { method: 'POST', body: JSON.stringify({ force: shouldForce }) },
       );
-      toast('已启动 Stage 1 课程规划任务', 'info');
-      onTrackJob(job, () => void loadDetail());
+      attachedJobIdRef.current = job.job_id;
+      toast('已启动 Stage 1 课程规划任务，正在实时同步进度…', 'info');
+      onTrackJob(job, () => void loadDetail(true));
+      void loadDetail(true);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
+      void loadDetail(true);
     }
   }
 
@@ -242,16 +305,36 @@ export function CurriculumView({
         title="Stage 1 · 课程大纲规划与人工放行闸门"
         actions={
           <>
-            <Button
-              disabled={!detail}
-              icon={plan ? <RefreshCw size={14} /> : <Play size={14} />}
-              onClick={runStage1}
-            >
-              {plan ? '重跑 Stage 1' : '运行 Stage 1 规划'}
-            </Button>
+            {plan && !isStage1Running && (
+              <Button size="sm" onClick={() => setShowIntermediate((v) => !v)}>
+                {showIntermediate ? '隐藏提取过程' : '查看提取过程'}
+              </Button>
+            )}
+            {isStage1Running && projectLiveJob ? (
+              <>
+                <Button loading disabled>
+                  Stage 1 执行中…
+                </Button>
+                <Button
+                  variant="danger"
+                  icon={<Square size={13} />}
+                  onClick={() => onCancelJob(projectLiveJob.job_id)}
+                >
+                  取消任务
+                </Button>
+              </>
+            ) : (
+              <Button
+                disabled={!detail}
+                icon={plan ? <RefreshCw size={14} /> : <Play size={14} />}
+                onClick={() => void runStage1()}
+              >
+                {plan ? '重跑 Stage 1' : '运行 Stage 1 规划'}
+              </Button>
+            )}
             <Button
               variant="success"
-              disabled={!plan}
+              disabled={!plan || isStage1Running}
               icon={<Check size={15} />}
               onClick={approveCurriculum}
             >
@@ -266,6 +349,13 @@ export function CurriculumView({
           <Card>暂无项目，请先在「课程项目」中导入资料。</Card>
         ) : loading && !detail ? (
           <Card>正在加载 Stage 1 课程规划…</Card>
+        ) : detail && (isStage1Running || (!plan && (projectLiveJob || (detail.chapter_progress?.length ?? 0) > 0 || detail.book_structure))) ? (
+          <Stage1ProgressPanel
+            detail={detail}
+            liveJob={projectLiveJob}
+            onCancelJob={onCancelJob}
+            onRetryStage1={(force) => void runStage1(force)}
+          />
         ) : !plan ? (
           <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
             <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
@@ -274,12 +364,22 @@ export function CurriculumView({
             <div className="card-sub" style={{ marginBottom: 18 }}>
               已解析资料共 {detail?.total_pages || 0} 页，点击下方按钮自动提取知识点并生成课程大纲
             </div>
-            <Button variant="primary" icon={<Play size={15} />} onClick={runStage1}>
+            <Button variant="primary" icon={<Play size={15} />} onClick={() => void runStage1(false)}>
               开始提取知识点并规划课程大纲
             </Button>
           </Card>
         ) : (
           <>
+            {showIntermediate && detail && (
+              <div style={{ marginBottom: 20 }}>
+                <Stage1ProgressPanel
+                  detail={detail}
+                  liveJob={projectLiveJob}
+                  onCancelJob={onCancelJob}
+                  onRetryStage1={(force) => void runStage1(force)}
+                />
+              </div>
+            )}
             {/* 4 KPI Cards */}
             <div className="grid-4" style={{ marginBottom: 20 }}>
               <Card>

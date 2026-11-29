@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { FolderOpen, Pause, Play, Zap } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FolderOpen, Loader2, Pause, Play, Square, Zap } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
   Button,
@@ -27,18 +27,22 @@ export interface StudioViewProps {
   projectId: string | null;
   lessonId: string | null;
   projects: ProjectSummary[];
+  activeGlobalJob: JobRecord | null;
   onSelectTarget: (projectId: string, lessonId: string) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
+  onCancelJob: (jobId: string) => void;
 }
 
 export function StudioView({
   projectId,
   lessonId,
   projects,
+  activeGlobalJob,
   onSelectTarget,
   onProjectDetailLoaded,
   onTrackJob,
+  onCancelJob,
 }: StudioViewProps) {
   const { toast } = useToast();
 
@@ -46,6 +50,7 @@ export function StudioView({
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioStageTab>('stage2');
   const [userPickedTab, setUserPickedTab] = useState(false);
+  const attachedJobIdRef = useRef<string | null>(null);
 
   // Resolve default project/lesson if not explicitly picked
   const effectivePid = projectId || projects[0]?.project_id || null;
@@ -68,6 +73,19 @@ export function StudioView({
       onProjectDetailLoaded(projDetail);
       setDetail(lessonDetail);
 
+      const aj = lessonDetail.active_job;
+      if (
+        aj &&
+        (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
+        attachedJobIdRef.current !== aj.job_id
+      ) {
+        attachedJobIdRef.current = aj.job_id;
+        onTrackJob(aj, () => {
+          setUserPickedTab(false);
+          void loadLesson();
+        });
+      }
+
       if (!userPickedTab) {
         const f = lessonDetail.stage_flags;
         if (f.stage4_done) setActiveTab('stage4');
@@ -82,7 +100,16 @@ export function StudioView({
     } finally {
       setLoading(false);
     }
-  }, [effectivePid, effectiveLid, onProjectDetailLoaded, toast, userPickedTab]);
+  }, [effectivePid, effectiveLid, onProjectDetailLoaded, onTrackJob, toast, userPickedTab]);
+
+  const lessonScopeKey = effectivePid && effectiveLid ? `lesson:${effectivePid}:${effectiveLid}` : '';
+  const lessonLiveJob =
+    (activeGlobalJob && activeGlobalJob.scope_key === lessonScopeKey ? activeGlobalJob : null) ||
+    detail?.active_job ||
+    null;
+  const isLessonRunning = Boolean(
+    lessonLiveJob && (lessonLiveJob.status === 'RUNNING' || lessonLiveJob.status === 'PENDING'),
+  );
 
   useEffect(() => {
     setUserPickedTab(false);
@@ -276,20 +303,47 @@ export function StudioView({
               <Button size="sm" icon={<FolderOpen size={14} />} onClick={() => void openFolder()}>
                 打开目录
               </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Play size={14} />}
-                onClick={() => void runAction('run_all', false)}
-              >
-                {execMode === 'auto' ? '全自动出片' : '运行 / 下一步'}
-              </Button>
+              {isLessonRunning && lessonLiveJob ? (
+                <>
+                  <Button size="sm" loading disabled>
+                    生产中…
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    icon={<Square size={12} />}
+                    onClick={() => onCancelJob(lessonLiveJob.job_id)}
+                  >
+                    取消
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Play size={14} />}
+                  onClick={() => void runAction('run_all', false)}
+                >
+                  {execMode === 'auto' ? '全自动出片' : '运行 / 下一步'}
+                </Button>
+              )}
             </>
           )
         }
       />
 
       <main className="content-scroll">
+        {isLessonRunning && lessonLiveJob && (
+          <Card style={{ marginBottom: 16, borderColor: 'var(--accent-blue)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Loader2 size={16} className="spin" color="#2563EB" />
+              <strong>{lessonLiveJob.title}</strong>
+              <span className="mono card-sub" style={{ flex: 1 }}>
+                {lessonLiveJob.logs[lessonLiveJob.logs.length - 1] || '正在执行…'}
+              </span>
+            </div>
+          </Card>
+        )}
         {!effectivePid || !effectiveLid ? (
           <Card>
             当前项目暂无可用课时，请先在「课程项目」导入资料并完成 Stage 1 课程大纲规划。

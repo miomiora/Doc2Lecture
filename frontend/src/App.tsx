@@ -90,6 +90,8 @@ function AppShell() {
           setActiveJob(finished);
           if (finished.status === 'FAILED') {
             toast(finished.error || '后台任务执行失败', 'error');
+          } else if (finished.status === 'CANCELLED') {
+            toast('任务已取消（已完成步骤的缓存已保留）', 'amber');
           } else if (finished.status === 'PAUSED_FOR_REVIEW') {
             toast(
               (finished.result?.message as string) || '当前阶段已完成，暂停等待审核放行',
@@ -106,6 +108,21 @@ function AppShell() {
     [refreshProjects, toast],
   );
 
+  const cancelJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const res = await apiRequest<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+        });
+        setActiveJob(res);
+        toast('正在取消任务，已完成步骤的缓存将被保留…', 'amber');
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [toast],
+  );
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -118,7 +135,11 @@ function AppShell() {
       />
 
       <div className="main-column">
-        <JobBanner job={activeJob} onDismiss={() => setActiveJob(null)} />
+        <JobBanner
+          job={activeJob}
+          onDismiss={() => setActiveJob(null)}
+          onCancel={(jid) => void cancelJob(jid)}
+        />
 
         {currentView === 'projects' && (
           <ProjectsView
@@ -135,10 +156,12 @@ function AppShell() {
           <CurriculumView
             projectId={currentProjectId}
             projects={projects}
+            activeGlobalJob={activeJob}
             onSelectProject={(pid) => setCurrentProjectId(pid)}
             onProjectDetailLoaded={handleProjectDetailLoaded}
             onNavigate={navigate}
             onTrackJob={trackJob}
+            onCancelJob={(jid) => void cancelJob(jid)}
           />
         )}
 
@@ -147,12 +170,14 @@ function AppShell() {
             projectId={currentProjectId}
             lessonId={currentLessonId}
             projects={projects}
+            activeGlobalJob={activeJob}
             onSelectTarget={(pid, lid) => {
               setCurrentProjectId(pid);
               setCurrentLessonId(lid);
             }}
             onProjectDetailLoaded={handleProjectDetailLoaded}
             onTrackJob={trackJob}
+            onCancelJob={(jid) => void cancelJob(jid)}
           />
         )}
 

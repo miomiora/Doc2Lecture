@@ -477,7 +477,9 @@ export function ProjectsView({
                     }}
                   >
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{p.course_title}</div>
-                    {isAllDone ? (
+                    {p.active_job && (p.active_job.status === 'RUNNING' || p.active_job.status === 'PENDING') ? (
+                      <Badge tone="blue">⏳ Stage 1 运行中</Badge>
+                    ) : isAllDone ? (
                       <Badge tone="green">✓ 全部 {p.lesson_count} 课已出片</Badge>
                     ) : p.lesson_count > 0 && !p.curriculum_approved ? (
                       <Badge tone="amber">待人工审批大纲</Badge>
