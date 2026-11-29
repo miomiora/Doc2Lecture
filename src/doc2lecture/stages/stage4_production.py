@@ -7,7 +7,7 @@ import json
 import math
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
 from doc2lecture.config import AppConfig, get_repo_root
@@ -507,7 +507,15 @@ async def run_stage4_production(
     llm: LLMGatewayProtocol,
     media: MediaServiceGateway,
     force: bool = False,
+    on_progress: Callable[[str, int | None], None] | None = None,
 ) -> ProductionManifest:
+    def _emit(msg: str, pct: int | None = None) -> None:
+        if on_progress:
+            try:
+                on_progress(msg, pct)
+            except Exception:
+                pass
+
     lesson_dir = project_dir / "lessons" / lesson_id
     s2_dir = lesson_dir / "stage2_script"
     s3_dir = lesson_dir / "stage3_audio_storyboard"
@@ -546,12 +554,17 @@ async def run_stage4_production(
 
     scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
     sem = asyncio.Semaphore(max(1, config.pipeline.asset_concurrency))
+    total_assets = max(1, len(asset_manifest.assets))
+    done_assets = 0
+    _emit(f"[D1] 开始并发渲染 {len(asset_manifest.assets)} 项视觉资产（并发数 {max(1, config.pipeline.asset_concurrency)}）...", 8)
 
     async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
+        nonlocal done_assets
         sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
         cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
         async with sem:
-            return await _produce_single_asset(
+            _emit(f"[D1] 正在生成并渲染 {a.asset_id} ({a.asset_type}) · {a.title[:28]}...")
+            res = await _produce_single_asset(
                 lesson_id=lesson_id,
                 asset=a,
                 scene=sc,
@@ -566,6 +579,13 @@ async def run_stage4_production(
                 force=force,
                 enable_vision_qa=config.pipeline.enable_vision_qa,
             )
+            done_assets += 1
+            pct = 10 + int((done_assets / total_assets) * 66)
+            _emit(
+                f"[D1] ({done_assets}/{total_assets}) {a.asset_id} ({a.asset_type}) -> {res.render_status}",
+                pct,
+            )
+            return res
 
     produced_list: list[ProducedAsset] = list(
         await asyncio.gather(*[_bounded_produce(a) for a in asset_manifest.assets])
@@ -612,6 +632,7 @@ async def run_stage4_production(
     (delivery_dir / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
 
     # Compose MP4 directly via local FFmpeg
+    _emit("[D2] 全部镜头资产渲染完毕，正在调用本地 FFmpeg 合成 1080p MP4 与开源字体字幕...", 80)
     delivered_mp4, _ = await media.compose_video(
         lesson_id=lesson_id,
         timeline=timeline,
@@ -620,6 +641,7 @@ async def run_stage4_production(
     )
 
     # Validate & extract keyframes via 8022
+    _emit("[D3] MP4 合成完成，正在执行音画同步质检与关键帧抽帧...", 92)
     qa_report, frames_manifest = await media.validate_and_extract_frames(
         lesson_id=lesson_id,
         timeline=timeline,

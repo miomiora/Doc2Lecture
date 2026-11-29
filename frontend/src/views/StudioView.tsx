@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Loader2, Pause, Play, Square, Zap } from 'lucide-react';
+import { FolderOpen, Pause, Play, Square, Zap } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
   Button,
@@ -19,6 +19,7 @@ import type {
   ProjectSummary,
   StoryboardMode,
 } from '../types';
+import { LessonLiveProgressCard } from './studio/LessonLiveProgressCard';
 import { Stage2ScriptPanel } from './studio/Stage2ScriptPanel';
 import { Stage3AudioStoryboardPanel } from './studio/Stage3AudioStoryboardPanel';
 import { Stage4ProductionPanel } from './studio/Stage4ProductionPanel';
@@ -51,76 +52,98 @@ export function StudioView({
   const [activeTab, setActiveTab] = useState<StudioStageTab>('stage2');
   const [userPickedTab, setUserPickedTab] = useState(false);
   const attachedJobIdRef = useRef<string | null>(null);
+  const inFlightRef = useRef(false);
   const activeGlobalJobIdRef = useRef<string | null>(activeGlobalJob?.job_id || null);
   activeGlobalJobIdRef.current = activeGlobalJob?.job_id || null;
+  const userPickedTabRef = useRef(false);
+  userPickedTabRef.current = userPickedTab;
 
   // Resolve default project/lesson if not explicitly picked
   const effectivePid = projectId || projects[0]?.project_id || null;
   const matchedProj = projects.find((p) => p.project_id === effectivePid);
   const effectiveLid = lessonId || matchedProj?.lessons[0]?.lesson_id || null;
 
-  const loadLesson = useCallback(async () => {
-    if (!effectivePid || !effectiveLid) {
-      setDetail(null);
-      return;
-    }
-    setLoading(true);
-    try {
-      const [projDetail, lessonDetail] = await Promise.all([
-        apiRequest<ProjectDetail>(`/api/projects/${encodeURIComponent(effectivePid)}`),
-        apiRequest<LessonDetail>(
-          `/api/projects/${encodeURIComponent(effectivePid)}/lessons/${encodeURIComponent(effectiveLid)}`,
-        ),
-      ]);
-      onProjectDetailLoaded(projDetail);
-      setDetail(lessonDetail);
-
-      const aj = lessonDetail.active_job;
-      if (
-        aj &&
-        (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
-        attachedJobIdRef.current !== aj.job_id &&
-        activeGlobalJobIdRef.current !== aj.job_id
-      ) {
-        attachedJobIdRef.current = aj.job_id;
-        onTrackJob(aj, () => {
-          setUserPickedTab(false);
-          void loadLesson();
-        });
+  const loadLesson = useCallback(
+    async (silent = false) => {
+      if (!effectivePid || !effectiveLid) {
+        setDetail(null);
+        return;
       }
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (!silent) setLoading(true);
+      try {
+        const [projDetail, lessonDetail] = await Promise.all([
+          apiRequest<ProjectDetail>(`/api/projects/${encodeURIComponent(effectivePid)}`),
+          apiRequest<LessonDetail>(
+            `/api/projects/${encodeURIComponent(effectivePid)}/lessons/${encodeURIComponent(effectiveLid)}`,
+          ),
+        ]);
+        onProjectDetailLoaded(projDetail);
+        setDetail(lessonDetail);
 
-      if (!userPickedTab) {
-        const f = lessonDetail.stage_flags;
-        if (f.stage4_done) setActiveTab('stage4');
-        else if (f.stage3_done && !f.stage3_approved) setActiveTab('stage3a');
-        else if (f.stage2_done && !f.stage2_approved) setActiveTab('stage2');
-        else if (f.stage3_done) setActiveTab('stage4');
-        else if (f.stage2_done) setActiveTab('stage3a');
-        else setActiveTab('stage2');
+        const aj = lessonDetail.active_job;
+        if (
+          aj &&
+          (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
+          attachedJobIdRef.current !== aj.job_id &&
+          activeGlobalJobIdRef.current !== aj.job_id
+        ) {
+          attachedJobIdRef.current = aj.job_id;
+          onTrackJob(aj, () => {
+            setUserPickedTab(false);
+            void loadLesson(true);
+          });
+        }
+
+        if (!userPickedTabRef.current) {
+          const f = lessonDetail.stage_flags;
+          if (f.stage4_done) setActiveTab('stage4');
+          else if (f.stage3_done && !f.stage3_approved) setActiveTab('stage3a');
+          else if (f.stage2_done && !f.stage2_approved) setActiveTab('stage2');
+          else if (f.stage3_done) setActiveTab('stage4');
+          else if (f.stage2_done) setActiveTab('stage3a');
+          else setActiveTab('stage2');
+        }
+      } catch (err) {
+        if (!silent) toast(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        inFlightRef.current = false;
+        if (!silent) setLoading(false);
       }
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [effectivePid, effectiveLid, onProjectDetailLoaded, onTrackJob, toast, userPickedTab]);
+    },
+    [effectivePid, effectiveLid, onProjectDetailLoaded, onTrackJob, toast],
+  );
 
   const lessonScopeKey = effectivePid && effectiveLid ? `lesson:${effectivePid}:${effectiveLid}` : '';
   const lessonLiveJob =
     (activeGlobalJob && activeGlobalJob.scope_key === lessonScopeKey ? activeGlobalJob : null) ||
     detail?.active_job ||
+    detail?.latest_job ||
     null;
   const isLessonRunning = Boolean(
     lessonLiveJob && (lessonLiveJob.status === 'RUNNING' || lessonLiveJob.status === 'PENDING'),
   );
 
   useEffect(() => {
+    attachedJobIdRef.current = null;
     setUserPickedTab(false);
     if (effectivePid && effectiveLid && (effectivePid !== projectId || effectiveLid !== lessonId)) {
       onSelectTarget(effectivePid, effectiveLid);
     }
-    void loadLesson();
+    void loadLesson(false);
   }, [effectivePid, effectiveLid]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Gentle 4-second background polling ONLY while a lesson job is running so intermediate WAVs/assets update live
+  useEffect(() => {
+    if (!isLessonRunning || !effectivePid || !effectiveLid) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadLesson(true);
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [isLessonRunning, effectivePid, effectiveLid, loadLesson]);
 
   async function updateMode(patch: {
     execution_mode?: ExecutionMode;
@@ -157,11 +180,13 @@ export function StudioView({
           }),
         },
       );
+      attachedJobIdRef.current = job.job_id;
       toast(`任务已启动：${job.title}`, 'info');
       onTrackJob(job, () => {
         setUserPickedTab(false);
-        void loadLesson();
+        void loadLesson(true);
       });
+      void loadLesson(true);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -336,17 +361,6 @@ export function StudioView({
       />
 
       <main className="content-scroll">
-        {isLessonRunning && lessonLiveJob && (
-          <Card style={{ marginBottom: 16, borderColor: 'var(--accent-blue)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <Loader2 size={16} className="spin" color="#2563EB" />
-              <strong>{lessonLiveJob.title}</strong>
-              <span className="mono card-sub" style={{ flex: 1 }}>
-                {lessonLiveJob.logs[lessonLiveJob.logs.length - 1] || '正在执行…'}
-              </span>
-            </div>
-          </Card>
-        )}
         {!effectivePid || !effectiveLid ? (
           <Card>
             当前项目暂无可用课时，请先在「课程项目」导入资料并完成 Stage 1 课程大纲规划。
@@ -364,10 +378,17 @@ export function StudioView({
               }}
             />
 
+            <LessonLiveProgressCard
+              detail={detail}
+              liveJob={lessonLiveJob}
+              onCancelJob={onCancelJob}
+            />
+
             {activeTab === 'stage2' && (
               <Stage2ScriptPanel
                 detail={detail}
-                onReload={loadLesson}
+                isRunning={isLessonRunning}
+                onReload={() => loadLesson(true)}
                 onRunAction={(act, force) => runAction(act, force)}
                 onTrackJob={onTrackJob}
               />
@@ -377,7 +398,8 @@ export function StudioView({
               <Stage3AudioStoryboardPanel
                 detail={detail}
                 focusTab={activeTab}
-                onReload={loadLesson}
+                isRunning={isLessonRunning}
+                onReload={() => loadLesson(true)}
                 onRunAction={(act, force) => runAction(act, force)}
                 onTrackJob={onTrackJob}
               />
@@ -386,7 +408,8 @@ export function StudioView({
             {activeTab === 'stage4' && (
               <Stage4ProductionPanel
                 detail={detail}
-                onReload={loadLesson}
+                isRunning={isLessonRunning}
+                onReload={() => loadLesson(true)}
                 onRunAction={(act, force) => runAction(act, force)}
                 onTrackJob={onTrackJob}
               />

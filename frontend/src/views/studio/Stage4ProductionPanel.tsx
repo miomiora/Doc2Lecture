@@ -16,6 +16,7 @@ type SpeedRate = '1.0' | '1.25' | '1.5';
 
 export interface Stage4ProductionPanelProps {
   detail: LessonDetail;
+  isRunning?: boolean;
   onReload: () => Promise<void>;
   onRunAction: (action: 'run_stage4', force?: boolean) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
@@ -23,6 +24,7 @@ export interface Stage4ProductionPanelProps {
 
 export function Stage4ProductionPanel({
   detail,
+  isRunning = false,
   onReload,
   onRunAction,
   onTrackJob,
@@ -67,6 +69,7 @@ export function Stage4ProductionPanel({
   }, [speed, detail.stage4.video_url]);
 
   if (!detail.stage4.video_url && producedAssets.length === 0) {
+    if (isRunning) return null;
     return (
       <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
         <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>

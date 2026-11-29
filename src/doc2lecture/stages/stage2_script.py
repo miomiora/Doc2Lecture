@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Callable
 
 from doc2lecture.compilers.material_builder import (
     build_material_pack,
@@ -75,7 +76,15 @@ async def run_stage2_script(
     config: AppConfig,
     llm: LLMGatewayProtocol,
     force: bool = False,
+    on_progress: Callable[[str, int | None], None] | None = None,
 ) -> tuple[LessonSpec, LessonScript, AuditReport]:
+    def _emit(msg: str, pct: int | None = None) -> None:
+        if on_progress:
+            try:
+                on_progress(msg, pct)
+            except Exception:
+                pass
+
     proj_status = ProjectStatus.load(project_dir)
     if not proj_status.curriculum_approved:
         raise RuntimeError(
@@ -112,7 +121,9 @@ async def run_stage2_script(
     if not force and b1_step and b1_step.can_skip(b1_hash):
         spec = LessonSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
         material = MaterialPack.model_validate_json(mat_path.read_text(encoding="utf-8"))
+        _emit(f"[B1] 命中教学资料包缓存（{len(material.target_knowledge)} 个知识点 / {len(material.source_page_excerpts)} 页原文）", 15)
     else:
+        _emit("[B1] 正在拼装本课知识点与原书页原文资料包...", 10)
         rec_b1 = mark_step_running(l_status.steps, "B1_material_pack", [plan_path, master_path, parsed_path], b1_hash)
         l_status.current_stage = "stage2_material"
         l_status.save(lesson_dir)
@@ -136,6 +147,7 @@ async def run_stage2_script(
         mat_path.write_text(material.model_dump_json(indent=2), encoding="utf-8")
         mark_step_finished(rec_b1, TaskStatus.SUCCESS, [spec_path, rel_kp_path, mat_path])
         l_status.save(lesson_dir)
+        _emit(f"[B1] 资料包拼装完成（{len(material.target_knowledge)} 个目标知识点，{len(material.source_page_excerpts)} 页原书摘录）", 20)
 
     # -------------------------------------------------------------------------
     # B2 + B3 + B4 + B5: Script Generation + Dual Parallel Audit + Surgical Revision Loop
@@ -146,11 +158,13 @@ async def run_stage2_script(
     if not force and b2_step and b2_step.can_skip(b2_hash):
         script = LessonScript.model_validate_json(final_json_path.read_text(encoding="utf-8"))
         audit = AuditReport.model_validate_json(latest_audit_path.read_text(encoding="utf-8"))
+        _emit(f"[B2] 命中讲稿与双审缓存（v{script.version}，共 {len(script.paragraphs)} 段）", 100)
         return spec, script, audit
 
     rec_b2 = mark_step_running(l_status.steps, "B2_script_and_audit", [spec_path, mat_path], b2_hash)
     l_status.current_stage = "stage2_writing"
     l_status.save(lesson_dir)
+    _emit(f"[B2] 正在调用讲稿专家撰写《{spec.lesson_title}》口播逐字稿初稿...", 30)
 
     write_prompt = (
         f"当前课程规格（lesson_spec）：\n{spec.model_dump_json(indent=2)}\n\n"
@@ -200,6 +214,10 @@ async def run_stage2_script(
             continue
 
         # Parallel Technical Audit || Pedagogical Review (B3)
+        _emit(
+            f"[B3] 第 {round_idx}/{max_rounds} 轮：正在并行执行技术审核与教学评审（v{script.version}，共 {len(script.paragraphs)} 段）...",
+            min(85, 50 + round_idx * 12),
+        )
         audit_input = (
             f"课程规格（lesson_spec）：\n{spec.model_dump_json(indent=2)}\n\n"
             f"教学资料包（material_pack）：\n{material.model_dump_json(indent=2)}\n\n"
@@ -225,6 +243,7 @@ async def run_stage2_script(
         last_audit = merged_audit
 
         if merged_audit.is_passed:
+            _emit(f"[B3] 讲稿 v{script.version} 通过技术与教学双审！", 98)
             final_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
             final_md_path.write_text(script.to_markdown(), encoding="utf-8")
             latest_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")

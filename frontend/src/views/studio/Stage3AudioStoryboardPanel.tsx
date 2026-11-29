@@ -21,6 +21,7 @@ import type {
 export interface Stage3AudioStoryboardPanelProps {
   detail: LessonDetail;
   focusTab: 'stage3a' | 'stage3b';
+  isRunning?: boolean;
   onReload: () => Promise<void>;
   onRunAction: (action: 'run_stage3' | 'approve_and_next', force?: boolean) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
@@ -29,6 +30,7 @@ export interface Stage3AudioStoryboardPanelProps {
 export function Stage3AudioStoryboardPanel({
   detail,
   focusTab,
+  isRunning = false,
   onReload,
   onRunAction,
   onTrackJob,
@@ -60,6 +62,7 @@ export function Stage3AudioStoryboardPanel({
   const hasStage3 = Boolean(audioParas.length || draftSb);
 
   if (!hasStage3) {
+    if (isRunning) return null;
     return (
       <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
         <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>

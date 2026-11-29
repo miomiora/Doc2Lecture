@@ -74,6 +74,7 @@ export interface ProjectSummary {
   core_coverage?: number | null;
   lessons: ProjectLessonSummary[];
   active_job?: JobRecord | null;
+  latest_job?: JobRecord | null;
 }
 
 export interface CurriculumLesson {
@@ -338,6 +339,41 @@ export interface TimelineSceneSegment {
   duration_ms: number;
 }
 
+export interface LessonLiveArtifacts {
+  steps?: Record<string, StepRecordSummary>;
+  stage2?: {
+    has_spec: boolean;
+    has_material: boolean;
+    draft_versions: string[];
+    has_final: boolean;
+    has_audit: boolean;
+  };
+  stage3?: {
+    total_paragraphs: number;
+    raw_wav_pids: string[];
+    norm_wav_pids: string[];
+    alignment_pids: string[];
+    has_narration: boolean;
+    has_audio_manifest: boolean;
+    has_verify: boolean;
+    has_storyboard: boolean;
+    has_timeline: boolean;
+  };
+  stage4?: {
+    total_assets: number;
+    rendered_assets: number;
+    assets: Array<{
+      asset_id: string;
+      asset_type: AssetType;
+      title: string;
+      has_source: boolean;
+      is_rendered: boolean;
+    }>;
+    has_mp4: boolean;
+    has_qa: boolean;
+  };
+}
+
 export interface LessonDetail {
   project_id: string;
   lesson_id: string;
@@ -359,6 +395,7 @@ export interface LessonDetail {
     stage3_approved: boolean;
     stage4_done: boolean;
   };
+  live_artifacts?: LessonLiveArtifacts;
   stage2: {
     lesson_spec: Record<string, unknown> | null;
     script_final: LessonScript | null;
@@ -398,6 +435,7 @@ export interface LessonDetail {
     srt_text: string;
   };
   active_job?: JobRecord | null;
+  latest_job?: JobRecord | null;
 }
 
 export interface ThemePreset {

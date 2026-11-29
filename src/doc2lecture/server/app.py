@@ -1271,6 +1271,46 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         has_s3 = (s3 / "storyboard.json").exists() and narration_file.exists()
         has_s4 = video_file.exists()
 
+        # Scan real-time intermediate artifacts on disk so running stages show live sub-step & file progress
+        script_final_raw = _read_json_if_exists(s2 / "script_final.json")
+        total_script_paras = len((script_final_raw or {}).get("paragraphs") or [])
+        raw_wav_dir = s3 / "audio_work" / "raw"
+        norm_wav_dir = s3 / "audio_work" / "norm"
+        align_dir = s3 / "alignment"
+        raw_wav_pids = sorted(p.stem for p in raw_wav_dir.glob("P-*.wav")) if raw_wav_dir.exists() else []
+        norm_wav_pids = sorted(p.stem for p in norm_wav_dir.glob("P-*.wav")) if norm_wav_dir.exists() else []
+        align_pids = (
+            sorted(p.name.replace("_alignment.json", "") for p in align_dir.glob("*_alignment.json"))
+            if align_dir.exists()
+            else []
+        )
+
+        asset_manifest_raw = _read_json_if_exists(s3 / "asset_manifest.json")
+        s4_assets_dir = s4 / "assets"
+        s4_asset_progress: list[dict[str, Any]] = []
+        for a in (asset_manifest_raw or {}).get("assets") or []:
+            aid = str(a.get("asset_id", ""))
+            atype = str(a.get("asset_type", "svg"))
+            ext_map = {"svg": ".svg", "html_anim": ".html", "remotion_motion": ".tsx"}
+            has_src = (s4_assets_dir / f"{aid}{ext_map.get(atype, '.svg')}").exists()
+            is_rendered = (
+                (s4_assets_dir / f"{aid}.png").exists()
+                or (s4_assets_dir / f"{aid}.mp4").exists()
+                or ((s4_assets_dir / f"{aid}_frames").is_dir() and any((s4_assets_dir / f"{aid}_frames").glob("*.png")))
+            )
+            s4_asset_progress.append(
+                {
+                    "asset_id": aid,
+                    "asset_type": atype,
+                    "title": a.get("title", aid),
+                    "has_source": has_src,
+                    "is_rendered": is_rendered,
+                }
+            )
+
+        draft_versions = sorted(p.name for p in s2.glob("script_draft_v*.json")) if s2.exists() else []
+        latest_lesson_job = jobs.latest_job_for(f"lesson:{project_id}:{lesson_id}")
+
         return {
             "project_id": project_id,
             "lesson_id": lesson_id,
@@ -1283,16 +1323,44 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 "stage3_approved": "stage3" in l_status.approved_stages,
                 "stage4_done": has_s4,
             },
+            "live_artifacts": {
+                "steps": {k: v.model_dump() for k, v in l_status.steps.items()},
+                "stage2": {
+                    "has_spec": (s2 / "lesson_spec.json").exists(),
+                    "has_material": (s2 / "material_pack.json").exists(),
+                    "draft_versions": draft_versions,
+                    "has_final": has_s2,
+                    "has_audit": (s2 / "script_audit_final.json").exists(),
+                },
+                "stage3": {
+                    "total_paragraphs": total_script_paras,
+                    "raw_wav_pids": raw_wav_pids,
+                    "norm_wav_pids": norm_wav_pids,
+                    "alignment_pids": align_pids,
+                    "has_narration": narration_file.exists(),
+                    "has_audio_manifest": (s3 / "audio_manifest.json").exists(),
+                    "has_verify": (s3 / "transcript_verify.json").exists(),
+                    "has_storyboard": (s3 / "storyboard.json").exists(),
+                    "has_timeline": (s3 / "timeline.json").exists(),
+                },
+                "stage4": {
+                    "total_assets": len(s4_asset_progress),
+                    "rendered_assets": sum(1 for x in s4_asset_progress if x["is_rendered"]),
+                    "assets": s4_asset_progress,
+                    "has_mp4": has_s4,
+                    "has_qa": (delivery / "media_qa_report.json").exists(),
+                },
+            },
             "stage2": {
                 "lesson_spec": _read_json_if_exists(s2 / "lesson_spec.json"),
-                "script_final": _read_json_if_exists(s2 / "script_final.json"),
+                "script_final": script_final_raw,
                 "script_audit": _read_json_if_exists(s2 / "script_audit_final.json"),
             },
             "stage3": {
                 "audio_manifest": audio_manifest,
                 "transcript_verify": _read_json_if_exists(s3 / "transcript_verify.json"),
                 "storyboard": _read_json_if_exists(s3 / "storyboard.json"),
-                "asset_manifest": _read_json_if_exists(s3 / "asset_manifest.json"),
+                "asset_manifest": asset_manifest_raw,
                 "timeline": _read_json_if_exists(s3 / "timeline.json"),
                 "timeline_validation": _read_json_if_exists(s3 / "timeline_validation.json"),
                 "narration_url": f"/api/projects/{project_id}/lessons/{lesson_id}/media/narration" if narration_file.exists() else None,
@@ -1310,6 +1378,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 if jobs.active_job_for(f"lesson:{project_id}:{lesson_id}")
                 else None
             ),
+            "latest_job": latest_lesson_job.to_dict() if latest_lesson_job else None,
         }
 
     @app.post("/api/projects/{project_id}/lessons/{lesson_id}/mode")
@@ -1377,12 +1446,19 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
 
                 async def _do_s2(force_flag: bool) -> None:
-                    job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2", progress=25)
-                    await run_stage2_script(pdir, lesson_id, cfg, llm, force=force_flag)
-                    job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if exec_mode == "semi_auto" else 40)
+                    job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2", progress=10)
+                    await run_stage2_script(
+                        pdir,
+                        lesson_id,
+                        cfg,
+                        llm,
+                        force=force_flag,
+                        on_progress=lambda msg, pct=None: job.log(msg, stage="stage2", progress=pct),
+                    )
+                    job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if exec_mode == "semi_auto" else 35)
 
                 async def _do_s3(force_flag: bool) -> None:
-                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3", progress=55)
+                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3", progress=10)
                     await run_stage3_audio_and_storyboard(
                         pdir,
                         lesson_id,
@@ -1392,12 +1468,21 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         mode_override=sb_mode,
                         accept_audio_review=req.accept_audio_review,
                         force=force_flag,
+                        on_progress=lambda msg, pct=None: job.log(msg, stage="stage3", progress=pct),
                     )
                     job.log("✓ Stage 3 配音对齐与分镜时间轴已完成", stage="stage3", progress=100 if exec_mode == "semi_auto" else 70)
 
                 async def _do_s4(force_flag: bool) -> None:
-                    job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4", progress=80)
-                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=force_flag)
+                    job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4", progress=5)
+                    await run_stage4_production(
+                        pdir,
+                        lesson_id,
+                        cfg,
+                        llm,
+                        media,
+                        force=force_flag,
+                        on_progress=lambda msg, pct=None: job.log(msg, stage="stage4", progress=pct),
+                    )
                     job.log("✓ Stage 4 成片合成与质检完成！", stage="stage4", progress=100)
 
                 if req.action == "run_stage2":

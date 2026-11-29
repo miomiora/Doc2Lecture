@@ -6,7 +6,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
@@ -504,7 +504,15 @@ async def run_stage3_audio_and_storyboard(
     mode_override: str | None = None,
     accept_audio_review: bool = False,
     force: bool = False,
+    on_progress: Callable[[str, int | None], None] | None = None,
 ) -> tuple[AudioManifest, Storyboard, AssetManifest, Timeline, TimelineValidationReport]:
+    def _emit(msg: str, pct: int | None = None) -> None:
+        if on_progress:
+            try:
+                on_progress(msg, pct)
+            except Exception:
+                pass
+
     lesson_dir = project_dir / "lessons" / lesson_id
     s2_dir = lesson_dir / "stage2_script"
     s3_dir = lesson_dir / "stage3_audio_storyboard"
@@ -542,7 +550,12 @@ async def run_stage3_audio_and_storyboard(
             ap = s3_dir / "alignment" / f"{p.paragraph_id}_alignment.json"
             if ap.exists():
                 alignments[p.paragraph_id] = ParagraphAlignment.model_validate_json(ap.read_text(encoding="utf-8"))
+        _emit(f"[C1] 命中配音与词级对齐缓存（共 {len(audio_manifest.paragraphs)} 段，总长 {audio_manifest.total_duration_ms / 1000:.1f}s）", 55)
     else:
+        _emit(
+            f"[C1] 正在调用本地 GPU Qwen3-TTS 逐段合成配音（共 {len(script.paragraphs)} 段，音色 {config.tts.voice_id}）→ 响度合并 → 词级强制对齐 → ASR 校核...",
+            15,
+        )
         rec_c1 = mark_step_running(l_status.steps, "C1_audio_pipeline", [script_path], c1_hash)
         l_status.current_stage = "stage3_audio"
         l_status.save(lesson_dir)
@@ -554,6 +567,10 @@ async def run_stage3_audio_and_storyboard(
             gap_ms=config.tts.gap_ms,
             reuse_raw=config.tts.reuse_raw,
             archive_dir=s3_dir,
+        )
+        _emit(
+            f"[C1] 本地配音、词级对齐与 ASR 校核完成（真实总长 {audio_manifest.total_duration_ms / 1000:.1f}s，已自动释放显存）",
+            58,
         )
 
         # Enforce hard audio gates from toolchain rules
@@ -617,6 +634,7 @@ async def run_stage3_audio_and_storyboard(
     )
     l_status.current_stage = "stage3_storyboard"
     l_status.save(lesson_dir)
+    _emit(f"[C2] 正在基于真实语速节拍设计 {mode.upper()} 视觉分镜与资产规格...", 68)
 
     strategy = get_storyboard_strategy(mode)
     storyboard, manifest = await strategy.generate(
@@ -636,6 +654,7 @@ async def run_stage3_audio_and_storyboard(
         l_status.save(lesson_dir)
         raise GateError("C2_storyboard_gate", sb_errs)
 
+    _emit(f"[C3] 分镜设计完成（共 {len(storyboard.scenes)} 镜 / {len(manifest.assets)} 项资产），正在编译零漂移时间轴与 SRT 字幕...", 88)
     narration_by_pid = {p.paragraph_id: p.narration for p in script.paragraphs}
     timeline, _, srt_text, tl_val = compile_timeline_and_srt(
         storyboard=storyboard,

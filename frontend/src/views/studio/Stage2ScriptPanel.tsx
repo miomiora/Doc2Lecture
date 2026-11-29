@@ -6,6 +6,7 @@ import type { JobRecord, LessonDetail, LessonScript, ScriptParagraph } from '../
 
 export interface Stage2ScriptPanelProps {
   detail: LessonDetail;
+  isRunning?: boolean;
   onReload: () => Promise<void>;
   onRunAction: (action: 'run_stage2' | 'approve_and_next', force?: boolean) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
@@ -13,6 +14,7 @@ export interface Stage2ScriptPanelProps {
 
 export function Stage2ScriptPanel({
   detail,
+  isRunning = false,
   onReload,
   onRunAction,
   onTrackJob,
@@ -36,6 +38,7 @@ export function Stage2ScriptPanel({
   }, [detail.stage2.script_final]);
 
   if (!draftScript) {
+    if (isRunning) return null;
     return (
       <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
         <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>
