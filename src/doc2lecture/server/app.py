@@ -1334,6 +1334,29 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         req: RunLessonActionRequest,
     ) -> dict[str, Any]:
         pdir, ldir = _lesson_dir(project_id, lesson_id)
+
+        # In Web UI, explicitly clicking Run on a single lesson implicitly approves that single lesson
+        # so the user can test-produce one lesson (e.g. L043) without approving all 100+ lessons first.
+        plan_path = pdir / "stage1_curriculum" / "curriculum_plan.json"
+        if not plan_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成 Stage 1 课程大纲，请先完成 Stage 1 规划。")
+        plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        if not plan.get_lesson(lesson_id):
+            raise HTTPException(status_code=404, detail=f"课程大纲中未找到课时 {lesson_id}。")
+
+        p_status = ProjectStatus.load(pdir)
+        auto_approved_msg = ""
+        if not p_status.curriculum_approved:
+            p_status.curriculum_approved = True
+            p_status.approved_lessons = [lesson_id]
+            p_status.current_stage = "curriculum_approved"
+            p_status.save(pdir)
+            auto_approved_msg = f"已自动放行单课 {lesson_id} 进行试产"
+        elif p_status.approved_lessons and lesson_id not in p_status.approved_lessons:
+            p_status.approved_lessons.append(lesson_id)
+            p_status.save(pdir)
+            auto_approved_msg = f"已将 {lesson_id} 加入已放行课时列表"
+
         ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
         if req.execution_mode:
             ls.execution_mode = req.execution_mode
@@ -1345,6 +1368,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         sb_mode = ls.storyboard_mode
 
         async def _worker(job: JobRecord) -> dict[str, Any]:
+            if auto_approved_msg:
+                job.log(auto_approved_msg, stage="stage2", progress=5)
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
             media = LocalMediaRuntime(cfg.media_services)
@@ -1352,11 +1377,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
 
                 async def _do_s2(force_flag: bool) -> None:
-                    job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2")
+                    job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2", progress=25)
                     await run_stage2_script(pdir, lesson_id, cfg, llm, force=force_flag)
+                    job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if exec_mode == "semi_auto" else 40)
 
                 async def _do_s3(force_flag: bool) -> None:
-                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3")
+                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3", progress=55)
                     await run_stage3_audio_and_storyboard(
                         pdir,
                         lesson_id,
@@ -1367,10 +1393,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         accept_audio_review=req.accept_audio_review,
                         force=force_flag,
                     )
+                    job.log("✓ Stage 3 配音对齐与分镜时间轴已完成", stage="stage3", progress=100 if exec_mode == "semi_auto" else 70)
 
                 async def _do_s4(force_flag: bool) -> None:
-                    job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4")
+                    job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4", progress=80)
                     await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=force_flag)
+                    job.log("✓ Stage 4 成片合成与质检完成！", stage="stage4", progress=100)
 
                 if req.action == "run_stage2":
                     await _do_s2(req.force)
