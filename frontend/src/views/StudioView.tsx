@@ -194,8 +194,10 @@ export function StudioView({
     action: 'run_all' | 'run_stage2' | 'run_stage3' | 'run_stage4' | 'approve_and_next',
     force = false,
     acceptAudioReview = false,
+    opts?: { storyboardModeOverride?: StoryboardMode; forceStoryboard?: boolean },
   ) {
     if (!detail) return;
+    const effSbMode = opts?.storyboardModeOverride || detail.lesson_status.storyboard_mode;
     try {
       const job = await apiRequest<JobRecord>(
         `/api/projects/${encodeURIComponent(detail.project_id)}/lessons/${encodeURIComponent(detail.lesson_id)}/run`,
@@ -204,9 +206,10 @@ export function StudioView({
           body: JSON.stringify({
             action,
             force,
+            force_storyboard: Boolean(opts?.forceStoryboard),
             accept_audio_review: acceptAudioReview,
             execution_mode: detail.lesson_status.execution_mode,
-            storyboard_mode: detail.lesson_status.storyboard_mode,
+            storyboard_mode: effSbMode,
           }),
         },
       );
@@ -242,11 +245,19 @@ export function StudioView({
   const s2EffectivelyDone = Boolean(flags?.stage2_approved || flags?.stage3_done || flags?.stage4_done);
   const s3EffectivelyDone = Boolean(flags?.stage3_approved || flags?.stage4_done);
   const waitingStage3aAudioConfirm = Boolean(flags?.stage3a_done && !flags?.stage3_done);
+  const existingSbMode = detail?.stage3.storyboard?.mode;
+  const sbModeChanged = Boolean(existingSbMode && existingSbMode !== sbMode);
 
   function getPrimaryRunButtonConfig(): {
     label: string;
     onClick: () => void;
   } {
+    if (sbModeChanged) {
+      return {
+        label: `复用配音 → 切 ${sbMode.toUpperCase()} 重出`,
+        onClick: () => void runAction('run_all', false, true),
+      };
+    }
     if (execMode === 'auto') {
       return {
         label: flags?.stage4_done ? '全自动重出片' : '全自动出片',
@@ -568,7 +579,9 @@ export function StudioView({
                 focusTab={activeTab}
                 isRunning={isLessonRunning}
                 onReload={() => loadLesson(true)}
-                onRunAction={(act, force, acceptAudio) => runAction(act, force, acceptAudio)}
+                onRunAction={(act, force, acceptAudio, opts) =>
+                  runAction(act, force, acceptAudio, opts)
+                }
                 onTrackJob={onTrackJob}
               />
             )}
@@ -579,6 +592,9 @@ export function StudioView({
                 isRunning={isLessonRunning}
                 onReload={() => loadLesson(true)}
                 onRunAction={(act, force) => runAction(act, force)}
+                onSwitchStoryboardMode={(targetMode) =>
+                  runAction('run_all', false, true, { storyboardModeOverride: targetMode })
+                }
                 onTrackJob={onTrackJob}
               />
             )}

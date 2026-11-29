@@ -212,6 +212,7 @@ class UpdateLessonModeRequest(BaseModel):
 class RunLessonActionRequest(BaseModel):
     action: Literal["run_all", "run_stage2", "run_stage3", "run_stage4", "approve_and_next"] = "run_all"
     force: bool = False
+    force_storyboard: bool = False
     execution_mode: Literal["auto", "semi_auto"] | None = None
     storyboard_mode: Literal["fast", "pro"] | None = None
     accept_audio_review: bool = False
@@ -1951,6 +1952,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     }
 
                 if req.action == "run_stage3":
+                    if req.force_storyboard:
+                        cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                        c2_step = cur_ls.steps.get("C2_storyboard_and_timeline")
+                        if c2_step:
+                            c2_step.input_hash = ""
+                            cur_ls.save(ldir)
                     s3_completed = await _do_s3(req.force)
                     if not s3_completed:
                         return {
@@ -2041,8 +2048,30 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         }
                 _mark_stage_approved("stage2")
 
-                has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
-                if req.force or not has_s3:
+                sb_file = ldir / "stage3_audio_storyboard" / "storyboard.json"
+                has_s3 = sb_file.exists()
+                existing_sb_mode: str | None = None
+                if has_s3:
+                    try:
+                        existing_sb_mode = str(json.loads(sb_file.read_text(encoding="utf-8")).get("mode", "")).strip() or None
+                    except Exception:
+                        existing_sb_mode = None
+                target_sb_mode = _live_sb_mode()
+                sb_mode_changed = bool(has_s3 and existing_sb_mode and existing_sb_mode != target_sb_mode)
+
+                if req.force or req.force_storyboard or not has_s3 or sb_mode_changed:
+                    if sb_mode_changed and not req.force:
+                        job.log(
+                            f"🔄 检测到分镜模式切换（{existing_sb_mode.upper()} → {target_sb_mode.upper()}）：0 秒复用已有讲稿与配音缓存，仅重跑 {target_sb_mode.upper()} 分镜与视觉渲染！",
+                            stage="stage3",
+                            progress=50,
+                        )
+                    if req.force_storyboard and not req.force:
+                        cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                        c2_step = cur_ls.steps.get("C2_storyboard_and_timeline")
+                        if c2_step:
+                            c2_step.input_hash = ""
+                            cur_ls.save(ldir)
                     s3_completed = await _do_s3(req.force)
                     if not s3_completed:
                         return {
@@ -2055,7 +2084,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         return {
                             "stage": "stage3",
                             "paused_for_review": True,
-                            "message": "半自动步进：Stage 3 配音与分镜已完成，暂停等待审核放行。",
+                            "message": f"半自动步进：{target_sb_mode.upper()} 分镜与时间轴已完成（音频已复用），暂停等待审核放行。",
                         }
                 _mark_stage_approved("stage3")
 

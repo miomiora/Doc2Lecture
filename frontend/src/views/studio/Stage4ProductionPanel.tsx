@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Code2, Play, RefreshCw, Save, Sparkles } from 'lucide-react';
+import { Code2, Play, RefreshCw, Save, Sparkles, Zap } from 'lucide-react';
 import { apiRequest, formatDurationMs } from '../../api/client';
 import {
   Badge,
@@ -10,7 +10,7 @@ import {
   SegmentedControl,
   useToast,
 } from '../../components';
-import type { JobRecord, LessonDetail } from '../../types';
+import type { JobRecord, LessonDetail, StoryboardMode } from '../../types';
 
 type SpeedRate = '1.0' | '1.25' | '1.5';
 
@@ -19,6 +19,7 @@ export interface Stage4ProductionPanelProps {
   isRunning?: boolean;
   onReload: () => Promise<void>;
   onRunAction: (action: 'run_stage4', force?: boolean) => Promise<void>;
+  onSwitchStoryboardMode?: (targetMode: StoryboardMode) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
@@ -27,6 +28,7 @@ export function Stage4ProductionPanel({
   isRunning = false,
   onReload,
   onRunAction,
+  onSwitchStoryboardMode,
   onTrackJob,
 }: Stage4ProductionPanelProps) {
   const { toast } = useToast();
@@ -184,16 +186,36 @@ export function Stage4ProductionPanel({
                   : '点击下方任意分镜缩略图可快速跳转播放位置'
               }
               right={
-                <SegmentedControl<SpeedRate>
-                  ariaLabel="播放倍速"
-                  value={speed}
-                  onChange={setSpeed}
-                  options={[
-                    { value: '1.0', label: '1.0x' },
-                    { value: '1.25', label: '1.25x' },
-                    { value: '1.5', label: '1.5x' },
-                  ]}
-                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {onSwitchStoryboardMode && (
+                    <Button
+                      size="sm"
+                      variant={(manifest?.storyboard_mode || 'fast') === 'fast' ? 'primary' : 'secondary'}
+                      disabled={isRunning}
+                      icon={<Zap size={13} />}
+                      title="0 秒复用已有讲稿与配音，仅重新生成分镜并渲染成片"
+                      onClick={() =>
+                        void onSwitchStoryboardMode(
+                          (manifest?.storyboard_mode || 'fast') === 'fast' ? 'pro' : 'fast',
+                        )
+                      }
+                    >
+                      {(manifest?.storyboard_mode || 'fast') === 'fast'
+                        ? '复用配音 → 升级 Pro 动效重出'
+                        : '复用配音 → 切 Fast 静态重出'}
+                    </Button>
+                  )}
+                  <SegmentedControl<SpeedRate>
+                    ariaLabel="播放倍速"
+                    value={speed}
+                    onChange={setSpeed}
+                    options={[
+                      { value: '1.0', label: '1.0x' },
+                      { value: '1.25', label: '1.25x' },
+                      { value: '1.5', label: '1.5x' },
+                    ]}
+                  />
+                </div>
               }
             />
 

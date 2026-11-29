@@ -27,6 +27,7 @@ export interface Stage3AudioStoryboardPanelProps {
     action: 'run_stage3' | 'approve_and_next' | 'run_all',
     force?: boolean,
     acceptAudioReview?: boolean,
+    opts?: { forceStoryboard?: boolean },
   ) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
@@ -306,10 +307,12 @@ export function Stage3AudioStoryboardPanel({
                 )}
                 <Button
                   size="sm"
+                  disabled={isRunning}
                   icon={<RefreshCw size={13} />}
-                  onClick={() => void onRunAction('run_stage3', true)}
+                  title="0 秒复用当前配音与对齐，仅按当前 Fast/Pro 模式重新生成分镜"
+                  onClick={() => void onRunAction('run_stage3', false, true, { forceStoryboard: true })}
                 >
-                  重跑 Stage 3
+                  仅重跑分镜（复用配音）
                 </Button>
               </>
             }

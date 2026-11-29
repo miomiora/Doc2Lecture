@@ -487,10 +487,15 @@ def test_auto_and_semi_auto_mode_progression_and_live_switching(tmp_path: Path, 
         (s3_dir / "audio_manifest.json").write_text("{}", encoding="utf-8")
         (s3_dir / "narration.wav").write_bytes(b"RIFF")
         accept_audio = bool(kwargs.get("accept_audio_review", False))
+        mode_ov = str(kwargs.get("mode_override") or "fast")
+        force_ov = bool(kwargs.get("force", False))
         calls.append(("stage3", lesson_id, accept_audio))
         if not accept_audio:
             raise GateError("C1_audio_manual_review", ["English term mismatch: Bash"])
-        (s3_dir / "storyboard.json").write_text("{}", encoding="utf-8")
+        (s3_dir / "storyboard.json").write_text(
+            json.dumps({"mode": mode_ov, "force_seen": force_ov}),
+            encoding="utf-8",
+        )
 
     async def fake_stage4(project_dir, lesson_id, cfg, llm, media, **kwargs):
         delivery = project_dir / "lessons" / lesson_id / "stage4_production" / "delivery"
@@ -516,13 +521,29 @@ def test_auto_and_semi_auto_mode_progression_and_live_switching(tmp_path: Path, 
     # 1. Single lesson AUTO mode: must complete Stage 2 -> 3 (bypassing manual_review!) -> 4 in ONE click
     r1 = client.post(
         "/api/projects/auto_mode_proj/lessons/L001/run",
-        json={"action": "run_all", "execution_mode": "auto"},
+        json={"action": "run_all", "execution_mode": "auto", "storyboard_mode": "fast"},
     )
     assert r1.status_code == 200
     j1 = _wait_job(r1.json()["job_id"])
     assert j1["status"] == "SUCCESS", j1
     assert (pdir / "lessons" / "L001" / "stage4_production" / "delivery" / "lesson.mp4").exists()
     assert ("stage3", "L001", True) in calls
+
+    # 1b. Upgrade delivered Fast lesson L001 -> Pro without forcing TTS (force=False, skips Stage 2 & reuses audio!)
+    calls_before_upgrade = len(calls)
+    r1_up = client.post(
+        "/api/projects/auto_mode_proj/lessons/L001/run",
+        json={"action": "run_all", "execution_mode": "auto", "storyboard_mode": "pro", "force": False},
+    )
+    assert r1_up.status_code == 200
+    j1_up = _wait_job(r1_up.json()["job_id"])
+    assert j1_up["status"] == "SUCCESS", j1_up
+    upgrade_calls = calls[calls_before_upgrade:]
+    assert not any(c[0] == "stage2" for c in upgrade_calls)
+    assert ("stage3", "L001", True) in upgrade_calls
+    assert ("stage4", "L001", False) in upgrade_calls
+    sb_after = json.loads((pdir / "lessons" / "L001" / "stage3_audio_storyboard" / "storyboard.json").read_text(encoding="utf-8"))
+    assert sb_after["mode"] == "pro" and sb_after["force_seen"] is False
 
     # 2. Single lesson SEMI_AUTO mode: pauses at Stage 2 -> Stage 3A -> Stage 3B -> finishes Stage 4
     r2a = client.post(
