@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -115,3 +116,53 @@ def escape_ffmpeg_filter_path(path: Path) -> str:
     # Escape backslashes, colons (Windows drive letter C:), and single quotes
     posix = posix.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
     return posix
+
+
+def _dir_has_font_files(directory: Path) -> bool:
+    if not directory.exists() or not directory.is_dir():
+        return False
+    return any(
+        p.is_file() and p.suffix.lower() in (".ttf", ".otf", ".ttc", ".woff2")
+        for p in directory.iterdir()
+    )
+
+
+def find_fonts_dir() -> Path | None:
+    """Locate bundled open-source fonts (Noto Sans SC / Inter / JetBrains Mono) for offline rendering."""
+    explicit = os.environ.get("D2L_FONTS_DIR")
+    if explicit:
+        cand = Path(explicit).resolve()
+        if _dir_has_font_files(cand):
+            return cand
+
+    repo_root = get_repo_root()
+    data_root = get_services_data_root()
+    candidates = [
+        repo_root / "assets" / "fonts",
+        data_root / "fonts",
+    ]
+    for cand in candidates:
+        if _dir_has_font_files(cand):
+            return cand.resolve()
+
+    motion_projects = data_root / "motion-render" / "projects"
+    if motion_projects.exists():
+        for proj_fonts in sorted(motion_projects.glob("*/assets/fonts")):
+            if _dir_has_font_files(proj_fonts):
+                return proj_fonts.resolve()
+
+    return None
+
+
+def load_theme_background(default: str = "#FAF8F5") -> str:
+    """Read background_primary hex color from configs/course_style_guide.json."""
+    style_path = get_repo_root() / "configs" / "course_style_guide.json"
+    if style_path.exists():
+        try:
+            data = json.loads(style_path.read_text(encoding="utf-8"))
+            bg = str(data.get("palette", {}).get("background_primary", "")).strip()
+            if bg.startswith("#") and len(bg) in (4, 7):
+                return bg
+        except Exception:
+            pass
+    return default

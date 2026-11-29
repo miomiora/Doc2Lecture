@@ -1,39 +1,46 @@
 {
-  "style_id": "STYLE-TECH-DARK-01",
-  "style_name": "现代深色技术教学可视化风格",
+  "style_id": "STYLE-LECTURE-LIGHT-01",
+  "style_name": "护眼暖白纸质白板教学风格",
   "canvas": {
     "width": 1920,
     "height": 1080,
-    "safe_margin_px": 96
+    "safe_margin_px": 88,
+    "header_band_y": [48, 165],
+    "content_band_y": [190, 910],
+    "subtitle_safe_zone_y": [940, 1080]
   },
   "palette": {
-    "background_primary": "#0F172A",
-    "background_card": "#1E293B",
-    "background_highlight": "#1E3A8A",
-    "border_subtle": "#334155",
-    "accent_primary": "#38BDF8",
-    "accent_secondary": "#818CF8",
-    "accent_success": "#34D399",
-    "accent_warning": "#FBBF24",
-    "accent_danger": "#F87171",
-    "text_primary": "#F8FAFC",
-    "text_secondary": "#CBD5E1",
-    "text_muted": "#94A3B8"
+    "background_primary": "#FAF8F5",
+    "background_card": "#FFFFFF",
+    "background_subtle": "#F1F5F9",
+    "background_highlight": "#EFF6FF",
+    "border_subtle": "#E2E8F0",
+    "border_strong": "#CBD5E1",
+    "accent_primary": "#2563EB",
+    "accent_secondary": "#4F46E5",
+    "accent_success": "#059669",
+    "accent_warning": "#D97706",
+    "accent_danger": "#DC2626",
+    "text_primary": "#1E293B",
+    "text_secondary": "#475569",
+    "text_muted": "#64748B"
   },
   "typography": {
-    "font_family": "'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif",
-    "mono_family": "'Consolas', 'JetBrains Mono', monospace",
-    "title_size_px": 54,
-    "subtitle_size_px": 34,
+    "font_family": "'Noto Sans SC', 'Inter', sans-serif",
+    "mono_family": "'JetBrains Mono', monospace",
+    "title_size_px": 50,
+    "subtitle_size_px": 26,
     "node_title_size_px": 28,
-    "body_size_px": 24,
-    "caption_size_px": 20
+    "body_size_px": 23,
+    "caption_size_px": 19
   },
   "layout_rules": [
-    "底部预留 140px 字幕安全区（y: 940~1080 禁止放置核心节点或关键小字）",
-    "顶部 y: 60~150 为镜头主标题与所属知识点标签区",
-    "单屏核心视觉节点不超过 7 个，文字说明精炼为短词组，禁止将整段口播原封不动贴上屏幕",
-    "所有连线箭头必须使用明确 marker-end 且不得穿透其他文字节点",
-    "严禁引用任何外部网络图片、CDN 字体或外部脚本"
+    "全片采用护眼暖白纸质白板风格（画布底色 #FAF8F5，纯净白卡片 #FFFFFF + 轻灰边框 #E2E8F0 + 极淡柔和阴影，文字深炭灰 #1E293B），禁止使用深黑霓虹发光风格",
+    "严格使用开源免费商用字体 'Noto Sans SC', 'Inter', sans-serif 与 'JetBrains Mono', monospace，严禁使用微软雅黑(Microsoft YaHei)、苹方(PingFang SC)或 Consolas",
+    "严格三区纵向划分：顶部标题区 y: 48~165（主标题与知识点标签纵向留足间距，严禁压到下方卡片）；主内容区 y: 190~910（居中均衡分布，左右边距 >= 88px）；底部 y: 940~1080 严格留空给字幕",
+    "严禁在画面中放置巨型半透明背景水印文字，严禁任何圆弧、连线或边框穿过标题或卡片文字",
+    "单屏核心视觉节点不超过 6 个，优先使用 Flexbox/Grid 流式布局留足卡片间距与内边距（padding >= 20px），避免窄框导致单字折行或文字溢出边框",
+    "严禁绘制无文字的空装饰色块；浅色卡片必须配深炭灰文字(#1E293B/#475569)，深色徽章标签必须配纯白文字(#FFFFFF)，确保高可读对比度",
+    "所有连线箭头必须使用明确 marker-end 且起止于卡片边缘外侧，严禁引用任何外部网络图片、CDN 字体或外部脚本"
   ]
 }

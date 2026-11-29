@@ -474,3 +474,97 @@ async def test_full_4_stage_pipeline_and_idempotent_rerun(tmp_path: Path) -> Non
     l_state = LessonStatus.load_or_create("demo_proj", "L001", pdir / "lessons" / "L001")
     assert p_state.curriculum_approved is True
     assert l_state.current_stage == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_single_asset_vision_qa_triggers_targeted_repair(tmp_path: Path) -> None:
+    from doc2lecture.schemas.stage3 import AssetSpec
+    from doc2lecture.stages.stage4_production import _produce_single_asset
+
+    class _VisionRepairLLM(FakeLLMGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prompts_seen: list[str] = []
+
+        async def complete_code(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            expected_tag: str | None = None,
+        ) -> str:
+            self.prompts_seen.append(user_prompt)
+            return (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+                '<rect x="0" y="0" width="1920" height="1080" fill="#FAF8F5"/>'
+                '<text x="960" y="120" fill="#1E293B" font-family="Noto Sans SC" font-size="48" text-anchor="middle">ReAct Loop</text>'
+                "</svg>"
+            )
+
+        async def complete_vision_structured(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            image_paths: list[Path],
+            response_model: type[TModel],
+        ) -> TModel:
+            cnt = self._bump("vision_qa")
+            if cnt == 1:
+                return AuditReport(
+                    stage="stage4_asset_vision",
+                    target_id="ASSET-001",
+                    verdict=AuditVerdict.NEEDS_REVISION,
+                    summary="Tag overlaps card border.",
+                    issues=[
+                        AuditIssue(
+                            issue_id="V-1",
+                            severity=Severity.MAJOR,
+                            issue_type="layout_collision",
+                            description="顶部知识点标签与下方卡片边框重叠",
+                            target_ids=["ASSET-001"],
+                            recommended_action="将卡片下移 40px 并增加顶部间距",
+                        )
+                    ],
+                )  # type: ignore[return-value]
+            return AuditReport(
+                stage="stage4_asset_vision",
+                target_id="ASSET-001",
+                verdict=AuditVerdict.PASS,
+                summary="Clean light whiteboard layout.",
+            )  # type: ignore[return-value]
+
+    cfg = AppConfig()
+    cfg.media_services.video_production_data_root = str(tmp_path / "vp_data")
+    fake_media = FakeMediaGateway(tmp_path, cfg)
+    v_llm = _VisionRepairLLM()
+
+    asset = AssetSpec(
+        asset_id="ASSET-001",
+        scene_ids=["SCENE-001"],
+        asset_type="svg",
+        title="ReAct Loop",
+        description="Clean whiteboard diagram",
+        composition="Top header + centered cards",
+        duration_ms=5000,
+    )
+    produced = await _produce_single_asset(
+        lesson_id="L001",
+        asset=asset,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=tmp_path / "assets",
+        max_repair_rounds=2,
+        fps=30,
+        llm=v_llm,
+        media=fake_media,  # type: ignore[arg-type]
+        force=True,
+        enable_vision_qa=True,
+    )
+    assert produced.render_status == "SUCCESS"
+    assert produced.repair_attempts == 1
+    assert v_llm.call_counts["vision_qa"] == 2
+    assert len(v_llm.prompts_seen) == 2
+    assert "顶部知识点标签与下方卡片边框重叠" in v_llm.prompts_seen[1]

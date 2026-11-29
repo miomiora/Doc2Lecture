@@ -48,6 +48,7 @@ from doc2lecture.schemas.stage4 import (
     ProductionAssetsManifest,
     ProductionManifest,
 )
+from media_common.ffmpeg_utils import run_ffmpeg
 
 
 def _format_scene_timing_cues(
@@ -86,6 +87,89 @@ def _format_scene_timing_cues(
     return "\n".join(clause_lines)
 
 
+def _extract_mp4_probe_frames(mp4_path: Path, out_dir: Path, duration_ms: int) -> list[Path]:
+    """Extract 3 representative PNG frames (20%, 55%, 85%) from a rendered Remotion MP4 for Vision QA."""
+    if not mp4_path.exists() or duration_ms <= 0:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur_s = max(0.5, duration_ms / 1000.0)
+    frames: list[Path] = []
+    for idx, frac in enumerate((0.20, 0.55, 0.85), start=1):
+        ts = max(0.05, min(dur_s - 0.05, dur_s * frac))
+        out_png = out_dir / f"probe_{idx}.png"
+        try:
+            code, _, _ = run_ffmpeg(
+                ["-y", "-ss", f"{ts:.3f}", "-i", str(mp4_path), "-frames:v", "1", "-q:v", "2", str(out_png)],
+                timeout=30.0,
+            )
+            if code == 0 and out_png.exists() and out_png.stat().st_size > 0:
+                frames.append(out_png)
+        except Exception:
+            break
+    return frames
+
+
+def _pick_html_probe_frames(frames_dir: Path) -> list[Path]:
+    """Select up to 3 representative frames (25%, 55%, 85%) from an HTML frame sequence directory."""
+    if not frames_dir.exists():
+        return []
+    all_frames = sorted(frames_dir.glob("frame_*.png"))
+    if not all_frames:
+        return []
+    n = len(all_frames)
+    idxs = sorted({min(n - 1, max(0, int(n * frac))) for frac in (0.25, 0.55, 0.85)})
+    return [all_frames[i] for i in idxs]
+
+
+async def _audit_asset_visuals(
+    asset: AssetSpec,
+    scene: SceneSpec | None,
+    image_paths: list[Path],
+    llm: LLMGatewayProtocol,
+) -> tuple[bool, str]:
+    """Run single-asset multimodal Vision QA; returns (passed, actionable_feedback)."""
+    valid_imgs = [p for p in image_paths if p.exists() and p.stat().st_size > 0]
+    if not valid_imgs:
+        return True, ""
+
+    prompt = (
+        f"请审查单个教学视觉资产 `{asset.asset_id}`（类型：{asset.asset_type}，标题：{asset.title}）：\n"
+        f"- 画面描述：{asset.description}\n"
+        f"- 构图要求：{asset.composition}\n"
+        f"- 预期屏幕文字：{json.dumps(asset.on_screen_text, ensure_ascii=False)}\n"
+    )
+    if scene and scene.narration:
+        prompt += f"- 对应口播：{scene.narration[:240]}\n"
+
+    try:
+        audit = await llm.complete_vision_structured(
+            role="visual_qa",
+            system_prompt=VISION_QA_SYSTEM,
+            user_prompt=prompt,
+            image_paths=valid_imgs[:3],
+            response_model=AuditReport,
+        )
+    except NotImplementedError:
+        return True, ""
+    except Exception as exc:
+        err_l = str(exc).lower()
+        if any(tok in err_l for tok in ("image_url", "vision", "multimodal", "unsupported", "unknown variant")):
+            return True, ""
+        return True, ""
+
+    if audit.is_passed:
+        return True, ""
+
+    issues = audit.blocking_issues or audit.issues
+    lines = [
+        f"- [{iss.issue_type}] {iss.description}"
+        + (f"（修复建议：{iss.recommended_action}）" if iss.recommended_action else "")
+        for iss in issues
+    ]
+    feedback = "\n".join(lines) if lines else (audit.summary or "视觉质检未通过，请优化布局并消除元素重叠。")
+    return False, feedback
+
+
 async def _produce_single_asset(
     lesson_id: str,
     asset: AssetSpec,
@@ -99,8 +183,9 @@ async def _produce_single_asset(
     llm: LLMGatewayProtocol,
     media: MediaServiceGateway,
     force: bool = False,
+    enable_vision_qa: bool = False,
 ) -> ProducedAsset:
-    """Isolated single-asset context: generate code -> static safety gate -> 8023/8024 render -> self-repair."""
+    """Isolated single-asset context: generate code -> static safety gate -> 8023/8024 render -> Vision QA -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
     related_kps = [kp_lookup[kid] for kid in asset.knowledge_ids if kid in kp_lookup]
     narration_block = f"对应镜头口播原文：\n{scene.narration}\n" if scene else ""
@@ -113,7 +198,17 @@ async def _produce_single_asset(
         svg_file = project_assets_dir / f"{asset.asset_id}.svg"
         png_file = project_assets_dir / f"{asset.asset_id}.png"
 
-        if not force and svg_file.exists() and png_file.exists() and png_file.stat().st_size > 0:
+        if (
+            not force
+            and svg_file.exists()
+            and png_file.exists()
+            and png_file.stat().st_size > 0
+            and not validate_svg_code(
+                svg_file.read_text(encoding="utf-8"),
+                expected_width=asset.width,
+                expected_height=asset.height,
+            )
+        ):
             vp_png = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"{asset.asset_id}.png"
             if vp_png.exists():
                 return ProducedAsset(
@@ -159,6 +254,11 @@ async def _produce_single_asset(
                     svg_code=svg_code,
                     project_assets_dir=project_assets_dir,
                 )
+                if enable_vision_qa and attempt < max_repair_rounds:
+                    v_ok, v_fb = await _audit_asset_visuals(asset, scene, [rendered_png], llm)
+                    if not v_ok:
+                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -256,6 +356,12 @@ async def _produce_single_asset(
                     height=asset.height,
                     project_assets_dir=project_assets_dir,
                 )
+                if enable_vision_qa and attempt < max_repair_rounds:
+                    probe_imgs = _pick_html_probe_frames(frames_dir)
+                    v_ok, v_fb = await _audit_asset_visuals(asset, scene, probe_imgs, llm)
+                    if not v_ok:
+                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -295,7 +401,13 @@ async def _produce_single_asset(
         duration_seconds = max(2, min(60, math.ceil((asset.duration_ms + 250) / 1000.0)))
         staged_mp4 = media.config.resolve_path(media.config.video_production_data_root) / lesson_id / "assets" / f"motion_{asset.asset_id}.mp4"
 
-        if not force and tsx_file.exists() and mp4_file.exists() and mp4_file.stat().st_size > 0:
+        if (
+            not force
+            and tsx_file.exists()
+            and mp4_file.exists()
+            and mp4_file.stat().st_size > 0
+            and not validate_remotion_tsx_code(tsx_file.read_text(encoding="utf-8"))
+        ):
             if not staged_mp4.exists():
                 staged_mp4.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(mp4_file, staged_mp4)
@@ -350,6 +462,17 @@ async def _produce_single_asset(
                     fps=fps,
                     project_assets_dir=project_assets_dir,
                 )
+                if enable_vision_qa and attempt < max_repair_rounds:
+                    probe_imgs = await asyncio.to_thread(
+                        _extract_mp4_probe_frames,
+                        archived_mp4,
+                        project_assets_dir / f"{asset.asset_id}_vqa",
+                        actual_dur_ms,
+                    )
+                    v_ok, v_fb = await _audit_asset_visuals(asset, scene, probe_imgs, llm)
+                    if not v_ok:
+                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -447,6 +570,7 @@ async def run_stage4_production(
                 llm=llm,
                 media=media,
                 force=force,
+                enable_vision_qa=config.pipeline.enable_vision_qa,
             )
 
     produced_list: list[ProducedAsset] = list(

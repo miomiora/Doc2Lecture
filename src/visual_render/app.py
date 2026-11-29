@@ -23,7 +23,13 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from media_common.env import find_chrome, get_services_data_root, safe_resolve_under
+from media_common.env import (
+    find_chrome,
+    find_fonts_dir,
+    get_services_data_root,
+    load_theme_background,
+    safe_resolve_under,
+)
 
 DEFAULT_PORT = int(os.environ.get("VISUAL_RENDER_PORT", "8023"))
 DEFAULT_HOST = os.environ.get("VISUAL_RENDER_HOST", "127.0.0.1")
@@ -98,7 +104,7 @@ class RenderSvgRequest(BaseModel):
     output_path: str = Field(..., min_length=1)
     width: int = Field(default=1920, ge=64, le=3840)
     height: int = Field(default=1080, ge=64, le=2160)
-    background: str = "#0F172A"
+    background: str = Field(default_factory=lambda: load_theme_background("#FAF8F5"))
     check_layout: bool = True
 
 
@@ -121,9 +127,37 @@ class RenderFramesRequest(BaseModel):
     check_layout: bool = True
 
 
+def _build_local_font_css() -> str:
+    """Build offline @font-face CSS pointing to bundled open-source fonts (Noto Sans SC / Inter / JetBrains Mono)."""
+    fonts_dir = find_fonts_dir()
+    if fonts_dir is None:
+        return ""
+
+    rules: list[str] = []
+    font_specs = [
+        ("Noto Sans SC", ["NotoSansSC-VF.ttf", "NotoSansSC-Regular.ttf", "NotoSansSC-Medium.otf"]),
+        ("Noto Serif SC", ["NotoSerifSC-VF.ttf", "NotoSerifSC-Regular.ttf"]),
+        ("Inter", ["Google-Inter-opsz-wght-.ttf", "Inter-Regular.ttf"]),
+        ("JetBrains Mono", ["Google-JetBrainsMono-wght-.ttf", "JetBrainsMono-Regular.ttf"]),
+    ]
+    for family, candidates in font_specs:
+        for fname in candidates:
+            fp = fonts_dir / fname
+            if fp.exists():
+                fmt = "opentype" if fp.suffix.lower() == ".otf" else "truetype"
+                rules.append(
+                    f"@font-face{{font-family:'{family}';src:url('{fp.as_uri()}') format('{fmt}');"
+                    "font-weight:100 900;font-style:normal;font-display:block;}"
+                )
+                break
+    return "\n".join(rules)
+
+
 _LAYOUT_AUDIT_JS = """
 (cfg) => {
   const { width, height } = cfg;
+  const subtitleSafeTop = Math.round(height * (935 / 1080));
+
   function effectiveOpacity(el) {
     let op = 1.0;
     let cur = el;
@@ -137,6 +171,7 @@ _LAYOUT_AUDIT_JS = """
     }
     return op;
   }
+
   function ownerLabel(el) {
     let cur = el;
     let idPart = '';
@@ -149,7 +184,55 @@ _LAYOUT_AUDIT_JS = """
       : '';
     return `${el.tagName.toLowerCase()}${idPart}${cls}`;
   }
+
+  function parseRgba(cssColor) {
+    if (!cssColor || cssColor === 'transparent' || cssColor === 'none') return null;
+    const m = cssColor.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);
+    if (!m) return null;
+    return {
+      r: parseInt(m[1], 10),
+      g: parseInt(m[2], 10),
+      b: parseInt(m[3], 10),
+      a: m[4] !== undefined ? parseFloat(m[4]) : 1.0,
+    };
+  }
+
+  function relLum(c) {
+    const f = (v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  }
+
+  function contrastRatio(c1, c2) {
+    const l1 = relLum(c1), l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function nearestOpaqueBg(el) {
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      const bg = parseRgba(st.backgroundColor);
+      if (bg && bg.a >= 0.75) return bg;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function hasVisualBox(el, st) {
+    const bw = (parseFloat(st.borderTopWidth) || 0) + (parseFloat(st.borderBottomWidth) || 0)
+      + (parseFloat(st.borderLeftWidth) || 0) + (parseFloat(st.borderRightWidth) || 0);
+    const bg = parseRgba(st.backgroundColor);
+    const hasBg = Boolean(bg && bg.a >= 0.15);
+    const hasBorder = bw >= 1 && st.borderStyle !== 'none';
+    return hasBg || hasBorder;
+  }
+
   if (!document.body) return null;
+
+  // 1. Collect all visible text bounding boxes (including low-opacity watermarks >= 0.18)
   const textBoxes = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
@@ -162,16 +245,57 @@ _LAYOUT_AUDIT_JS = """
     if (['script', 'style', 'title', 'desc', 'defs'].includes(tag)) continue;
     if (parent.closest && parent.closest('defs')) continue;
     const op = effectiveOpacity(parent);
-    if (op < 0.55) continue;
+    if (op < 0.18) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     const r = range.getBoundingClientRect();
     if (r.width < 6 || r.height < 8) continue;
-    if (r.right > width + 36 || r.left < -36 || r.bottom > height + 36 || r.top < -36) {
-      return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds ${width}x${height} viewport.`;
+
+    // 1a. Off-screen viewport overflow check
+    if (r.right > width - 4 || r.left < 4 || r.bottom > height - 4 || r.top < 4) {
+      return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds safe ${width}x${height} viewport.`;
     }
-    textBoxes.push({ parent, txt: txt.slice(0, 24), r, area: r.width * r.height });
+
+    // 1b. Subtitle safe-zone intrusion (y > 935 on 1080p)
+    if (r.bottom > subtitleSafeTop) {
+      return `Subtitle safe-zone intrusion: visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) reaches y=${Math.round(r.bottom)} > ${subtitleSafeTop}px. Keep all text above y=${subtitleSafeTop}.`;
+    }
+
+    // 1c. Low-contrast / unreadable text against its solid background (HTML elements)
+    const isSvgText = parent.namespaceURI === 'http://www.w3.org/2000/svg';
+    if (!isSvgText && op >= 0.65) {
+      const fg = parseRgba(window.getComputedStyle(parent).color);
+      const bg = nearestOpaqueBg(parent);
+      if (fg && bg) {
+        const cr = contrastRatio(fg, bg);
+        if (cr < 2.1) {
+          return `Low-contrast unreadable text "${txt.slice(0, 24)}" (${ownerLabel(parent)}): contrast ratio ${cr.toFixed(2)} < 2.1 between text and its container background. Ensure dark text on light fills or white text on dark fills.`;
+        }
+      }
+    }
+
+    // 1d. Text overflowing its own visible HTML container card/pill
+    if (!isSvgText && op >= 0.5) {
+      let boxEl = parent;
+      while (boxEl && boxEl !== document.body && boxEl !== document.documentElement) {
+        const st = window.getComputedStyle(boxEl);
+        if (hasVisualBox(boxEl, st)) {
+          const br = boxEl.getBoundingClientRect();
+          if (br.width < width * 0.85 && br.height < height * 0.85 && br.width > 20 && br.height > 16) {
+            if (r.left < br.left - 8 || r.right > br.right + 8 || r.top < br.top - 8 || r.bottom > br.bottom + 8) {
+              return `Text "${txt.slice(0, 24)}" overflows its container ${ownerLabel(boxEl)} (text rect x=${Math.round(r.left)}..${Math.round(r.right)}, y=${Math.round(r.top)}..${Math.round(r.bottom)} vs box x=${Math.round(br.left)}..${Math.round(br.right)}, y=${Math.round(br.top)}..${Math.round(br.bottom)}). Increase card width/padding or shorten copy.`;
+            }
+          }
+          break;
+        }
+        boxEl = boxEl.parentElement;
+      }
+    }
+
+    textBoxes.push({ parent, txt: txt.slice(0, 24), r, area: r.width * r.height, op, isSvgText });
   }
+
+  // 2. Text-vs-Text collision (including watermark vs foreground text)
   for (let i = 0; i < textBoxes.length; i++) {
     for (let j = i + 1; j < textBoxes.length; j++) {
       const a = textBoxes[i], b = textBoxes[j];
@@ -181,11 +305,85 @@ _LAYOUT_AUDIT_JS = """
       if (ix <= 4 || iy <= 4) continue;
       const inter = ix * iy;
       const minArea = Math.min(a.area, b.area);
-      if (inter / minArea >= 0.45) {
-        return `Visible text collision (${Math.round((inter / minArea) * 100)}% glyph overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Ensure sibling cards/rows have distinct top/left coordinates (or use Flexbox gap) and set opacity=0 on inactive overlapping items.`;
+      if (inter / minArea >= 0.18) {
+        return `Visible text collision (${Math.round((inter / minArea) * 100)}% overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Avoid overlapping watermarks/cards and use Flexbox gap.`;
       }
     }
   }
+
+  // 3. Sibling HTML Card / Pill / Badge Box collision
+  const htmlBoxes = [];
+  const allEls = document.body.querySelectorAll('div, section, article, span, p, aside, header, li');
+  for (const el of allEls) {
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+    const op = effectiveOpacity(el);
+    if (op < 0.45) continue;
+    const st = window.getComputedStyle(el);
+    if (!hasVisualBox(el, st)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 36 || r.height < 20) continue;
+    if (r.width > width * 0.78 || r.height > height * 0.72) continue;
+    // Skip thin progress bars / dividers
+    if (r.height <= 12 || r.width <= 12) continue;
+    if (!(el.textContent || '').trim()) continue;
+    htmlBoxes.push({ el, r, area: r.width * r.height });
+  }
+  for (let i = 0; i < htmlBoxes.length; i++) {
+    for (let j = i + 1; j < htmlBoxes.length; j++) {
+      const a = htmlBoxes[i], b = htmlBoxes[j];
+      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
+      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
+      if (ix <= 10 || iy <= 10) continue;
+      const inter = ix * iy;
+      const minArea = Math.min(a.area, b.area);
+      if (inter / minArea >= 0.12) {
+        return `Card/badge box collision (${Math.round((inter / minArea) * 100)}% overlap) between ${ownerLabel(a.el)} (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}, w=${Math.round(a.r.width)}, h=${Math.round(a.r.height)}) and ${ownerLabel(b.el)} (x=${Math.round(b.r.left)}, y=${Math.round(b.r.top)}). Separate header badges and cards with explicit vertical/horizontal spacing.`;
+      }
+    }
+  }
+
+  // 4. SVG stroked path / line / circle / ellipse piercing through visible text
+  const svgShapes = document.body.querySelectorAll('svg path, svg line, svg circle, svg ellipse');
+  for (const shape of svgShapes) {
+    if (shape.closest && shape.closest('defs, marker')) continue;
+    const op = effectiveOpacity(shape);
+    if (op < 0.25) continue;
+    const st = window.getComputedStyle(shape);
+    if (!st.stroke || st.stroke === 'none' || st.stroke === 'transparent') continue;
+    const sw = parseFloat(st.strokeWidth) || 0;
+    if (sw < 1.2) continue;
+    // Only check connector lines / rings (non-filled or near-transparent fill)
+    const fill = parseRgba(st.fill);
+    if (fill && fill.a > 0.35) continue;
+    if (typeof shape.getTotalLength !== 'function' || typeof shape.getPointAtLength !== 'function') continue;
+    let totalLen = 0;
+    try { totalLen = shape.getTotalLength(); } catch { continue; }
+    if (!Number.isFinite(totalLen) || totalLen < 50) continue;
+    const ctm = shape.getScreenCTM ? shape.getScreenCTM() : null;
+    if (!ctm) continue;
+
+    const samples = 44;
+    for (let s = 1; s < samples; s++) {
+      let pt;
+      try { pt = shape.getPointAtLength((totalLen * s) / samples); } catch { break; }
+      const vx = pt.x * ctm.a + pt.y * ctm.c + ctm.e;
+      const vy = pt.x * ctm.b + pt.y * ctm.d + ctm.f;
+      for (const tb of textBoxes) {
+        if (tb.op < 0.45) continue;
+        // Shrink text rect slightly so borders/edges touching a label don't false-trigger
+        const padX = Math.min(6, tb.r.width * 0.15);
+        const padY = Math.min(4, tb.r.height * 0.2);
+        if (
+          vx > tb.r.left + padX && vx < tb.r.right - padX &&
+          vy > tb.r.top + padY && vy < tb.r.bottom - padY
+        ) {
+          return `SVG connector/ring (${ownerLabel(shape)}) pierces directly through visible text "${tb.txt}" (${ownerLabel(tb.parent)}) at (x=${Math.round(vx)}, y=${Math.round(vy)}). Route connectors outside text boxes and keep rings below the header band.`;
+        }
+      }
+    }
+  }
+
   return null;
 }
 """
@@ -257,10 +455,12 @@ async def render_svg(req: RenderSvgRequest) -> dict[str, Any]:
     out_png.parent.mkdir(parents=True, exist_ok=True)
 
     svg_text = svg_file.read_text(encoding="utf-8")
+    font_css = _build_local_font_css()
     html_doc = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><style>"
+        f"{font_css}"
         f"html,body{{margin:0;padding:0;width:{req.width}px;height:{req.height}px;"
-        f"overflow:hidden;background:{req.background};}}"
+        f"overflow:hidden;background:{req.background};font-family:'Noto Sans SC','Inter',sans-serif;}}"
         f"svg{{display:block;width:{req.width}px;height:{req.height}px;}}"
         "</style></head><body>"
         f"{svg_text}"
@@ -322,6 +522,9 @@ async def render_html(req: RenderHtmlRequest) -> dict[str, Any]:
         page = await context.new_page()
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_file.as_uri(), wait_until="load")
+        font_css = _build_local_font_css()
+        if font_css:
+            await page.add_style_tag(content=font_css)
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
 
         if req.at_seconds is not None:
@@ -338,6 +541,14 @@ async def render_html(req: RenderHtmlRequest) -> dict[str, Any]:
                 status_code=422,
                 detail=f"HTML attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}",
             )
+
+        if req.check_layout:
+            collision_err = await page.evaluate(
+                _LAYOUT_AUDIT_JS,
+                {"width": req.width, "height": req.height},
+            )
+            if collision_err:
+                raise HTTPException(status_code=422, detail=f"HTML layout check failed: {collision_err}")
 
         await page.screenshot(path=str(out_png), type="png", full_page=False)
     finally:
@@ -370,6 +581,9 @@ async def render_frames(req: RenderFramesRequest) -> dict[str, Any]:
         page = await context.new_page()
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_file.as_uri(), wait_until="load")
+        font_css = _build_local_font_css()
+        if font_css:
+            await page.add_style_tag(content=font_css)
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
 
         has_render_at = await page.evaluate("() => typeof window.renderAt === 'function'")

@@ -108,11 +108,18 @@ def test_curriculum_coverage_gate_catches_unmapped_core_kp() -> None:
 def test_svg_static_validator() -> None:
     good_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
-        '<rect x="0" y="0" width="1920" height="1080" fill="#0F172A"/>'
-        '<text x="100" y="120" fill="#F8FAFC">Agent Architecture</text>'
+        '<rect x="0" y="0" width="1920" height="1080" fill="#FAF8F5"/>'
+        '<text x="100" y="120" fill="#1E293B" font-family="Noto Sans SC">Agent Architecture</text>'
         "</svg>"
     )
     assert validate_svg_code(good_svg) == []
+
+    bad_font_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+        '<text x="100" y="120" font-family="Microsoft YaHei">Commercial Font</text>'
+        "</svg>"
+    )
+    assert any("proprietary font" in e.lower() for e in validate_svg_code(bad_font_svg))
 
     bad_external = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">'
@@ -285,6 +292,19 @@ def test_pro_html_and_remotion_static_validators() -> None:
     assert any("export default" in e for e in t_errs)
     assert any("remotion" in e for e in t_errs)
     assert any("Math.random" in e for e in t_errs)
+
+    bad_font_html = (
+        "<!DOCTYPE html><html><body style=\"font-family:'PingFang SC'\">"
+        "<script>window.renderAt = function(t){};</script></body></html>"
+    )
+    assert any("proprietary font" in e.lower() for e in validate_html_anim_code(bad_font_html))
+
+    bad_font_tsx = (
+        "import React from 'react';\n"
+        "import { AbsoluteFill, useCurrentFrame } from 'remotion';\n"
+        "export default function Scene() { const f = useCurrentFrame(); return <AbsoluteFill style={{fontFamily:'Microsoft YaHei'}}>{f}</AbsoluteFill>; }\n"
+    )
+    assert any("proprietary font" in e.lower() for e in validate_remotion_tsx_code(bad_font_tsx))
 
 
 def test_curriculum_anti_fragmentation_gate() -> None:

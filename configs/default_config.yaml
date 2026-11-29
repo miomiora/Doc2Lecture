@@ -31,11 +31,11 @@ pipeline:
   default_transition_type: "fade"
   default_transition_ms: 300
   max_scene_seconds_fast: 24.0
-  max_scene_seconds_pro: 54.0
+  max_scene_seconds_pro: 36.0
 
 tts:
   voice_id: "teacher_01"
-  gap_ms: 250
+  gap_ms: 480
   reuse_raw: true
 
 video:

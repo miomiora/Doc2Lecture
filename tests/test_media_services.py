@@ -9,7 +9,16 @@ import pytest
 from audio_processing.app import _compute_cer, _find_term_mismatches
 from media_common.env import escape_ffmpeg_filter_path, safe_resolve_under
 from tts_service.app import _apply_pronunciation, _detect_language
-from video_production.app import TimelineAudio, TimelineDoc, TimelineScene, TimelineSource, TransitionSpec, _srt_to_ass, _validate_timeline
+from video_production.app import (
+    TimelineAudio,
+    TimelineDoc,
+    TimelineScene,
+    TimelineSource,
+    TransitionSpec,
+    _build_ass_filter,
+    _srt_to_ass,
+    _validate_timeline,
+)
 
 
 def test_safe_resolve_under_blocks_traversal(tmp_path: Path) -> None:
@@ -49,9 +58,15 @@ def test_srt_to_ass_conversion(tmp_path: Path) -> None:
     count = _srt_to_ass(srt, ass, width=1920, height=1080)
     assert count == 2
     content = ass.read_text(encoding="utf-8")
-    assert "Microsoft YaHei,52" in content
+    assert "Noto Sans SC" in content and ",44," in content
+    assert "Microsoft YaHei" not in content
+    assert ",3,10,0,2," in content
     assert "PlayResX: 1920" in content
     assert "Dialogue: 0,0:00:00.00,0:00:02.50" in content
+
+    flt = _build_ass_filter(ass)
+    assert flt.startswith("ass='")
+    assert "fontsdir='" in flt
 
 
 def test_video_timeline_validation_detects_gap_and_overlap_mismatch(tmp_path: Path) -> None:
@@ -110,13 +125,56 @@ async def test_visual_render_layout_collision_gate() -> None:
         assert err is not None and "collision" in err
 
         clean_html = (
-            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;'>"
-            "<div id='card0' style='position:absolute;left:260px;top:226px;font-size:30px;'>user 任务描述</div>"
-            "<div id='card1' style='position:absolute;left:260px;top:418px;font-size:30px;'>assistant 工具调用</div>"
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;background:#FAF8F5;color:#1E293B;'>"
+            "<div id='card0' style='position:absolute;left:260px;top:226px;padding:16px;background:#FFFFFF;border:1px solid #E2E8F0;font-size:30px;'>user 任务描述</div>"
+            "<div id='card1' style='position:absolute;left:260px;top:418px;padding:16px;background:#FFFFFF;border:1px solid #E2E8F0;font-size:30px;'>assistant 工具调用</div>"
             "</body></html>"
         )
         await page.set_content(clean_html, wait_until="load")
         assert await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080}) is None
+
+        # Catch subtitle safe-zone intrusion (y > 935)
+        sub_intrude_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;background:#FAF8F5;color:#1E293B;'>"
+            "<div id='low' style='position:absolute;left:200px;top:950px;font-size:28px;'>挡住字幕的说明文字</div>"
+            "</body></html>"
+        )
+        await page.set_content(sub_intrude_html, wait_until="load")
+        err_sub = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080})
+        assert err_sub is not None and "Subtitle safe-zone" in err_sub
+
+        # Catch pill/badge colliding with card box
+        pill_overlap_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;background:#FAF8F5;color:#1E293B;'>"
+            "<div id='tag' style='position:absolute;left:700px;top:180px;padding:8px 16px;background:#EFF6FF;border:1px solid #2563EB;font-size:20px;'>KP-CH001-006</div>"
+            "<div id='card' style='position:absolute;left:640px;top:200px;width:420px;height:220px;padding:24px;background:#FFFFFF;border:1px solid #E2E8F0;font-size:26px;'>工具调用卡片</div>"
+            "</body></html>"
+        )
+        await page.set_content(pill_overlap_html, wait_until="load")
+        err_box = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080})
+        assert err_box is not None and "box collision" in err_box
+
+        # Catch SVG arc/ring slicing directly through header title text
+        ring_pierce_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;background:#FAF8F5;color:#1E293B;'>"
+            "<div id='title' style='position:absolute;left:600px;top:90px;font-size:50px;'>ReAct循环：推理与行动交替</div>"
+            "<svg style='position:absolute;left:0;top:0;width:1920px;height:1080px;'>"
+            "<circle id='loopRing' cx='960' cy='460' r='345' fill='none' stroke='#2563EB' stroke-width='5'/>"
+            "</svg></body></html>"
+        )
+        await page.set_content(ring_pierce_html, wait_until="load")
+        err_ring = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080})
+        assert err_ring is not None and "pierces directly through visible text" in err_ring
+
+        # Catch low-contrast unreadable text on yellow badge
+        low_contrast_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;background:#FAF8F5;'>"
+            "<div id='badPill' style='position:absolute;left:300px;top:300px;padding:12px 24px;background:#FBBF24;color:#FDE047;font-size:24px;'>看不清的文字</div>"
+            "</body></html>"
+        )
+        await page.set_content(low_contrast_html, wait_until="load")
+        err_cr = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080})
+        assert err_cr is not None and "Low-contrast" in err_cr
     finally:
         await context.close()
         await pool.shutdown()

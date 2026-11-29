@@ -1,7 +1,7 @@
 """FastAPI Video Production Service (port 8021).
 
 Validates timeline.json, composes image/frames/video scenes with zero-drift xfade transitions,
-mixes narration audio (+ optional fixed-gain BGM), and renders burn-in (YaHei 52px) or soft subtitles.
+mixes narration audio (+ optional fixed-gain BGM), and renders burn-in (Noto Sans SC 44px) or soft subtitles.
 
 Endpoints:
   GET  /video/health
@@ -31,7 +31,9 @@ from media_common.env import (
     escape_ffmpeg_filter_path,
     find_ffmpeg,
     find_ffprobe,
+    find_fonts_dir,
     get_services_data_root,
+    load_theme_background,
     safe_resolve_under,
     sha256_file,
 )
@@ -39,6 +41,19 @@ from media_common.ffmpeg_utils import get_binary_version, get_media_duration_ms,
 
 DEFAULT_PORT = int(os.environ.get("VIDEO_SERVICE_PORT", "8021"))
 DEFAULT_HOST = os.environ.get("VIDEO_SERVICE_HOST", "127.0.0.1")
+
+
+def _resolve_subtitle_font_name() -> str:
+    explicit = os.environ.get("SUBTITLE_FONT_NAME")
+    if explicit:
+        return explicit
+    fonts_dir = find_fonts_dir()
+    if fonts_dir is not None and (fonts_dir / "NotoSansSC-Subtitle-Medium.ttf").exists():
+        return "Noto Sans SC Subtitle"
+    return "Noto Sans SC"
+
+
+DEFAULT_SUBTITLE_FONT = _resolve_subtitle_font_name()
 
 PROFILES: dict[str, dict[str, Any]] = {
     "1080p30": {"width": 1920, "height": 1080, "fps": 30, "crf": 20, "preset": "medium"},
@@ -66,8 +81,25 @@ def _visual_render_output_root() -> Path:
     return base / "output"
 
 
-def _srt_to_ass(srt_path: Path, ass_path: Path, width: int = 1920, height: int = 1080) -> int:
-    """Convert UTF-8 SRT to ASS with exact 1080p Microsoft YaHei 52px bottom-center styling."""
+def _build_ass_filter(ass_path: Path) -> str:
+    """Build FFmpeg ass filter string with explicit open-source fontsdir when available."""
+    escaped_ass = escape_ffmpeg_filter_path(ass_path)
+    fonts_dir = find_fonts_dir()
+    if fonts_dir is not None:
+        escaped_fonts = escape_ffmpeg_filter_path(fonts_dir)
+        return f"ass='{escaped_ass}':fontsdir='{escaped_fonts}'"
+    return f"ass='{escaped_ass}'"
+
+
+def _srt_to_ass(
+    srt_path: Path,
+    ass_path: Path,
+    width: int = 1920,
+    height: int = 1080,
+    font_name: str | None = None,
+) -> int:
+    """Convert UTF-8 SRT to ASS with open-source Noto Sans SC 44px soft-box styling for comfortable reading."""
+    resolved_font = font_name or _resolve_subtitle_font_name()
     raw = srt_path.read_text(encoding="utf-8-sig")
     blocks = re.split(r"\r?\n\r?\n+", raw.strip())
     events: list[str] = []
@@ -94,9 +126,12 @@ def _srt_to_ass(srt_path: Path, ass_path: Path, width: int = 1920, height: int =
         ass_text = r"\N".join(t.replace("{", r"\{").replace("}", r"\}") for t in text_lines)
         events.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{ass_text}")
 
-    font_size = round(52 * (height / 1080.0))
-    margin_v = round(44 * (height / 1080.0))
-    margin_lr = round(80 * (width / 1920.0))
+    font_size = round(44 * (height / 1080.0))
+    margin_v = round(38 * (height / 1080.0))
+    margin_lr = round(88 * (width / 1920.0))
+    box_pad = round(10 * (height / 1080.0))
+    # BorderStyle=3 draws a clean translucent dark-slate backing box (#1E293B -> ABGR &H283B291E)
+    # with crisp soft-white text (#F8FAFC -> ABGR &H00FCFAF8), legible on both light whiteboard and dark scenes.
     header = "\n".join(
         [
             "[Script Info]",
@@ -110,8 +145,8 @@ def _srt_to_ass(srt_path: Path, ass_path: Path, width: int = 1920, height: int =
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
             "Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: Default,Microsoft YaHei,{font_size},&H00FFFFFF,&H000000FF,&H00141414,&H88000000,"
-            f"0,0,0,0,100,100,0,0,1,3,1,2,{margin_lr},{margin_lr},{margin_v},1",
+            f"Style: Default,{resolved_font},{font_size},&H00FCFAF8,&H000000FF,&H283B291E,&H283B291E,"
+            f"0,0,0,0,100,100,0,0,3,{box_pad},0,2,{margin_lr},{margin_lr},{margin_v},1",
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -323,6 +358,7 @@ def _compose_sync(
     ffmpeg_inputs: list[str] = []
     filter_parts: list[str] = []
 
+    pad_color = load_theme_background("#FAF8F5")
     for idx, (sc, src_path) in enumerate(zip(timeline.scenes, resolved_sources, strict=True)):
         dur_s = sc.duration_ms / 1000.0
         if sc.source.type == "image":
@@ -343,7 +379,7 @@ def _compose_sync(
             f"[{idx}:v]trim=duration={dur_s:.6f},setpts=PTS-STARTPTS,"
             f"fps={fps},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=#0F172A,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color},"
             f"setsar=1,format=yuv420p[v{idx}]"
         )
         scene_reports.append(
@@ -402,8 +438,7 @@ def _compose_sync(
         prev_label = out_label
 
     if ass_path is not None and subtitle_cues > 0:
-        escaped_ass = escape_ffmpeg_filter_path(ass_path)
-        filter_parts.append(f"{prev_label}ass='{escaped_ass}'[vout]")
+        filter_parts.append(f"{prev_label}{_build_ass_filter(ass_path)}[vout]")
         final_v_label = "[vout]"
     else:
         final_v_label = prev_label
@@ -626,13 +661,12 @@ async def add_subtitles(req: AddSubtitlesRequest) -> dict[str, Any]:
     if req.mode == "burn":
         ass_file = work_dir / f"addsub_{uuid.uuid4().hex[:6]}.ass"
         cues = _srt_to_ass(in_srt, ass_file, width=1920, height=1080)
-        esc = escape_ffmpeg_filter_path(ass_file)
         cmd = [
             "-y",
             "-i",
             str(in_video),
             "-vf",
-            f"ass='{esc}'",
+            _build_ass_filter(ass_file),
             "-c:v",
             "libx264",
             "-preset",

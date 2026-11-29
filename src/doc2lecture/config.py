@@ -79,12 +79,12 @@ class PipelineConfig(BaseModel):
     default_transition_type: Literal["cut", "fade"] = "fade"
     default_transition_ms: int = 300
     max_scene_seconds_fast: float = 24.0
-    max_scene_seconds_pro: float = 54.0
+    max_scene_seconds_pro: float = 36.0
 
 
 class TTSConfig(BaseModel):
     voice_id: str = "teacher_01"
-    gap_ms: int = 250
+    gap_ms: int = 480
     reuse_raw: bool = True
 
 

@@ -269,6 +269,20 @@ def validate_storyboard_and_assets(
 
 _W3C_NS_RE = re.compile(r"https?://www\.w3\.org/\d{4}/[a-zA-Z0-9/_-]+", re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r"(https?://|//cdn\.|@import\s+url\()", re.IGNORECASE)
+_PROPRIETARY_FONT_RE = re.compile(
+    r"(microsoft\s*yahei|微软雅黑|pingfang\s*sc|苹方|hiragino\s*sans|simhei|simsun|consolas)",
+    re.IGNORECASE,
+)
+
+
+def _check_proprietary_fonts(code_text: str) -> list[str]:
+    match = _PROPRIETARY_FONT_RE.search(code_text)
+    if match:
+        return [
+            f"Forbidden proprietary font '{match.group(0)}' detected. "
+            "Use open-source fonts only: 'Noto Sans SC', 'Inter', sans-serif and 'JetBrains Mono', monospace."
+        ]
+    return []
 
 
 def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height: int = 1080) -> list[str]:
@@ -282,6 +296,8 @@ def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height
     scrubbed = _W3C_NS_RE.sub("", cleaned)
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("SVG contains forbidden external URL/resource reference (must be 100% self-contained offline).")
+
+    errors.extend(_check_proprietary_fonts(cleaned))
 
     try:
         root = ET.fromstring(cleaned)
@@ -311,6 +327,8 @@ def validate_html_anim_code(html_text: str) -> list[str]:
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("HTML contains forbidden external URL/resource reference (must be 100% self-contained offline).")
 
+    errors.extend(_check_proprietary_fonts(cleaned))
+
     lower = cleaned.lower()
     if "<html" not in lower or "<body" not in lower:
         errors.append("HTML animation must be a complete document containing <html> and <body>.")
@@ -334,6 +352,8 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
     scrubbed = _W3C_NS_RE.sub("", cleaned)
     if _EXTERNAL_URL_RE.search(scrubbed):
         errors.append("Remotion TSX contains forbidden external URL/resource reference (must be self-contained offline).")
+
+    errors.extend(_check_proprietary_fonts(cleaned))
 
     if "export default" not in cleaned:
         errors.append("Remotion scene must contain `export default function Scene...`.")
