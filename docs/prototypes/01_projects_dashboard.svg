@@ -65,46 +65,73 @@
   <rect x="1126" y="16" width="112" height="36" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
   <text x="1182" y="39" fill="#334155" font-size="13" font-weight="500" text-anchor="middle">环境体检</text>
   <rect x="1252" y="16" width="148" height="36" rx="8" fill="#2563EB"/>
-  <text x="1326" y="39" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">+ 导入 PDF 建课</text>
+  <text x="1326" y="39" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">+ 导入资料建课</text>
 
-  <!-- Section 1: Quick PDF Import & Slice Card -->
-  <rect x="280" y="96" width="1120" height="246" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
-  <text x="312" y="132" fill="#1E293B" font-size="16" font-weight="700">快速导入教材 PDF（支持大书按页切片试产）</text>
-  <text x="680" y="131" fill="#64748B" font-size="12">自动保留原书目录书签并执行逐页解析诊断</text>
+  <!-- Section 1: Multi-Source PDF + Plain Text Import Basket -->
+  <rect x="280" y="96" width="1120" height="256" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <text x="312" y="130" fill="#1E293B" font-size="16" font-weight="700">快速建课 · 多资料素材篮（支持多个 PDF + 纯文本 .txt / .md）</text>
+  <text x="794" y="129" fill="#64748B" font-size="12">多个文件自动合并为统一课程体系，每个 PDF 可单独设置页码切片</text>
 
-  <!-- Left Dropzone -->
-  <rect x="312" y="152" width="460" height="162" rx="12" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="6 5"/>
-  <rect x="518" y="176" width="48" height="48" rx="12" fill="#EFF6FF"/>
-  <text x="542" y="207" fill="#2563EB" font-size="22" font-weight="700" text-anchor="middle">PDF</text>
-  <text x="542" y="248" fill="#1E293B" font-size="14" font-weight="600" text-anchor="middle">拖拽教材 PDF 到此处，或点击浏览本地文件</text>
-  <text x="542" y="272" fill="#64748B" font-size="12" text-anchor="middle">已选示例：AI_Agents_in_Depth.pdf（共 320 页 · 18.4 MB）</text>
-  <rect x="466" y="284" width="152" height="20" rx="10" fill="#ECFDF5"/>
-  <text x="542" y="298" fill="#059669" font-size="11" font-weight="600" text-anchor="middle">已检测到内嵌章节目录</text>
+  <!-- Left Dropzone + Paste Text -->
+  <rect x="312" y="148" width="380" height="182" rx="12" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="448" y="168" width="48" height="34" rx="8" fill="#EFF6FF"/>
+  <text x="472" y="190" fill="#2563EB" font-size="13" font-weight="700" text-anchor="middle">PDF</text>
+  <rect x="506" y="168" width="52" height="34" rx="8" fill="#ECFDF5"/>
+  <text x="532" y="190" fill="#059669" font-size="13" font-weight="700" text-anchor="middle">TXT/MD</text>
 
-  <!-- Right Form Controls -->
-  <text x="804" y="170" fill="#475569" font-size="12" font-weight="600">项目名称（ID）</text>
-  <rect x="804" y="178" width="268" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="818" y="202" fill="#1E293B" font-size="13" class="mono">react_agent_ch1</text>
+  <text x="502" y="228" fill="#1E293B" font-size="14" font-weight="600" text-anchor="middle">拖拽多个 PDF / TXT / MD 文件到此处</text>
+  <text x="502" y="250" fill="#64748B" font-size="12" text-anchor="middle">支持教材 + 论文 + 个人纯文本笔记混合建课</text>
 
-  <text x="1092" y="170" fill="#475569" font-size="12" font-weight="600">页码切片（可选）</text>
-  <rect x="1092" y="178" width="124" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="1154" y="202" fill="#1E293B" font-size="13" text-anchor="middle">第 21 页</text>
-  <text x="1229" y="202" fill="#94A3B8" font-size="14" text-anchor="middle">~</text>
-  <rect x="1242" y="178" width="124" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="1304" y="202" fill="#1E293B" font-size="13" text-anchor="middle">第 25 页</text>
+  <rect x="378" y="274" width="118" height="34" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="437" y="296" fill="#334155" font-size="12" font-weight="600" text-anchor="middle">+ 选择本地文件</text>
+  <rect x="508" y="274" width="118" height="34" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="567" y="296" fill="#334155" font-size="12" font-weight="600" text-anchor="middle">✎ 直接粘贴文本</text>
 
-  <text x="804" y="240" fill="#475569" font-size="12" font-weight="600">视觉与分镜模式</text>
-  <rect x="804" y="248" width="184" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
-  <circle cx="824" cy="267" r="7" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1.5"/>
-  <text x="840" y="272" fill="#1E293B" font-size="13">护眼暖白板书</text>
+  <!-- Right Basket Queue + Bottom Controls -->
+  <text x="716" y="162" fill="#475569" font-size="12" font-weight="700">已加入素材（3 份 · 合并约 20 逻辑页 · 可拖拽排序）</text>
 
-  <rect x="1004" y="248" width="164" height="38" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
-  <rect x="1008" y="252" width="76" height="30" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="1046" y="271" fill="#1E293B" font-size="12" font-weight="600" text-anchor="middle">Fast 静态</text>
-  <text x="1126" y="271" fill="#64748B" font-size="12" text-anchor="middle">Pro 动效</text>
+  <!-- Source Row 1: PDF with Slice -->
+  <rect x="716" y="172" width="654" height="36" rx="8" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="726" y="180" width="34" height="20" rx="5" fill="#EFF6FF"/>
+  <text x="743" y="194" fill="#2563EB" font-size="10" font-weight="700" text-anchor="middle">PDF</text>
+  <text x="770" y="195" fill="#1E293B" font-size="12" font-weight="600">01 · AI_Agents_in_Depth.pdf</text>
+  <text x="976" y="194" fill="#64748B" font-size="11">切片：</text>
+  <rect x="1014" y="178" width="54" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1041" y="194" fill="#1E293B" font-size="11" text-anchor="middle" class="mono">21</text>
+  <text x="1076" y="194" fill="#94A3B8" font-size="12" text-anchor="middle">~</text>
+  <rect x="1084" y="178" width="54" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1111" y="194" fill="#1E293B" font-size="11" text-anchor="middle" class="mono">25</text>
+  <text x="1150" y="194" fill="#059669" font-size="11">共 5 页</text>
+  <text x="1352" y="195" fill="#94A3B8" font-size="14" text-anchor="end">×</text>
 
-  <rect x="1184" y="248" width="182" height="38" rx="8" fill="#2563EB"/>
-  <text x="1275" y="272" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">解析并规划课程 →</text>
+  <!-- Source Row 2: Second PDF -->
+  <rect x="716" y="214" width="654" height="36" rx="8" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="726" y="222" width="34" height="20" rx="5" fill="#EFF6FF"/>
+  <text x="743" y="236" fill="#2563EB" font-size="10" font-weight="700" text-anchor="middle">PDF</text>
+  <text x="770" y="237" fill="#1E293B" font-size="12" font-weight="600">02 · ReAct_Original_Paper.pdf</text>
+  <text x="1014" y="236" fill="#64748B" font-size="11">全文导入 · 共 12 页（可点击按页切片）</text>
+  <text x="1352" y="237" fill="#94A3B8" font-size="14" text-anchor="end">×</text>
+
+  <!-- Source Row 3: Plain Text / MD -->
+  <rect x="716" y="256" width="654" height="36" rx="8" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="726" y="264" width="34" height="20" rx="5" fill="#ECFDF5"/>
+  <text x="743" y="278" fill="#059669" font-size="10" font-weight="700" text-anchor="middle">TXT</text>
+  <text x="770" y="279" fill="#1E293B" font-size="12" font-weight="600">03 · 补充工程踩坑笔记.md</text>
+  <text x="1014" y="278" fill="#059669" font-size="11">纯文本 · 按标题切分 3 逻辑页</text>
+  <text x="1352" y="279" fill="#94A3B8" font-size="14" text-anchor="end">×</text>
+
+  <!-- Bottom Form Action Row inside Basket -->
+  <rect x="716" y="300" width="218" height="34" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="730" y="321" fill="#64748B" font-size="11">项目：</text>
+  <text x="768" y="321" fill="#1E293B" font-size="12" class="mono">react_multi_src</text>
+
+  <rect x="946" y="300" width="210" height="34" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="950" y="303" width="102" height="28" rx="6" fill="#FFFFFF" stroke="#D97706" stroke-width="1"/>
+  <text x="1001" y="321" fill="#B45309" font-size="11" font-weight="600" text-anchor="middle">⏸ 半自动步进</text>
+  <text x="1104" y="321" fill="#64748B" font-size="11" text-anchor="middle">全自动直出</text>
+
+  <rect x="1168" y="300" width="202" height="34" rx="8" fill="#2563EB"/>
+  <text x="1269" y="322" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">解析全部资料并建课 →</text>
 
   <!-- Section 2: Project List -->
   <text x="280" y="388" fill="#1E293B" font-size="17" font-weight="700">已有课程项目（2）</text>

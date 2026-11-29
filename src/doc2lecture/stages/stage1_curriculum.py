@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from doc2lecture.compilers.pdf_parser import format_pages_slice, parse_pdf_book
+from doc2lecture.compilers.pdf_parser import format_pages_slice, parse_source_documents
 from doc2lecture.config import AppConfig
 from doc2lecture.engine.gates import (
     GateError,
@@ -94,9 +94,9 @@ async def run_stage1_curriculum(
     status.save(project_dir)
 
     source_dir = project_dir / "source"
-    pdf_path = Path(status.source_pdf)
-    if not pdf_path.is_absolute():
-        pdf_path = project_dir / pdf_path
+    source_paths = status.resolved_source_paths(project_dir)
+    if not source_paths:
+        raise FileNotFoundError(f"No source documents configured in {project_dir / 'project_status.json'}.")
     parsed_json_path = source_dir / "parsed_pages.json"
 
     stage1_dir = project_dir / "stage1_curriculum"
@@ -104,16 +104,16 @@ async def run_stage1_curriculum(
     chapters_dir.mkdir(parents=True, exist_ok=True)
 
     # -------------------------------------------------------------------------
-    # A0: Parse PDF deterministically (if not cached)
+    # A0: Parse source documents (single/multi PDF & plain text) deterministically
     # -------------------------------------------------------------------------
-    a0_hash = compute_inputs_hash([pdf_path])
+    a0_hash = compute_inputs_hash(source_paths)
     a0_step = status.steps.get("A0_parse_pdf")
     if not force and a0_step and a0_step.can_skip(a0_hash):
         parsed_book = ParsedBook.model_validate_json(parsed_json_path.read_text(encoding="utf-8"))
     else:
-        rec = mark_step_running(status.steps, "A0_parse_pdf", [pdf_path], a0_hash)
+        rec = mark_step_running(status.steps, "A0_parse_pdf", source_paths, a0_hash)
         status.save(project_dir)
-        parsed_book = parse_pdf_book(pdf_path)
+        parsed_book = parse_source_documents(source_paths)
         parsed_json_path.write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
         mark_step_finished(rec, TaskStatus.SUCCESS, [parsed_json_path])
         status.save(project_dir)

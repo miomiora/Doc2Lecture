@@ -15,12 +15,22 @@ class TocEntry(BaseModel):
     pdf_page: int
 
 
+class SourceDocSummary(BaseModel):
+    filename: str
+    doc_type: Literal["pdf", "text"] = "pdf"
+    start_page: int
+    end_page: int
+    page_count: int
+
+
 class ParsedPage(BaseModel):
-    pdf_page: int  # 1-based PDF page index
+    pdf_page: int  # 1-based unified logical page index across all source files
     char_count: int
     text: str
     has_images: bool = False
     is_suspect_scan_or_garbled: bool = False
+    source_file: str = ""
+    source_page_label: str = ""
 
 
 class ParsedBook(BaseModel):
@@ -29,6 +39,7 @@ class ParsedBook(BaseModel):
     toc: list[TocEntry] = Field(default_factory=list)
     suspect_pages: list[int] = Field(default_factory=list)
     pages: list[ParsedPage] = Field(default_factory=list)
+    source_files: list[SourceDocSummary] = Field(default_factory=list)
 
 
 class ChapterSection(BaseModel):

@@ -353,4 +353,65 @@ def test_curriculum_anti_fragmentation_gate() -> None:
     assert any("over-fragmented" in e for e in errs)
 
 
+def test_multi_source_pdf_and_plain_text_parser_and_cli_init(tmp_path) -> None:
+    import pymupdf
+    from typer.testing import CliRunner
+    from doc2lecture.cli import app
+    from doc2lecture.compilers.pdf_parser import format_pages_slice, parse_source_documents
+    from doc2lecture.engine.state import ProjectStatus
+
+    pdf1 = tmp_path / "book_a.pdf"
+    doc = pymupdf.open()
+    for idx in range(1, 5):
+        p = doc.new_page()
+        p.insert_text((72, 72), f"Book A Page {idx}: ReAct reasoning loop.")
+    doc.set_toc([[1, "Book A Ch1", 1], [2, "Book A Sec 1.2", 2]])
+    doc.save(str(pdf1))
+    doc.close()
+
+    md_file = tmp_path / "notes.md"
+    md_file.write_text(
+        "# 补充笔记：工具调用\n\n这里解释 tool_call_id 配对机制。\n\n## 常见边界陷阱\n\n注意最大轮数终止条件。\n",
+        encoding="utf-8",
+    )
+
+    txt_file = tmp_path / "extra.txt"
+    txt_file.write_text("纯文本补充材料：生产环境需要限制单次工具调用超时时间与重试次数。", encoding="utf-8")
+
+    # Direct parser test across 3 mixed files
+    merged = parse_source_documents([pdf1, md_file, txt_file])
+    assert len(merged.source_files) == 3
+    assert merged.total_pages == 4 + 2 + 1
+    assert merged.pages[0].source_file == "book_a.pdf"
+    assert merged.pages[4].source_file == "notes.md"
+    assert merged.pages[6].source_file == "extra.txt"
+    assert any(t.title == "补充笔记：工具调用" and t.pdf_page == 5 for t in merged.toc)
+    formatted = format_pages_slice(merged, 5, 7)
+    assert "notes.md" in formatted and "extra.txt" in formatted
+
+    # CLI multi-source init with per-PDF slice syntax `book_a.pdf:2-3` + md + txt
+    projects_root = tmp_path / "projects"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "init",
+            "multi_demo",
+            "-s",
+            f"{pdf1}:2-3",
+            "-s",
+            str(md_file),
+            "-s",
+            str(txt_file),
+            "--projects-root",
+            str(projects_root),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    st = ProjectStatus.load(projects_root / "multi_demo")
+    assert len(st.source_files) == 3
+    assert len(st.resolved_source_paths(projects_root / "multi_demo")) == 3
+
+
+
 

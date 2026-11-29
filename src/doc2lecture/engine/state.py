@@ -65,7 +65,8 @@ class StepRecord(BaseModel):
 
 class ProjectStatus(BaseModel):
     project_id: str
-    source_pdf: str
+    source_pdf: str = ""
+    source_files: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     current_stage: str = "initialized"
@@ -73,6 +74,14 @@ class ProjectStatus(BaseModel):
     approved_lessons: list[str] = Field(default_factory=list)  # Empty means all lessons when approved
     steps: dict[str, StepRecord] = Field(default_factory=dict)
     unresolved_issues: list[str] = Field(default_factory=list)
+
+    def resolved_source_paths(self, project_dir: Path) -> list[Path]:
+        raw_items = self.source_files if self.source_files else ([self.source_pdf] if self.source_pdf else [])
+        out: list[Path] = []
+        for item in raw_items:
+            p = Path(item)
+            out.append(p if p.is_absolute() else (project_dir / p))
+        return out
 
     def save(self, project_dir: Path) -> None:
         self.updated_at = utc_now_iso()

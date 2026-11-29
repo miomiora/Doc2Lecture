@@ -12,7 +12,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from doc2lecture.compilers.pdf_parser import parse_pdf_book, slice_pdf_book
+from doc2lecture.compilers.pdf_parser import (
+    SUPPORTED_SOURCE_EXTS,
+    parse_source_documents,
+    slice_pdf_book,
+)
 from doc2lecture.config import AppConfig, get_repo_root, load_app_config
 from doc2lecture.engine.state import LessonStatus, ProjectStatus, StepRecord, TaskStatus, compute_inputs_hash, utc_now_iso
 from doc2lecture.gateways.llm_client import OpenAICompatClient
@@ -93,50 +97,96 @@ def cmd_slice_pdf(
     )
 
 
+def _parse_source_spec(raw: str) -> tuple[Path, int | None, int | None]:
+    """Parse `path/to/file.pdf` or `path/to/file.pdf:21-25` (handling Windows drive colons safely)."""
+    import re
+
+    m = re.match(r"^(.*):(\d+)-(\d+)$", raw.strip())
+    if m:
+        return Path(m.group(1)), int(m.group(2)), int(m.group(3))
+    return Path(raw.strip()), None, None
+
+
 @app.command("init")
 def init_project(
     project_id: Annotated[str, typer.Argument(help="项目唯一标识，例如 agent_book_01")],
-    pdf: Annotated[Path, typer.Option("--pdf", exists=True, readable=True, help="原始 PDF 文件路径")],
-    start_page: Annotated[int | None, typer.Option("--start-page", min=1, help="可选：仅截取原书起始页码（1-based）")] = None,
-    end_page: Annotated[int | None, typer.Option("--end-page", min=1, help="可选：仅截取原书结束页码（1-based）")] = None,
+    pdf: Annotated[Path | None, typer.Option("--pdf", exists=True, readable=True, help="单个 PDF 文件路径（兼容选项）")] = None,
+    source: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--source",
+            "-s",
+            help="输入资料路径（可多次指定，支持多 PDF 与 .txt/.md；PDF 可用 `book.pdf:21-25` 指定切片）",
+        ),
+    ] = None,
+    start_page: Annotated[int | None, typer.Option("--start-page", min=1, help="可选：配合 --pdf 截取起始页码（1-based）")] = None,
+    end_page: Annotated[int | None, typer.Option("--end-page", min=1, help="可选：配合 --pdf 截取结束页码（1-based）")] = None,
     projects_root: Annotated[Path, typer.Option("--projects-root", help="项目存储根目录")] = Path("projects"),
     overwrite: Annotated[bool, typer.Option("--overwrite", help="若项目已存在是否允许重新初始化状态")] = False,
 ) -> None:
-    """初始化课程项目目录，复制（或按页码区间裁切）原始 PDF 并完成确定性逐页解析诊断。"""
+    """初始化课程项目目录，支持单个/多个 PDF（按页切片）与纯文本（.txt/.md）合并解析。"""
     pdir = projects_root / project_id
     if (pdir / "project_status.json").exists() and not overwrite:
         console.print(f"[red]项目已存在：{pdir}（如需重置请加 --overwrite）[/red]")
         raise typer.Exit(code=1)
 
+    input_specs: list[tuple[Path, int | None, int | None]] = []
+    if pdf is not None:
+        if (start_page is not None) != (end_page is not None):
+            raise typer.BadParameter("--start-page 与 --end-page 必须同时指定。")
+        input_specs.append((pdf, start_page, end_page))
+    if source:
+        for item in source:
+            sp, s_p, e_p = _parse_source_spec(item)
+            if not sp.exists():
+                raise typer.BadParameter(f"输入资料文件不存在：{sp}")
+            input_specs.append((sp, s_p, e_p))
+
+    if not input_specs:
+        raise typer.BadParameter("请至少通过 --pdf 或 --source/-s 提供一份输入资料（PDF / TXT / MD）。")
+
     source_dir = pdir / "source"
     source_dir.mkdir(parents=True, exist_ok=True)
-    dst_pdf = source_dir / "original_book.pdf"
-    if start_page is not None or end_page is not None:
-        if start_page is None or end_page is None:
-            raise typer.BadParameter("--start-page 与 --end-page 必须同时指定。")
-        slice_pdf_book(pdf, dst_pdf, start_page, end_page)
-    else:
-        shutil.copy2(pdf, dst_pdf)
+
+    staged_paths: list[Path] = []
+    staged_rels: list[str] = []
+    is_legacy_single_pdf = len(input_specs) == 1 and input_specs[0][0].suffix.lower() == ".pdf" and not source
+
+    for idx, (src_path, s_p, e_p) in enumerate(input_specs, start=1):
+        ext = src_path.suffix.lower()
+        if ext not in SUPPORTED_SOURCE_EXTS:
+            raise typer.BadParameter(
+                f"暂不支持的文件格式：{src_path.name}（目前支持 PDF 与纯文本 {', '.join(sorted(SUPPORTED_SOURCE_EXTS))}）"
+            )
+        dst_name = "original_book.pdf" if is_legacy_single_pdf else f"{idx:02d}_{src_path.name}"
+        dst_file = source_dir / dst_name
+        if ext == ".pdf" and s_p is not None and e_p is not None:
+            slice_pdf_book(src_path, dst_file, s_p, e_p)
+        else:
+            shutil.copy2(src_path, dst_file)
+        staged_paths.append(dst_file)
+        staged_rels.append(f"source/{dst_name}")
 
     default_cfg_file = get_repo_root() / "configs" / "default_config.yaml"
     if default_cfg_file.exists() and not (pdir / "config.yaml").exists():
         shutil.copy2(default_cfg_file, pdir / "config.yaml")
 
-    parsed = parse_pdf_book(dst_pdf)
+    parsed = parse_source_documents(staged_paths)
     parsed_out = source_dir / "parsed_pages.json"
     parsed_out.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
 
-    a0_hash = compute_inputs_hash([dst_pdf])
+    a0_hash = compute_inputs_hash(staged_paths)
     status = ProjectStatus(
         project_id=project_id,
-        source_pdf="source/original_book.pdf",
+        source_pdf=staged_rels[0],
+        source_files=staged_rels,
         current_stage="initialized",
         steps={
             "A0_parse_pdf": StepRecord(
                 task_id="A0_parse_pdf",
                 status=TaskStatus.SUCCESS,
                 input_hash=a0_hash,
-                input_files=[str(dst_pdf)],
+                input_files=[str(p) for p in staged_paths],
                 output_files=[str(parsed_out)],
                 start_time=utc_now_iso(),
                 end_time=utc_now_iso(),
@@ -145,10 +195,12 @@ def init_project(
     )
     status.save(pdir)
 
+    src_summary = " + ".join(f"{sf.filename}({sf.page_count}页)" for sf in parsed.source_files) or parsed.source_filename
     console.print(
         Panel(
             f"项目目录：[bold]{pdir}[/bold]\n"
-            f"总页数：[cyan]{parsed.total_pages}[/cyan] 页 | 内嵌目录项：[cyan]{len(parsed.toc)}[/cyan] 条\n"
+            f"输入资料：[cyan]{len(staged_paths)}[/cyan] 份（{src_summary}）\n"
+            f"合并逻辑页：[cyan]{parsed.total_pages}[/cyan] 页 | 目录项：[cyan]{len(parsed.toc)}[/cyan] 条\n"
             f"疑似扫描/异常页：[yellow]{parsed.suspect_pages or '无'}[/yellow]\n\n"
             f"下一步运行：[green]uv run d2l stage1 {project_id}[/green]",
             title=f"项目初始化完成 ({project_id})",
