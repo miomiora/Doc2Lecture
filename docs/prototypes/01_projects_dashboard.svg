@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900">
+  <defs>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+    <style>
+      text { font-family: 'Noto Sans SC', 'Inter', sans-serif; }
+      .mono { font-family: 'JetBrains Mono', monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background (Warm Ivory Whiteboard) -->
+  <rect x="0" y="0" width="1440" height="900" fill="#FAF8F5"/>
+
+  <!-- Left Sidebar -->
+  <rect x="0" y="0" width="240" height="900" fill="#F4F1EC"/>
+  <line x1="240" y1="0" x2="240" y2="900" stroke="#E6E1D8" stroke-width="1"/>
+
+  <!-- Brand Header -->
+  <rect x="24" y="24" width="36" height="36" rx="10" fill="#2563EB"/>
+  <path d="M36 33 L49 42 L36 51 Z" fill="#FFFFFF"/>
+  <text x="72" y="40" fill="#1E293B" font-size="18" font-weight="700">Doc2Lecture</text>
+  <text x="72" y="57" fill="#64748B" font-size="12">本地知识网课工坊</text>
+
+  <!-- Sidebar Navigation -->
+  <text x="24" y="102" fill="#94A3B8" font-size="11" font-weight="600" letter-spacing="1">工作流导航</text>
+
+  <!-- Nav Item 1: Active -->
+  <rect x="16" y="114" width="208" height="42" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <rect x="30" y="128" width="14" height="14" rx="3" fill="none" stroke="#2563EB" stroke-width="2"/>
+  <text x="56" y="140" fill="#1D4ED8" font-size="14" font-weight="600">课程项目</text>
+
+  <!-- Nav Item 2 -->
+  <rect x="30" y="176" width="14" height="14" rx="3" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <line x1="33" y1="181" x2="41" y2="181" stroke="#64748B" stroke-width="1.5"/>
+  <line x1="33" y1="185" x2="39" y2="185" stroke="#64748B" stroke-width="1.5"/>
+  <text x="56" y="188" fill="#475569" font-size="14">课程大纲审批</text>
+
+  <!-- Nav Item 3 -->
+  <circle cx="37" cy="231" r="7" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <path d="M35 228 L40 231 L35 234 Z" fill="#64748B"/>
+  <text x="56" y="236" fill="#475569" font-size="14">单课生产工坊</text>
+
+  <!-- Nav Item 4 -->
+  <circle cx="37" cy="279" r="6" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <text x="56" y="284" fill="#475569" font-size="14">画面与声音偏好</text>
+
+  <!-- Sidebar Bottom: Zero-Port Local Engine Card -->
+  <rect x="16" y="772" width="208" height="108" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <circle cx="34" cy="796" r="5" fill="#059669"/>
+  <text x="48" y="800" fill="#1E293B" font-size="13" font-weight="600">本地引擎就绪</text>
+  <rect x="148" y="786" width="62" height="20" rx="10" fill="#ECFDF5"/>
+  <text x="179" y="800" fill="#059669" font-size="11" font-weight="600" text-anchor="middle">零端口</text>
+  <text x="30" y="826" fill="#475569" font-size="12">GPU：RTX 5070 Ti</text>
+  <text x="30" y="846" fill="#475569" font-size="12">字体：Noto Sans SC</text>
+  <text x="30" y="866" fill="#64748B" font-size="11">跑完自动释放显存与浏览器</text>
+
+  <!-- Top Header Bar -->
+  <rect x="241" y="0" width="1199" height="68" fill="#FAF8F5"/>
+  <line x1="241" y1="68" x2="1440" y2="68" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="280" y="41" fill="#1E293B" font-size="22" font-weight="700">课程项目</text>
+  <text x="384" y="40" fill="#64748B" font-size="13">管理 PDF 教材导入、页码切片与各课视频生产进度</text>
+
+  <!-- Top Bar Right Actions -->
+  <rect x="1126" y="16" width="112" height="36" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1182" y="39" fill="#334155" font-size="13" font-weight="500" text-anchor="middle">环境体检</text>
+  <rect x="1252" y="16" width="148" height="36" rx="8" fill="#2563EB"/>
+  <text x="1326" y="39" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">+ 导入 PDF 建课</text>
+
+  <!-- Section 1: Quick PDF Import & Slice Card -->
+  <rect x="280" y="96" width="1120" height="246" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <text x="312" y="132" fill="#1E293B" font-size="16" font-weight="700">快速导入教材 PDF（支持大书按页切片试产）</text>
+  <text x="680" y="131" fill="#64748B" font-size="12">自动保留原书目录书签并执行逐页解析诊断</text>
+
+  <!-- Left Dropzone -->
+  <rect x="312" y="152" width="460" height="162" rx="12" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="518" y="176" width="48" height="48" rx="12" fill="#EFF6FF"/>
+  <text x="542" y="207" fill="#2563EB" font-size="22" font-weight="700" text-anchor="middle">PDF</text>
+  <text x="542" y="248" fill="#1E293B" font-size="14" font-weight="600" text-anchor="middle">拖拽教材 PDF 到此处，或点击浏览本地文件</text>
+  <text x="542" y="272" fill="#64748B" font-size="12" text-anchor="middle">已选示例：AI_Agents_in_Depth.pdf（共 320 页 · 18.4 MB）</text>
+  <rect x="466" y="284" width="152" height="20" rx="10" fill="#ECFDF5"/>
+  <text x="542" y="298" fill="#059669" font-size="11" font-weight="600" text-anchor="middle">已检测到内嵌章节目录</text>
+
+  <!-- Right Form Controls -->
+  <text x="804" y="170" fill="#475569" font-size="12" font-weight="600">项目名称（ID）</text>
+  <rect x="804" y="178" width="268" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="818" y="202" fill="#1E293B" font-size="13" class="mono">react_agent_ch1</text>
+
+  <text x="1092" y="170" fill="#475569" font-size="12" font-weight="600">页码切片（可选）</text>
+  <rect x="1092" y="178" width="124" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1154" y="202" fill="#1E293B" font-size="13" text-anchor="middle">第 21 页</text>
+  <text x="1229" y="202" fill="#94A3B8" font-size="14" text-anchor="middle">~</text>
+  <rect x="1242" y="178" width="124" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1304" y="202" fill="#1E293B" font-size="13" text-anchor="middle">第 25 页</text>
+
+  <text x="804" y="240" fill="#475569" font-size="12" font-weight="600">视觉与分镜模式</text>
+  <rect x="804" y="248" width="184" height="38" rx="8" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="824" cy="267" r="7" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="840" y="272" fill="#1E293B" font-size="13">护眼暖白板书</text>
+
+  <rect x="1004" y="248" width="164" height="38" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="1008" y="252" width="76" height="30" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1046" y="271" fill="#1E293B" font-size="12" font-weight="600" text-anchor="middle">Fast 静态</text>
+  <text x="1126" y="271" fill="#64748B" font-size="12" text-anchor="middle">Pro 动效</text>
+
+  <rect x="1184" y="248" width="182" height="38" rx="8" fill="#2563EB"/>
+  <text x="1275" y="272" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">解析并规划课程 →</text>
+
+  <!-- Section 2: Project List -->
+  <text x="280" y="388" fill="#1E293B" font-size="17" font-weight="700">已有课程项目（2）</text>
+  <text x="456" y="387" fill="#64748B" font-size="13">所有中间产物与成片均保存在本地 projects/ 目录，支持断点续跑</text>
+
+  <!-- Project Card 1 -->
+  <rect x="280" y="408" width="544" height="334" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="308" y="434" width="144" height="24" rx="12" fill="#ECFDF5"/>
+  <text x="380" y="450" fill="#059669" font-size="12" font-weight="600" text-anchor="middle">✓ 已出片 2 / 3 课</text>
+  <rect x="462" y="434" width="72" height="24" rx="12" fill="#EFF6FF"/>
+  <text x="498" y="450" fill="#2563EB" font-size="12" font-weight="500" text-anchor="middle">Pro 模式</text>
+  <text x="796" y="450" fill="#94A3B8" font-size="12" text-anchor="end">更新于 今天 14:20</text>
+
+  <text x="308" y="492" fill="#1E293B" font-size="20" font-weight="700">AI 智能体架构与 ReAct 实战</text>
+  <text x="308" y="518" fill="#64748B" font-size="13" class="mono">projects/trial_react_v4pro · PDF 第 21–25 页</text>
+
+  <!-- Mini Progress Bar -->
+  <text x="308" y="556" fill="#475569" font-size="13">全课生产进度</text>
+  <text x="796" y="556" fill="#1E293B" font-size="13" font-weight="600" text-anchor="end">67%</text>
+  <rect x="308" y="568" width="488" height="8" rx="4" fill="#F1F5F9"/>
+  <rect x="308" y="568" width="326" height="8" rx="4" fill="#2563EB"/>
+
+  <!-- Lesson Pills inside Card 1 -->
+  <rect x="308" y="596" width="488" height="36" rx="8" fill="#FAF8F5" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="324" y="619" fill="#1E293B" font-size="13">L001 · 纯推理局限与工具引入</text>
+  <text x="780" y="619" fill="#059669" font-size="12" font-weight="600" text-anchor="end">✓ 07:18 已交付</text>
+
+  <rect x="308" y="640" width="488" height="36" rx="8" fill="#FAF8F5" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="324" y="663" fill="#1E293B" font-size="13">L003 · ReAct 循环、轨迹与 Harness 伪代码</text>
+  <text x="780" y="663" fill="#059669" font-size="12" font-weight="600" text-anchor="end">✓ 09:12 已交付</text>
+
+  <!-- Card 1 Footer Actions -->
+  <rect x="308" y="692" width="128" height="34" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="372" y="714" fill="#334155" font-size="13" text-anchor="middle">查看大纲</text>
+  <rect x="636" y="692" width="160" height="34" rx="8" fill="#2563EB"/>
+  <text x="716" y="714" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">进入单课工坊 →</text>
+
+  <!-- Project Card 2 -->
+  <rect x="856" y="408" width="544" height="334" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="884" y="434" width="142" height="24" rx="12" fill="#FEF3C7"/>
+  <text x="955" y="450" fill="#B45309" font-size="12" font-weight="600" text-anchor="middle">待人工审批大纲</text>
+  <rect x="1036" y="434" width="76" height="24" rx="12" fill="#F1F5F9"/>
+  <text x="1074" y="450" fill="#475569" font-size="12" font-weight="500" text-anchor="middle">Fast 模式</text>
+  <text x="1372" y="450" fill="#94A3B8" font-size="12" text-anchor="end">更新于 昨天 21:05</text>
+
+  <text x="884" y="492" fill="#1E293B" font-size="20" font-weight="700">数据密集型应用：第 5 章复制机制</text>
+  <text x="884" y="518" fill="#64748B" font-size="13" class="mono">projects/ddia_ch5 · PDF 第 151–198 页</text>
+
+  <text x="884" y="556" fill="#475569" font-size="13">Stage 1 知识提取与规划</text>
+  <text x="1372" y="556" fill="#059669" font-size="13" font-weight="600" text-anchor="end">Core 覆盖 100%</text>
+  <rect x="884" y="568" width="488" height="8" rx="4" fill="#F1F5F9"/>
+  <rect x="884" y="568" width="122" height="8" rx="4" fill="#D97706"/>
+
+  <rect x="884" y="596" width="488" height="80" rx="8" fill="#FAF8F5" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="904" y="624" fill="#1E293B" font-size="13" font-weight="600">已提取 16 个知识点 · 规划为 4 节连贯网课（预计 38 分钟）</text>
+  <text x="904" y="648" fill="#475569" font-size="12">包含：主从复制延迟、读己之写一致性、多主冲突解决、无主法定人数</text>
+  <text x="904" y="666" fill="#059669" font-size="12">DAG 前置依赖无环校验 PASS · 审计员已通过</text>
+
+  <rect x="1204" y="692" width="168" height="34" rx="8" fill="#D97706"/>
+  <text x="1288" y="714" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">前往审批课程大纲 →</text>
+
+  <!-- Bottom Local Environment Health Bar -->
+  <rect x="280" y="772" width="1120" height="108" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="310" y="804" fill="#1E293B" font-size="14" font-weight="700">本地零端口运行时体检</text>
+  <text x="488" y="803" fill="#64748B" font-size="12">无需手动启动任何后台服务端口，按需本地直调</text>
+
+  <!-- Status Pills -->
+  <rect x="310" y="822" width="174" height="38" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="397" y="846" fill="#065F46" font-size="12" font-weight="600" text-anchor="middle">✓ FFmpeg 8.1 / Probe</text>
+
+  <rect x="498" y="822" width="188" height="38" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="592" y="846" fill="#065F46" font-size="12" font-weight="600" text-anchor="middle">✓ Chrome 无头渲染池</text>
+
+  <rect x="700" y="822" width="214" height="38" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="807" y="846" fill="#065F46" font-size="12" font-weight="600" text-anchor="middle">✓ Noto Sans SC 开源字体</text>
+
+  <rect x="928" y="822" width="224" height="38" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1040" y="846" fill="#065F46" font-size="12" font-weight="600" text-anchor="middle">✓ Qwen3-TTS / ASR (5070Ti)</text>
+
+  <rect x="1166" y="822" width="204" height="38" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1268" y="846" fill="#065F46" font-size="12" font-weight="600" text-anchor="middle">✓ Remotion CLI (wb.mjs)</text>
+</svg>

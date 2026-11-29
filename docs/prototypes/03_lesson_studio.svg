@@ -1,0 +1,262 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900">
+  <defs>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+    <style>
+      text { font-family: 'Noto Sans SC', 'Inter', sans-serif; }
+      .mono { font-family: 'JetBrains Mono', monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1440" height="900" fill="#FAF8F5"/>
+
+  <!-- Left Sidebar -->
+  <rect x="0" y="0" width="240" height="900" fill="#F4F1EC"/>
+  <line x1="240" y1="0" x2="240" y2="900" stroke="#E6E1D8" stroke-width="1"/>
+
+  <rect x="24" y="24" width="36" height="36" rx="10" fill="#2563EB"/>
+  <path d="M36 33 L49 42 L36 51 Z" fill="#FFFFFF"/>
+  <text x="72" y="40" fill="#1E293B" font-size="18" font-weight="700">Doc2Lecture</text>
+  <text x="72" y="57" fill="#64748B" font-size="12">本地知识网课工坊</text>
+
+  <text x="24" y="102" fill="#94A3B8" font-size="11" font-weight="600" letter-spacing="1">工作流导航</text>
+
+  <rect x="30" y="128" width="14" height="14" rx="3" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <text x="56" y="140" fill="#475569" font-size="14">课程项目</text>
+
+  <rect x="30" y="176" width="14" height="14" rx="3" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <text x="56" y="188" fill="#475569" font-size="14">课程大纲审批</text>
+
+  <!-- Active Nav: Lesson Studio -->
+  <rect x="16" y="210" width="208" height="42" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <circle cx="37" cy="231" r="7" fill="none" stroke="#2563EB" stroke-width="2"/>
+  <path d="M35 228 L40 231 L35 234 Z" fill="#2563EB"/>
+  <text x="56" y="236" fill="#1D4ED8" font-size="14" font-weight="600">单课生产工坊</text>
+
+  <circle cx="37" cy="279" r="6" fill="none" stroke="#64748B" stroke-width="1.8"/>
+  <text x="56" y="284" fill="#475569" font-size="14">画面与声音偏好</text>
+
+  <!-- Lesson Switcher inside Sidebar -->
+  <text x="24" y="336" fill="#94A3B8" font-size="11" font-weight="600" letter-spacing="1">当前项目课时</text>
+  <rect x="16" y="348" width="208" height="36" rx="8" fill="#FAF8F5"/>
+  <text x="28" y="371" fill="#475569" font-size="12">✓ L001 纯推理局限</text>
+  <rect x="16" y="390" width="208" height="36" rx="8" fill="#FAF8F5"/>
+  <text x="28" y="413" fill="#64748B" font-size="12">○ L002 调用协议</text>
+  <rect x="16" y="432" width="208" height="36" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+  <text x="28" y="455" fill="#1D4ED8" font-size="12" font-weight="600">● L003 ReAct 循环</text>
+
+  <!-- Bottom Engine Card -->
+  <rect x="16" y="772" width="208" height="108" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <circle cx="34" cy="796" r="5" fill="#059669"/>
+  <text x="48" y="800" fill="#1E293B" font-size="13" font-weight="600">本地引擎就绪</text>
+  <rect x="148" y="786" width="62" height="20" rx="10" fill="#ECFDF5"/>
+  <text x="179" y="800" fill="#059669" font-size="11" font-weight="600" text-anchor="middle">零端口</text>
+  <text x="30" y="826" fill="#475569" font-size="12">GPU：RTX 5070 Ti</text>
+  <text x="30" y="846" fill="#475569" font-size="12">字体：Noto Sans SC</text>
+  <text x="30" y="866" fill="#64748B" font-size="11">跑完自动释放显存与浏览器</text>
+
+  <!-- Top Header Bar -->
+  <rect x="241" y="0" width="1199" height="68" fill="#FAF8F5"/>
+  <line x1="241" y1="68" x2="1440" y2="68" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="276" y="32" fill="#64748B" font-size="12">trial_react_v4pro / 单课生产工坊</text>
+  <text x="276" y="54" fill="#1E293B" font-size="19" font-weight="700">L003 · ReAct 循环、轨迹与 Harness 伪代码</text>
+
+  <!-- Mode Switch + Actions -->
+  <rect x="976" y="16" width="136" height="36" rx="8" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="1012" y="39" fill="#64748B" font-size="12" text-anchor="middle">Fast</text>
+  <rect x="1044" y="20" width="64" height="28" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1076" y="38" fill="#1D4ED8" font-size="12" font-weight="600" text-anchor="middle">Pro 动效</text>
+
+  <rect x="1126" y="16" width="118" height="36" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1185" y="39" fill="#334155" font-size="13" text-anchor="middle">打开视频目录</text>
+
+  <rect x="1256" y="16" width="144" height="36" rx="8" fill="#2563EB"/>
+  <text x="1328" y="39" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">▶ 重新合成视频</text>
+
+  <!-- 4-Stage Deterministic Stepper Bar -->
+  <rect x="276" y="88" width="1124" height="74" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" filter="url(#cardShadow)"/>
+
+  <!-- Step 1 -->
+  <circle cx="312" cy="125" r="14" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <text x="312" y="130" fill="#059669" font-size="13" font-weight="700" text-anchor="middle">✓</text>
+  <text x="336" y="121" fill="#1E293B" font-size="13" font-weight="700">1. 讲稿双审定稿</text>
+  <text x="336" y="140" fill="#64748B" font-size="11">v2 通过 · 13 段 · 缓存命中</text>
+
+  <line x1="518" y1="125" x2="554" y2="125" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Step 2 -->
+  <circle cx="578" cy="125" r="14" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <text x="578" y="130" fill="#059669" font-size="13" font-weight="700" text-anchor="middle">✓</text>
+  <text x="602" y="121" fill="#1E293B" font-size="13" font-weight="700">2. 本地配音与对齐</text>
+  <text x="602" y="140" fill="#64748B" font-size="11">09:12 · 停顿 480ms · CER 1.2%</text>
+
+  <line x1="794" y1="125" x2="830" y2="125" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Step 3 -->
+  <circle cx="854" cy="125" r="14" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <text x="854" y="130" fill="#059669" font-size="13" font-weight="700" text-anchor="middle">✓</text>
+  <text x="878" y="121" fill="#1E293B" font-size="13" font-weight="700">3. 分镜与零漂移轴</text>
+  <text x="878" y="140" fill="#64748B" font-size="11">14 镜 · 漂移 0ms · 138 条字幕</text>
+
+  <line x1="1076" y1="125" x2="1112" y2="125" stroke="#2563EB" stroke-width="2"/>
+
+  <!-- Step 4 (Active/Done) -->
+  <circle cx="1136" cy="125" r="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+  <text x="1136" y="130" fill="#2563EB" font-size="13" font-weight="700" text-anchor="middle">4</text>
+  <text x="1160" y="121" fill="#1D4ED8" font-size="13" font-weight="700">4. 画面渲染与成片</text>
+  <text x="1160" y="140" fill="#059669" font-size="11" font-weight="600">✓ 布局防穿模通过 · 已交付</text>
+
+  <!-- Main Workspace Left: Video Player + Scene Strip -->
+  <!-- Video Player Frame (16:9 aspect inside card) -->
+  <rect x="276" y="182" width="744" height="482" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+
+  <!-- Embedded 16:9 Preview Canvas (712 x 400) -->
+  <rect x="292" y="198" width="712" height="400" rx="10" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1"/>
+  <!-- Mini Whiteboard Video Content inside Player -->
+  <rect x="292" y="198" width="320" height="3" fill="#2563EB"/>
+  <text x="648" y="238" fill="#1E293B" font-size="20" font-weight="700" text-anchor="middle">ReAct 循环：推理与行动交替</text>
+  <rect x="554" y="248" width="188" height="22" rx="11" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="648" y="263" fill="#2563EB" font-size="11" text-anchor="middle" class="mono">KP-CH001-005 · 护眼暖白板</text>
+
+  <!-- 3 Mini Cards inside Video Preview -->
+  <rect x="336" y="302" width="184" height="162" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+  <rect x="350" y="316" width="72" height="20" rx="5" fill="#2563EB"/>
+  <text x="386" y="330" fill="#FFFFFF" font-size="10" font-weight="600" text-anchor="middle">STEP 1 推理</text>
+  <text x="350" y="360" fill="#1E293B" font-size="13" font-weight="700">Reasoning 规划</text>
+  <text x="350" y="384" fill="#475569" font-size="11">分析上下文并决定</text>
+  <text x="350" y="402" fill="#475569" font-size="11">下一步要查的数据</text>
+  <rect x="350" y="422" width="156" height="26" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="360" y="439" fill="#1E293B" font-size="10" class="mono">查 EUR/USD 汇率</text>
+
+  <text x="538" y="390" fill="#94A3B8" font-size="20" font-weight="700" text-anchor="middle">→</text>
+
+  <rect x="556" y="302" width="184" height="162" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="570" y="316" width="72" height="20" rx="5" fill="#059669"/>
+  <text x="606" y="330" fill="#FFFFFF" font-size="10" font-weight="600" text-anchor="middle">STEP 2 行动</text>
+  <text x="570" y="360" fill="#1E293B" font-size="13" font-weight="700">Acting 调用工具</text>
+  <text x="570" y="384" fill="#475569" font-size="11">发出带唯一追踪 ID</text>
+  <text x="570" y="402" fill="#475569" font-size="11">的结构化调用请求</text>
+  <rect x="570" y="422" width="156" height="26" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="580" y="439" fill="#1E293B" font-size="10" class="mono">id: "rate_01"</text>
+
+  <text x="758" y="390" fill="#94A3B8" font-size="20" font-weight="700" text-anchor="middle">→</text>
+
+  <rect x="776" y="302" width="184" height="162" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="790" y="316" width="72" height="20" rx="5" fill="#D97706"/>
+  <text x="826" y="330" fill="#FFFFFF" font-size="10" font-weight="600" text-anchor="middle">STEP 3 观测</text>
+  <text x="790" y="360" fill="#1E293B" font-size="13" font-weight="700">Observation 结果</text>
+  <text x="790" y="384" fill="#475569" font-size="11">将真实返回结果</text>
+  <text x="790" y="402" fill="#475569" font-size="11">写回历史继续推理</text>
+  <rect x="790" y="422" width="156" height="26" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="800" y="439" fill="#1E293B" font-size="10" class="mono">EUR_USD = 1.09</text>
+
+  <!-- Subtitle Soft Slate Box inside Video Preview -->
+  <rect x="434" y="546" width="428" height="32" rx="6" fill="#1E293B" fill-opacity="0.88"/>
+  <text x="648" y="567" fill="#F8FAFC" font-size="14" font-weight="500" text-anchor="middle">比如调用一个工具，拿到工具返回的观测结果后再继续推理</text>
+
+  <!-- Clean Player Controls Bar -->
+  <circle cx="314" cy="632" r="16" fill="#2563EB"/>
+  <path d="M310 626 L321 632 L310 638 Z" fill="#FFFFFF"/>
+  <text x="344" y="636" fill="#1E293B" font-size="12" class="mono">01:36 / 09:12</text>
+
+  <!-- Progress Track -->
+  <rect x="454" y="629" width="380" height="6" rx="3" fill="#E2E8F0"/>
+  <rect x="454" y="629" width="118" height="6" rx="3" fill="#2563EB"/>
+  <circle cx="572" cy="632" r="6" fill="#2563EB" stroke="#FFFFFF" stroke-width="2"/>
+
+  <!-- Playback Speed & Subtitle Controls -->
+  <rect x="852" y="618" width="58" height="28" rx="6" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="881" y="636" fill="#1E293B" font-size="12" font-weight="600" text-anchor="middle" class="mono">1.25x</text>
+
+  <rect x="920" y="618" width="84" height="28" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="962" y="636" fill="#1D4ED8" font-size="12" font-weight="600" text-anchor="middle">字幕: 开</text>
+
+  <!-- Below Player: Scene Filmstrip & Single-Scene Repair -->
+  <rect x="276" y="684" width="744" height="192" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <text x="300" y="716" fill="#1E293B" font-size="15" font-weight="700">逐镜画面审校（共 14 镜 · 点击任意镜头抽查或单独重绘）</text>
+  <text x="996" y="715" fill="#059669" font-size="12" font-weight="600" text-anchor="end">✓ 全部通过 DOM 防穿模与开源字体门禁</text>
+
+  <!-- Thumb 1 -->
+  <rect x="300" y="734" width="164" height="122" rx="10" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="310" y="744" width="144" height="70" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="382" y="784" fill="#475569" font-size="11" text-anchor="middle">多币种收入任务引入</text>
+  <text x="310" y="832" fill="#1E293B" font-size="12" font-weight="600" class="mono">SCENE-001</text>
+  <text x="454" y="832" fill="#059669" font-size="11" font-weight="600" text-anchor="end">✓ PASS</text>
+  <text x="310" y="848" fill="#64748B" font-size="10">00:00–00:34 · Remotion</text>
+
+  <!-- Thumb 2 -->
+  <rect x="478" y="734" width="164" height="122" rx="10" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="488" y="744" width="144" height="70" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="560" y="784" fill="#475569" font-size="11" text-anchor="middle">传统手动查汇率痛点</text>
+  <text x="488" y="832" fill="#1E293B" font-size="12" font-weight="600" class="mono">SCENE-002</text>
+  <text x="632" y="832" fill="#059669" font-size="11" font-weight="600" text-anchor="end">✓ PASS</text>
+  <text x="488" y="848" fill="#64748B" font-size="10">00:34–01:08 · HTML</text>
+
+  <!-- Thumb 3 (Selected Active) -->
+  <rect x="656" y="734" width="164" height="122" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+  <rect x="666" y="744" width="144" height="70" rx="6" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="738" y="784" fill="#1D4ED8" font-size="11" font-weight="600" text-anchor="middle">ReAct 推理行动闭环</text>
+  <text x="666" y="832" fill="#1D4ED8" font-size="12" font-weight="700" class="mono">SCENE-003</text>
+  <text x="810" y="832" fill="#059669" font-size="11" font-weight="600" text-anchor="end">✓ PASS</text>
+  <text x="666" y="848" fill="#3B82F6" font-size="10">01:08–01:44 · HTML</text>
+
+  <!-- Thumb 4 -->
+  <rect x="834" y="734" width="164" height="122" rx="10" fill="#FAF8F5" stroke="#E2E8F0" stroke-width="1.2"/>
+  <rect x="844" y="744" width="144" height="70" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="916" y="784" fill="#475569" font-size="11" text-anchor="middle">tool_call_id 配对机制</text>
+  <text x="844" y="832" fill="#1E293B" font-size="12" font-weight="600" class="mono">SCENE-004</text>
+  <text x="988" y="832" fill="#059669" font-size="11" font-weight="600" text-anchor="end">✓ PASS</text>
+  <text x="844" y="848" fill="#64748B" font-size="10">01:44–02:18 · HTML</text>
+
+  <!-- Right Inspector Panel -->
+  <rect x="1044" y="182" width="356" height="694" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+
+  <!-- Inspector Tabs -->
+  <rect x="1064" y="202" width="316" height="36" rx="8" fill="#F1F5F9"/>
+  <rect x="1068" y="206" width="102" height="28" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1119" y="224" fill="#1E293B" font-size="12" font-weight="600" text-anchor="middle">当前镜头</text>
+  <text x="1222" y="224" fill="#64748B" font-size="12" text-anchor="middle">口播讲稿</text>
+  <text x="1326" y="224" fill="#64748B" font-size="12" text-anchor="middle">画面/声音</text>
+
+  <!-- Scene Metadata -->
+  <text x="1068" y="272" fill="#1E293B" font-size="16" font-weight="700">SCENE-003 · ReAct 核心闭环</text>
+  <text x="1068" y="294" fill="#64748B" font-size="12" class="mono">01:08.20 ~ 01:44.10 (35.9s) · HTML 动效</text>
+  <line x1="1068" y1="310" x2="1376" y2="310" stroke="#F1F5F9" stroke-width="1.5"/>
+
+  <!-- Automated Quality Badges -->
+  <text x="1068" y="338" fill="#475569" font-size="13" font-weight="700">单镜自动化质检结果</text>
+  <rect x="1068" y="352" width="148" height="32" rx="8" fill="#ECFDF5"/>
+  <text x="1142" y="373" fill="#059669" font-size="12" font-weight="600" text-anchor="middle">✓ 无文字/卡片重叠</text>
+  <rect x="1226" y="352" width="150" height="32" rx="8" fill="#ECFDF5"/>
+  <text x="1301" y="373" fill="#059669" font-size="12" font-weight="600" text-anchor="middle">✓ 字幕安全区留白</text>
+
+  <rect x="1068" y="392" width="148" height="32" rx="8" fill="#ECFDF5"/>
+  <text x="1142" y="413" fill="#059669" font-size="12" font-weight="600" text-anchor="middle">✓ 零连线穿文字</text>
+  <rect x="1226" y="392" width="150" height="32" rx="8" fill="#ECFDF5"/>
+  <text x="1301" y="413" fill="#059669" font-size="12" font-weight="600" text-anchor="middle">✓ 100% 开源字体</text>
+
+  <!-- Narration Text Box -->
+  <text x="1068" y="458" fill="#475569" font-size="13" font-weight="700">对应口播原文（可微调重配）</text>
+  <rect x="1068" y="472" width="308" height="122" rx="10" fill="#FAF8F5" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="1084" y="498" fill="#1E293B" font-size="12">在每一轮 ReAct 循环里，模型先写出当前</text>
+  <text x="1084" y="520" fill="#1E293B" font-size="12">的推理思路，再决定调用哪个外部工具；</text>
+  <text x="1084" y="542" fill="#1E293B" font-size="12">拿到工具返回的真实观测结果后，把结果</text>
+  <text x="1084" y="564" fill="#1E293B" font-size="12">写回消息历史，继续下一轮推理。</text>
+
+  <!-- Single-Scene Repair Prompt Box -->
+  <text x="1068" y="628" fill="#475569" font-size="13" font-weight="700">对本镜画面不满意？输入修改意见</text>
+  <rect x="1068" y="642" width="308" height="84" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="1084" y="668" fill="#94A3B8" font-size="12">例如：把三张卡片间距再拉宽一点，</text>
+  <text x="1084" y="690" fill="#94A3B8" font-size="12">或者放大 Step 2 的 tool_call_id 代码块...</text>
+
+  <!-- Targeted Repair CTA -->
+  <rect x="1068" y="744" width="308" height="40" rx="10" fill="#2563EB"/>
+  <text x="1222" y="769" fill="#FFFFFF" font-size="13" font-weight="600" text-anchor="middle">仅重绘 SCENE-003 并增量合成</text>
+
+  <!-- Quick Style Summary -->
+  <rect x="1068" y="802" width="308" height="54" rx="10" fill="#FAF8F5" stroke="#E6E1D8" stroke-width="1"/>
+  <text x="1084" y="825" fill="#475569" font-size="12">当前主题：护眼暖白板 (#FAF8F5)</text>
+  <text x="1084" y="844" fill="#64748B" font-size="11">字幕：Noto Sans SC Medium 44px · 停顿 480ms</text>
+</svg>
