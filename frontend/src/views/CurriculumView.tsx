@@ -39,7 +39,7 @@ export interface CurriculumViewProps {
   projectId: string | null;
   projects: ProjectSummary[];
   activeGlobalJob: JobRecord | null;
-  onSelectProject: (projectId: string) => void;
+  onSelectProject: (projectId: string | null) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
@@ -57,7 +57,7 @@ export function CurriculumView({
   onCancelJob,
 }: CurriculumViewProps) {
   const { toast } = useToast();
-  const effectivePid = projectId || projects[0]?.project_id || null;
+  const effectivePid = projectId;
 
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -503,7 +503,36 @@ export function CurriculumView({
 
       <main className="content-scroll">
         {!effectivePid ? (
-          <Card>暂无项目，请先在「课程项目」中导入资料。</Card>
+          <Card>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>
+              请先选择要查看或审批大纲的课程项目
+            </div>
+            <div className="card-sub" style={{ marginBottom: 16 }}>
+              选择项目后可查看 A0~A4 产物、执行独立审计修订或放行课时生产。
+            </div>
+            {projects.length === 0 ? (
+              <Button variant="primary" onClick={() => onNavigate('projects')}>
+                前往「课程项目」导入资料建课 →
+              </Button>
+            ) : (
+              <div className="grid-2">
+                {projects.map((p) => (
+                  <div
+                    key={p.project_id}
+                    className="para-card"
+                    style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
+                    onClick={() => onSelectProject(p.project_id)}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>{p.course_title}</div>
+                    <div className="card-sub">
+                      <span className="mono">{p.project_id}</span> · 共 {p.total_pages} 页 ·{' '}
+                      {p.lesson_count} 课
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
         ) : loading && !detail ? (
           <Card>正在加载 Stage 1 课程规划…</Card>
         ) : detail ? (

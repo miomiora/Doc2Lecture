@@ -556,3 +556,11 @@ def test_auto_and_semi_auto_mode_progression_and_live_switching(tmp_path: Path, 
     assert js1["status"] == "SUCCESS", js1
     assert "L001" in js1["result"]["delivered_lessons"]
     assert (pdir / "lessons" / "L001" / "stage4_production" / "delivery" / "lesson.mp4").exists()
+
+    # 5. Project deletion removes project directory cleanly and disappears from project list
+    del_resp = client.delete("/api/projects/auto_mode_proj")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted_project_id"] == "auto_mode_proj"
+    assert not pdir.exists()
+    assert not any(p["project_id"] == "auto_mode_proj" for p in client.get("/api/projects").json()["projects"])
+    assert client.delete("/api/projects/auto_mode_proj").status_code == 404

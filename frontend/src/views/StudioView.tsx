@@ -18,6 +18,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   StoryboardMode,
+  ViewKey,
 } from '../types';
 import { LessonLiveProgressCard } from './studio/LessonLiveProgressCard';
 import { Stage2ScriptPanel } from './studio/Stage2ScriptPanel';
@@ -29,8 +30,10 @@ export interface StudioViewProps {
   lessonId: string | null;
   projects: ProjectSummary[];
   activeGlobalJob: JobRecord | null;
+  onSelectProject: (projectId: string | null) => void;
   onSelectTarget: (projectId: string, lessonId: string) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
+  onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
   onCancelJob: (jobId: string) => void;
 }
@@ -40,8 +43,10 @@ export function StudioView({
   lessonId,
   projects,
   activeGlobalJob,
+  onSelectProject,
   onSelectTarget,
   onProjectDetailLoaded,
+  onNavigate,
   onTrackJob,
   onCancelJob,
 }: StudioViewProps) {
@@ -58,10 +63,17 @@ export function StudioView({
   const userPickedTabRef = useRef(false);
   userPickedTabRef.current = userPickedTab;
 
-  // Resolve default project/lesson if not explicitly picked
-  const effectivePid = projectId || projects[0]?.project_id || null;
-  const matchedProj = projects.find((p) => p.project_id === effectivePid);
-  const effectiveLid = lessonId || matchedProj?.lessons[0]?.lesson_id || null;
+  // Only resolve lessons AFTER a project has been explicitly selected (never silently pick projects[0])
+  const effectivePid = projectId;
+  const matchedProj = effectivePid
+    ? projects.find((p) => p.project_id === effectivePid) || null
+    : null;
+  const effectiveLid =
+    effectivePid && matchedProj
+      ? lessonId && matchedProj.lessons.some((l) => l.lesson_id === lessonId)
+        ? lessonId
+        : matchedProj.lessons[0]?.lesson_id || null
+      : null;
 
   const loadLesson = useCallback(
     async (silent = false) => {
@@ -358,9 +370,42 @@ export function StudioView({
     <>
       <Topbar
         crumb={
-          detail
-            ? `${detail.project_id} / ${detail.lesson_id}`
-            : '请从左侧课程项目选择要生产的课时'
+          effectivePid && matchedProj ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>项目</span>
+              <select
+                className="select"
+                style={{ width: 'auto', padding: '2px 8px', fontSize: 12 }}
+                value={effectivePid}
+                onChange={(e) => onSelectProject(e.target.value || null)}
+              >
+                {projects.map((p) => (
+                  <option key={p.project_id} value={p.project_id}>
+                    {p.course_title || p.project_id}
+                  </option>
+                ))}
+              </select>
+              {matchedProj.lessons.length > 0 && effectiveLid && (
+                <>
+                  <span>/</span>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', maxWidth: 280, padding: '2px 8px', fontSize: 12 }}
+                    value={effectiveLid}
+                    onChange={(e) => onSelectTarget(effectivePid, e.target.value)}
+                  >
+                    {matchedProj.lessons.map((l) => (
+                      <option key={l.lesson_id} value={l.lesson_id}>
+                        {l.lesson_id} · {l.lesson_title}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
+            </div>
+          ) : (
+            '请先选择一个课程项目再进入单课生产'
+          )
         }
         title={
           detail
@@ -436,9 +481,57 @@ export function StudioView({
       />
 
       <main className="content-scroll">
-        {!effectivePid || !effectiveLid ? (
+        {!effectivePid ? (
           <Card>
-            当前项目暂无可用课时，请先在「课程项目」导入资料并完成 Stage 1 课程大纲规划。
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>
+              请先选择要生产的课程项目
+            </div>
+            <div className="card-sub" style={{ marginBottom: 16 }}>
+              选定项目后，左侧边栏将列出该项目的全部课时，并加载对应单课工坊。
+            </div>
+            {projects.length === 0 ? (
+              <Button variant="primary" onClick={() => onNavigate('projects')}>
+                前往「课程项目」导入资料建课 →
+              </Button>
+            ) : (
+              <div className="grid-2">
+                {projects.map((p) => (
+                  <div
+                    key={p.project_id}
+                    className="para-card"
+                    style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
+                    onClick={() => {
+                      if (p.lessons.length > 0) {
+                        onSelectTarget(p.project_id, p.lessons[0].lesson_id);
+                      } else {
+                        onSelectProject(p.project_id);
+                      }
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>{p.course_title}</div>
+                    <div className="card-sub">
+                      <span className="mono">{p.project_id}</span> · {p.lesson_count} 课（已出片{' '}
+                      {p.delivered_count} 课）
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        ) : !effectiveLid ? (
+          <Card style={{ textAlign: 'center', padding: '44px 24px' }}>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
+              当前项目尚未规划课时
+            </div>
+            <div className="card-sub" style={{ marginBottom: 16 }}>
+              项目 <span className="mono">{effectivePid}</span> 还没有生成 Stage 1 课程大纲，请先完成大纲规划后再进入单课工坊。
+            </div>
+            <Button
+              variant="primary"
+              onClick={() => onNavigate('curriculum', { projectId: effectivePid })}
+            >
+              前往「课程大纲审批」运行 Stage 1 →
+            </Button>
           </Card>
         ) : loading && !detail ? (
           <Card>正在加载单课工坊数据…</Card>

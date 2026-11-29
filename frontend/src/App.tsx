@@ -41,7 +41,12 @@ function AppShell() {
       const res = await apiRequest<{ projects: ProjectSummary[] }>('/api/projects');
       const list = res.projects || [];
       setProjects(list);
-      setCurrentProjectId((cur) => cur || list[0]?.project_id || null);
+      // Keep selection truthful: never silently pick projects[0] if user hasn't selected a project;
+      // only clear selection if the previously selected project no longer exists (e.g. deleted).
+      setCurrentProjectId((cur) => {
+        if (!cur) return null;
+        return list.some((p) => p.project_id === cur) ? cur : null;
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -123,6 +128,16 @@ function AppShell() {
     [toast],
   );
 
+  const handleSelectProject = useCallback((pid: string | null) => {
+    setCurrentProjectId(pid);
+    setCurrentLessonId(null);
+  }, []);
+
+  const handleProjectDeleted = useCallback((deletedId: string) => {
+    setCurrentProjectId((cur) => (cur === deletedId ? null : cur));
+    setCurrentLessonId((cur) => (currentProjectId === deletedId ? null : cur));
+  }, [currentProjectId]);
+
   const handleSelectTarget = useCallback((pid: string, lid: string) => {
     setCurrentProjectId(pid);
     setCurrentLessonId(lid);
@@ -144,8 +159,10 @@ function AppShell() {
       <Sidebar
         currentView={currentView}
         onNavigate={navigate}
+        projects={projects}
         activeProjectId={currentProjectId}
         activeLessonId={currentLessonId}
+        onSelectProject={handleSelectProject}
         lessons={sidebarLessons}
         env={env}
       />
@@ -165,6 +182,7 @@ function AppShell() {
             onRefreshEnv={refreshEnv}
             onNavigate={navigate}
             onTrackJob={trackJob}
+            onProjectDeleted={handleProjectDeleted}
           />
         )}
 
@@ -173,7 +191,7 @@ function AppShell() {
             projectId={currentProjectId}
             projects={projects}
             activeGlobalJob={activeJob}
-            onSelectProject={setCurrentProjectId}
+            onSelectProject={handleSelectProject}
             onProjectDetailLoaded={handleProjectDetailLoaded}
             onNavigate={navigate}
             onTrackJob={trackJob}
@@ -187,8 +205,10 @@ function AppShell() {
             lessonId={currentLessonId}
             projects={projects}
             activeGlobalJob={activeJob}
+            onSelectProject={handleSelectProject}
             onSelectTarget={handleSelectTarget}
             onProjectDetailLoaded={handleProjectDetailLoaded}
+            onNavigate={navigate}
             onTrackJob={trackJob}
             onCancelJob={handleCancelJob}
           />

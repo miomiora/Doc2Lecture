@@ -51,6 +51,7 @@ export interface ProjectsViewProps {
   onRefreshEnv: (pingLlm?: boolean) => Promise<void>;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
+  onProjectDeleted: (projectId: string) => void;
 }
 
 export function ProjectsView({
@@ -60,6 +61,7 @@ export function ProjectsView({
   onRefreshEnv,
   onNavigate,
   onTrackJob,
+  onProjectDeleted,
 }: ProjectsViewProps) {
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -76,6 +78,8 @@ export function ProjectsView({
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pasteTitle, setPasteTitle] = useState('');
   const [pasteContent, setPasteContent] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     void onRefreshProjects();
@@ -213,6 +217,25 @@ export function ProjectsView({
       toast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/projects/${encodeURIComponent(deleteTarget.project_id)}`, {
+        method: 'DELETE',
+      });
+      const deletedId = deleteTarget.project_id;
+      setDeleteTarget(null);
+      toast(`已永久删除课程项目：${deletedId}`, 'success');
+      onProjectDeleted(deletedId);
+      await onRefreshProjects();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -540,7 +563,7 @@ export function ProjectsView({
                     </div>
                   ))}
 
-                  <div style={{ display: 'flex', gap: 10, marginTop: 14 }}>
+                  <div style={{ display: 'flex', gap: 10, marginTop: 14, alignItems: 'center' }}>
                     <Button
                       size="sm"
                       onClick={() => onNavigate('curriculum', { projectId: p.project_id })}
@@ -561,6 +584,20 @@ export function ProjectsView({
                         进入单课工坊 →
                       </Button>
                     )}
+                    <div style={{ flex: 1 }} />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="删除此课程项目"
+                      disabled={Boolean(
+                        p.active_job &&
+                          (p.active_job.status === 'RUNNING' || p.active_job.status === 'PENDING'),
+                      )}
+                      icon={<Trash2 size={13} color="#DC2626" />}
+                      onClick={() => setDeleteTarget(p)}
+                    >
+                      <span style={{ color: '#DC2626' }}>删除</span>
+                    </Button>
                   </div>
                 </Card>
               );
@@ -626,6 +663,44 @@ export function ProjectsView({
             onChange={(e) => setPasteContent(e.target.value)}
           />
         </div>
+      </Modal>
+      {/* Delete Project Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        title="确认删除课程项目"
+        subtitle="该操作将永久删除磁盘上的项目目录及全部产物，不可恢复"
+        maxWidth={500}
+        footer={
+          <>
+            <Button disabled={deleting} onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              loading={deleting}
+              icon={<Trash2 size={14} />}
+              onClick={() => void handleConfirmDelete()}
+            >
+              确认永久删除
+            </Button>
+          </>
+        }
+      >
+        {deleteTarget && (
+          <div style={{ fontSize: 13, lineHeight: 1.7, color: 'var(--text-primary)' }}>
+            <div>
+              确定删除课程项目 <strong>{deleteTarget.course_title}</strong>（
+              <span className="mono">{deleteTarget.project_id}</span>）吗？
+            </div>
+            <div className="card-sub" style={{ marginTop: 8 }}>
+              包含 {deleteTarget.total_pages} 页已解析资料、{deleteTarget.lesson_count} 节规划课时（其中{' '}
+              {deleteTarget.delivered_count} 节已出片），所有本地目录文件将被彻底移除。
+            </div>
+          </div>
+        )}
       </Modal>
     </>
   );

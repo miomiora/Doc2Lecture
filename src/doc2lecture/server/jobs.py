@@ -76,6 +76,17 @@ class JobManager:
         jid = self._active_scopes.get(scope_key)
         return self._jobs.get(jid) if jid else None
 
+    def active_jobs_for_project(self, project_id: str) -> list[JobRecord]:
+        proj_scope = f"project:{project_id}"
+        lesson_prefix = f"lesson:{project_id}:"
+        active: list[JobRecord] = []
+        for scope, jid in list(self._active_scopes.items()):
+            if scope == proj_scope or scope.startswith(lesson_prefix):
+                rec = self._jobs.get(jid)
+                if rec and rec.status in ("PENDING", "RUNNING"):
+                    active.append(rec)
+        return active
+
     def latest_job_for(self, scope_key: str) -> JobRecord | None:
         jid = self._latest_scopes.get(scope_key)
         return self._jobs.get(jid) if jid else None

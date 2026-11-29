@@ -2,88 +2,111 @@
 
 ## 1. 设计目标与核心原则
 
-**Doc2Lecture** 采用**代码强控的确定性有向无环图（DAG）流水线**，实现「PDF 文档进 → 教学视频出」的端到端自动化生产：
+**Doc2Lecture** 采用**代码强控的确定性有向无环图（DAG）流水线**，实现「多源技术文档进（PDF 切片 / Markdown / 纯文本）→ 1080p 教学视频出」的端到端自动化与可控精修生产：
 
-1. **控制流 100% 确定**：阶段推进、依赖检查、失败路由、循环次数上限、断点续跑（基于输入 SHA256）全部由 Python 编排器执行，LLM 无权自评放行。
-2. **确定性编排与无状态认知节点解耦**：
-   - 流程编排与状态流转由 `PipelineEngine` 状态机统一驱动。
-   - 资料拼装、音视频调用、时间轴与字幕编译由确定性模块（`MaterialBuilder`、`MediaServiceGateway`、`TimelineCompiler`）执行。
-   - 视觉分镜由单职责 `StoryboardDesigner` 负责（支持 `fast` 静态/SVG 模式与 `pro` 动态模式可插拔切换）。
-3. **内置 7 个本地音视频微服务底座**：仓库内建 `8016`（Qwen3-TTS GPU）、`8012`（Qwen3-ASR + Qwen3-ForcedAligner GPU）、`8020`（音频流水线）、`8021`（FFmpeg 合成与 ASS 字幕）、`8022`（客观质检与首中尾抽帧）、`8023`（常驻 Chrome 离线渲染池）与 `8024`（Remotion 动效引擎），所有运行数据统一收敛至仓库内 `services_data/`，均基于相对路径自动解析（详见 [MEDIA_SERVICES.md](MEDIA_SERVICES.md)）。
-4. **先音后画（Audio-First）**：讲稿定稿后立即调用 `8020 /audio/pipeline`（底层联动 `8016` 语音合成与 `8012` GPU 逐词强制对齐）获取真实毫秒级段落时长与逐词对齐时间戳，再据此切分镜头、编译 `timeline.json` 与 `lesson.srt`，彻底消除预估时长导致的音画错位与动效循环跳帧。
-5. **单资产隔离渲染闭环**：按 `asset_manifest.json` 逐个 `asset_id` 独立生成 SVG（及 Pro 模式下的 HTML `renderAt` / `8024` Remotion `scene.tsx`），逐个调用 `8023` 渲染校验（拦截全部外网请求确保 100% 离线自包含）、局部自修复，互不污染上下文。
+1. **控制流 100% 确定**：阶段推进、依赖检查、失败路由、修订循环上限、断点续跑（基于输入文件 SHA256 幂等缓存）全部由 Python 编排器与状态机执行，LLM 无权自评放行。
+2. **零端口进程内本地音视频运行时**：已彻底淘汰旧版多端口后台微服务，所有本地媒体能力通过 `LocalMediaRuntime`（[media_gateway.py](../src/doc2lecture/gateways/media_gateway.py)）以**同进程 Python 直调 + 按需 CLI 子进程**方式执行，无需管理任何后台常驻端口；GPU 权重在配音对齐后自动卸载释放显存，Playwright 无头浏览器在渲染完成后自动关闭。
+3. **双节奏执行模式 + 运行中途热切换**：
+   - **全自动直出（`auto`）**：支持从文档导入（Stage 1）或任意单课进度一键连续执行 **Stage 1 → 自动放行 → Stage 2 → Stage 3A/3B → Stage 4 成片 MP4**；英文术语轻微 ASR 差异提醒（`manual_review`）会记录到报告与日志中但自动放行，仅严重语音合成失败或高错读率（`CER > 40%`）才阻断。
+   - **半自动步进（`semi_auto`）**：严格在 **Stage 1 大纲审批 → Stage 2 讲稿审校 → Stage 3A 配音术语试听（如有）→ Stage 3B 分镜审校 → Stage 4 交付** 每个阶段边界暂停，支持人工手动编辑与 AI 局部微调。
+   - **实时模式切换**：后端在每个 Stage 结束边界动态重读磁盘状态，任务运行中途也可随时在「全自动」与「半自动」之间无缝切换。
+4. **先音后画（Audio-First）**：讲稿定稿后立即调用本地音频流水线（Qwen3-TTS + Qwen3-ASR + Qwen3-ForcedAligner）获取真实毫秒级段落时长与逐词绝对时间戳，再据此切分镜头、编译 `timeline.json` 与 `lesson.srt`，彻底消除预估时长导致的音画漂移。
+5. **护眼浅色白板风格 + 100% 开源字体 + 无底框自适应字幕**：
+   - 视觉规范定义在 [configs/course_style_guide.json](../configs/course_style_guide.json)（默认暖米白纸质白板 `#FAF8F5` + 纯白卡片 `#FFFFFF` + 深炭灰正文 `#1E293B`，内置冷白 `#F8FAFC` / 柔绿 `#F2F6F3` 预设）。
+   - 全链路强制使用开源免费商用字体（`Noto Sans SC` / `Inter` / `JetBrains Mono`），严禁使用微软雅黑、苹方或 Consolas。
+   - 字幕烧录采用静态 Medium 字重 `Noto Sans SC Subtitle` 44px、`BorderStyle=1` **无背景底框**样式，自动依据 `course_style_guide.json` 画布亮度适配深色/浅色字体。
+6. **单资产隔离渲染闭环与防穿模质检**：按 `asset_manifest.json` 逐个 `asset_id` 隔离生成 `svg` / `html_anim` / `remotion_motion` 资产，先过静态语法与外链零引用闸门，再经 Playwright Chrome 渲染与 **DOM 6 项防穿模布局审计**（含可选多模态 Vision QA）局部自修复，上下文互不污染。
 
 ---
 
-## 2. 本地音视频微服务拓扑
+## 2. 系统模块与进程内引擎拓扑
 
-| 服务标识 | 代码目录 | 端口 | 核心职责 |
+| 模块 / 引擎 | 代码路径 | 运行方式 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| `local-tts` | `src/tts_service` | `8016` | 本地 GPU `Qwen3-TTS-12Hz-1.7B-CustomVoice` 语音合成，支持 `teacher_01` 等讲师音色与 `configs/pronunciation_dict.json` 发音替换 |
-| `local-asr` | `src/asr_service` | `8012` | 本地 GPU `Qwen3-ASR-0.6B` 转写复核 + `Qwen3-ForcedAligner-0.6B` 逐词毫秒强制对齐 |
-| `media-audio` | `src/audio_processing` | `8020` | `POST /audio/pipeline`：分段 TTS → -16 LUFS 响度归一 → 48kHz PCM 采样级精确拼接 → 音频质检 → ASR 术语核对 → 课程绝对时间逐词对齐 |
-| `media-video` | `src/video_production` | `8021` | `POST /video/compose`：时间轴硬校验、零漂移 `xfade` 转场合成、`PlayRes 1920x1080` 雅黑 52px ASS 字幕烧录或软字幕封装 |
-| `media-qa` | `src/media_qa` | `8022` | `POST /media/validate` & `/media/extract-frames`：流规格与全量解码校验、静帧/静音/削波检测、镜头首/中/尾与定间隔关键帧抽取 |
-| `media-render` | `src/visual_render` | `8023` | `POST /render/svg` / `html` / `frames`：Playwright 本机 Chrome 常驻池渲染 1080p PNG，`window.renderAt(seconds)` 确定性帧序列，外网请求零容忍拦截 |
-| `media-motion` | `src/motion_render` | `8024` | Pro 模式动效扩展服务（Remotion `workbuddy` 单任务串行建工程、预览拼图、帧检与 MP4 渲染） |
+| **Web 课程工坊后端** | `src/doc2lecture/server/` | 单进程 FastAPI（`uv run d2l ui`，默认 `127.0.0.1:8765`） | 项目导入/删除、Stage 1~4 全/半自动编排、实时任务队列与取消、人工编辑与 AI 局部修订 API |
+| **Web 课程工坊前端** | `frontend/` → `src/doc2lecture/server/static/` | React 19 + TypeScript (TSX) + Vite 静态打包 | 多资料导入篮、A0~A4 课程大纲与审计修订台、单课生产工坊、实时进度条、样式与声音偏好 |
+| **本地 TTS (GPU)** | `src/tts_service/` | 进程内直调（用完即卸载显存） | `Qwen3-TTS-12Hz-1.7B-CustomVoice` 分段语音合成，内置多讲师音色与 `pronunciation_dict.json` 发音替换 |
+| **本地 ASR & 强制对齐 (GPU)** | `src/asr_service/` | 进程内直调（用完即卸载显存） | `Qwen3-ASR-0.6B` 转写校核 + `Qwen3-ForcedAligner-0.6B` 逐词毫秒绝对时间戳对齐 |
+| **音频流水线** | `src/audio_processing/` | 进程内直调 + `ffmpeg` | 分段 TTS → `-16 LUFS` 响度归一 → 48kHz PCM 采样级精确拼接 → 削波/静音检测 → ASR 术语核对 → 逐词对齐 |
+| **静态与帧序列渲染** | `src/visual_render/` | Playwright 本机 Chrome 复用池（任务后关闭） | SVG → 1080p PNG、HTML `window.renderAt(seconds)` → PNG 帧序列、零外链拦截、DOM 6 项防穿模检测 |
+| **Remotion 动效引擎** | `src/motion_render/` | 直接子进程 `node workbuddy/scripts/wb.mjs`（串行锁） | Pro 模式高阶动效组件 `scene.tsx` 建工程、渲染 MP4 与关键帧探测 |
+| **视频合成与字幕烧录** | `src/video_production/` | 进程内直调 + `ffmpeg` | 时间轴硬校验、image/frames/video 混编、零漂移 `xfade` 转场、主题自适应无底框开源字体 ASS 字幕 |
+| **客观质检与抽帧** | `src/media_qa/` | 进程内直调 + `ffprobe` / `ffmpeg` | 流规格与解码验证、静帧/静音/削波检测、镜头首/中/尾与定间隔关键帧抽取 |
+
+详细本地引擎、模型权重与字体说明见 [MEDIA_SERVICES.md](MEDIA_SERVICES.md)。
 
 ---
 
-## 3. 全链路阶段与产物契约
-
-### 仓库与项目目录规范
+## 3. 仓库与项目目录产物契约
 
 ```text
 Doc2Lecture/
-├── configs/                             # 全局配置、深色科技视觉规范、技术术语发音词典
-├── models/                              # 本地 Qwen3-TTS / ASR / ForcedAligner 权重
-├── services_data/                       # 8020~8024 微服务运行沙箱数据目录
-├── logs/                                # 微服务进程日志与 PID 管理文件
-└── projects/<project_id>/               # 课程生产项目目录（全套可追溯结构化产物）
-    ├── config.yaml                      # 项目级快照配置
-    ├── project_status.json              # 全局确定性状态机（唯一推进依据）
+├── configs/
+│   ├── default_config.yaml              # 全局默认配置（LLM、流水线、TTS、视频参数）
+│   ├── course_style_guide.json          # 护眼白板视觉风格与调色板（字幕自动读取适配）
+│   └── pronunciation_dict.json          # 中英技术术语发音纠偏词典
+├── frontend/                            # React + TypeScript + Vite 前端源码
+├── models/                              # 本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重
+├── services_data/
+│   ├── fonts/                           # 离线开源字体（Noto Sans SC / Subtitle Medium / Inter / JetBrains Mono）
+│   └── motion-render/                   # Remotion workbuddy 临时工程缓存
+├── src/
+│   ├── doc2lecture/                     # 核心编排、CLI (`d2l`)、Stage 1~4、编译器、Web 后端 (`server/`)
+│   ├── tts_service/                     # 本地 GPU TTS 引擎
+│   ├── asr_service/                     # 本地 GPU ASR & ForcedAligner 引擎
+│   ├── audio_processing/                # 音频流水线与核验
+│   ├── visual_render/                   # Playwright 渲染与 DOM 防穿模审计
+│   ├── motion_render/                   # Remotion workbuddy 封装
+│   ├── video_production/                # FFmpeg 合成与主题自适应 ASS 字幕
+│   ├── media_qa/                        # 客观质检与关键帧抽取
+│   └── media_common/                    # 路径沙箱、FFmpeg/Chrome/字体发现与主题色读取
+└── projects/<project_id>/               # 课程项目目录（全套可追溯产物，支持 Web UI 一键删除）
+    ├── config.yaml                      # 项目级配置快照
+    ├── project_status.json              # 项目级确定性状态机（含 execution_mode 与放行列表）
     ├── source/
-    │   ├── original_book.pdf            # 原始或按页区间裁切后的测试 PDF
-    │   └── parsed_pages.json            # 确定性解析的逐页文本、字数与异常页标记
+    │   ├── source_01_*.pdf / *.md       # 导入的多份资料（PDF 支持独立页码切片 + 纯文本）
+    │   └── parsed_pages.json            # A0: 合并逻辑页逐页文本、目录书签与异常页标记
     ├── stage1_curriculum/
-    │   ├── book_structure.json          # A1: 全书章节与页码区间
+    │   ├── book_structure.json          # A1: 全书章节结构与页码区间
     │   ├── chapters/
-    │   │   └── CH-001_knowledge.json    # A2: 单章知识点（KP-CHxxx-xxx）
-    │   ├── knowledge_master.json        # A3: 去重归并后的全书知识主表
-    │   ├── knowledge_dependency.json    # A3: 知识点前置依赖 DAG（程序验无环）
-    │   ├── curriculum_plan.json         # A3: 模块 -> 教学章 -> 课时规划
+    │   │   └── CH-001_knowledge.json    # A2: 单章知识点（自动规范化去重 KP-CHxxx-xxx）
+    │   ├── knowledge_master.json        # A2/A3: 归并后的全书知识主表
+    │   ├── knowledge_dependency.json    # A3: 知识点前置依赖 DAG（程序校验无环）
+    │   ├── curriculum_plan.json         # A3: 模块 -> 教学章 -> 课时规划（支持手改与定向修订）
     │   ├── curriculum_outline.md        # A3: 人类可读课程大纲
-    │   ├── coverage_report.json         # A4: 程序实算的 Core/Important 覆盖率
-    │   └── curriculum_audit.json        # A4: 独立质量审计与修复记录
+    │   ├── coverage_report.json         # A3/A4: 程序实算的 Core / Important / Supplementary 覆盖率
+    │   └── curriculum_audit.json        # A4: 独立教学审计报告（支持逐条采纳修订、一键修订+复审）
     └── lessons/
         └── L001/
-            ├── lesson_status.json       # 单课任务级状态与输入 Hash 缓存
+            ├── lesson_status.json       # 单课状态机（execution_mode、storyboard_mode、放行阶段与 Hash 缓存）
             ├── stage2_script/
-            │   ├── lesson_spec.json     # [Code 派生] 当前课时教学规格（含前后课衔接上下文）
+            │   ├── lesson_spec.json     # [Code 派生] 课时规格与前后课衔接上下文
             │   ├── related_knowledge.json
-            │   ├── material_pack.json   # [Code 拼装] KP + 依赖 + 原书对应页原文
-            │   ├── script_final.json    # 定稿结构化口播讲稿（P-001 统一段落 ID）
-            │   └── script_final.md      # 定稿可读讲稿
+            │   ├── material_pack.json   # [Code 拼装] 目标知识点 + 前置依赖 + 原文切片
+            │   ├── script_final.json    # 定稿口播讲稿（P-001 统一段落 ID，支持手改与 AI 局部修订）
+            │   ├── script_final.md
+            │   └── script_audit_final.json
             ├── stage3_audio_storyboard/
-            │   ├── narration.wav        # [8020] 48kHz 采样级拼接完整配音
-            │   ├── audio_manifest.json  # [8020] 真实毫秒时长与段落起止
-            │   ├── alignment/           # [8020/8012] P-xxx_alignment.json 逐词绝对时间戳
+            │   ├── narration.wav        # 48kHz 采样级拼接完整配音
+            │   ├── audio_manifest.json  # 真实毫秒时长与段落起止
+            │   ├── audio_work/          # 分段 raw / norm WAV（支持单段纠偏重配，其余段复用缓存）
+            │   ├── alignment/           # P-xxx_alignment.json 逐词绝对时间戳
             │   ├── transcript_verify.json
             │   ├── storyboard.json      # [Fast/Pro] 绑定真实音频区间的分镜方案
             │   ├── storyboard.md
-            │   ├── asset_manifest.json  # 待生成视觉资产清单
+            │   ├── asset_manifest.json  # 待生成视觉资产规格清单
             │   ├── timeline.json        # [Code 编译] 零累积误差毫秒时间轴
-            │   ├── lesson.srt           # [Code 编译] 精确对齐字幕
+            │   ├── lesson.srt           # [Code 编译] 词级对齐字幕
             │   └── timeline_validation.json
             └── stage4_production/
-                ├── assets/              # 生成的 SVG 源码与 8023 渲染后的 1080p PNG
+                ├── assets/              # SVG/HTML/TSX 源码与渲染产物（PNG / 帧序列 / MP4）
                 ├── production_assets.json
                 └── delivery/
-                    ├── lesson.mp4       # [8021] 最终合成教学视频
+                    ├── lesson.mp4       # 最终合成 1080p MP4（含无底框主题自适应烧录字幕）
                     ├── lesson.srt       # 交付字幕
                     ├── lesson_report.json
                     ├── media_qa_report.json
-                    ├── frames/          # [8022] 镜头首/中/尾关键帧截图 + frames.json
+                    ├── frames/          # 镜头首/中/尾与定间隔质检抽帧 + frames.json
                     ├── production_manifest.json
                     └── production_report.md
 ```
@@ -92,7 +115,7 @@ Doc2Lecture/
 
 ## 4. 时间轴毫秒编译不变量（TimelineCompiler）
 
-设一节课共有 $N$ 个有序镜头 $S_0, S_1, \dots, S_{N-1}$，每个镜头关联一个连续的真实音频时间区间 $[A_i^{\text{start}}, A_i^{\text{end}}]$（首镜头 $A_0^{\text{start}} = 0$，相邻镜头无缝衔接 $A_{i+1}^{\text{start}} = A_i^{\text{end}}$，段落间 `gap_after_ms` 归入前一段尾部留白）：
+设一节课共有 $N$ 个有序镜头 $S_0, S_1, \dots, S_{N-1}$，每个镜头关联连续的真实音频时间区间 $[A_i^{\text{start}}, A_i^{\text{end}}]$（首镜头 $A_0^{\text{start}} = 0$，相邻镜头无缝衔接 $A_{i+1}^{\text{start}} = A_i^{\text{end}}$，段落间 `gap_after_ms` 归入前一段尾部留白）：
 
 - 若镜头 $i$（$i < N-1$）声明转场 `transition_out = {type, duration_ms: T_i}`：
   - 当 `type == "cut"` 时强制 $T_i = 0$；非 `cut` 转场要求 $0 < T_i \le \min(1000, \frac{1}{3}(A_i^{\text{end}} - A_i^{\text{start}}), \frac{1}{3}(A_{i+1}^{\text{end}} - A_{i+1}^{\text{start}}))$。
@@ -100,18 +123,19 @@ Doc2Lecture/
   - 镜头 $i$ 的视觉持续时长：`duration_ms` $= (A_{i+1}^{\text{start}} - A_i^{\text{start}}) + T_i$
 - 末尾镜头 $N-1$ 无转场：`start_ms` $= A_{N-1}^{\text{start}}$，`duration_ms` $= A_{N-1}^{\text{end}} - A_{N-1}^{\text{start}}$。
 
-由此严格满足 `8021` 视频合成服务的两条硬约束：
-1. 相邻镜头关系恒为 `next.start_ms == prev.start_ms + prev.duration_ms - prev.transition_out.duration_ms`（零空档，重叠恰好等于转场时长）。
+由此严格满足视频合成引擎的两条硬约束：
+1. 相邻镜头恒满足 `next.start_ms == prev.start_ms + prev.duration_ms - prev.transition_out.duration_ms`（零空档，重叠恰好等于转场时长）。
 2. FFmpeg `xfade` 叠加全部转场后的成片总时长恒等于 $\sum \text{duration\_ms} - \sum T_i = A_{N-1}^{\text{end}}$，**跨任意多镜头零音画漂移**。
 
 ---
 
-## 5. Fast 模式与 Pro 动态模式扩展口（`StoryboardStrategy`）
+## 5. Fast 模式与 Pro 动效模式（`StoryboardStrategy`）
 
-通过配置项 `pipeline.storyboard_mode: "fast" | "pro"` 或命令行 `--mode fast|pro` 控制：
+通过项目/单课开关或命令行 `--mode fast|pro` 随时切换：
 
-- **`fast` 模式（当前默认完整实现）**：
-  - `FastSvgStoryboardStrategy`：结合真实音频时长与 `8012` 词级时间戳，若单段配音超过阈值（默认 24 秒）则按句子边界拆分为多个连续 SVG 教学镜头，生成结构化 `storyboard.json` 与 `asset_manifest.json`（`asset_type="svg"`）。
-  - 单资产隔离 SVG 生成：逐个调用 LLM 生成符合 `course_style_guide.json` 的 1920×1080 标准 SVG，先过本地 XML 语法、`viewBox`、外部链接零引用静态闸门，再调 `8023 /render/svg` 渲染 PNG，失败自动带报错信息局部自修复。
-- **`pro` 模式（已预留标准抽象接口与 `MediaServiceGateway` 完整客户端方法）**：
-  - `ProDynamicStoryboardStrategy` 接口：支持产出 `html_anim`（调用 `8023 /render/frames`，强制校验 `window.renderAt(seconds)`）与 `remotion_motion`（调用 `8024 /motion/projects` → `render` → `qa`，内置全局串行互斥锁与 `duration >= scene_duration` 硬校验）。
+- **`fast` 极速模式**：
+  - 结合真实音频时长与词级时间戳，按句子边界切分镜头，产出全静态 SVG 规格（`asset_type="svg"`）。
+  - 逐资产生成 1920×1080 护眼白板 SVG → 静态语法与开源字体校验 → Playwright 离线渲染 PNG + DOM 6 项防穿模检测 → 失败自动带报错信息局部自修复。
+- **`pro` 动效模式（已完整实现）**：
+  - 在同一节课内按镜头教学语义混编 `svg`、`html_anim`（确定性 `window.renderAt(seconds)` 30fps PNG 帧序列）与 `remotion_motion`（直接调用本地 `workbuddy` Remotion CLI 渲染动态 MP4）。
+  - 所有动态镜头均绑定强制对齐的口播关键时间锚点（秒级节奏节拍），确保画面元素出现时机与老师口播内容精确同步，并在 Stage 4 支持单镜头查看源码、手动编辑重渲或 AI 定向重绘。

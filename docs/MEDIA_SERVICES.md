@@ -1,49 +1,69 @@
-# Doc2Lecture 本地音视频微服务说明
+# Doc2Lecture 零端口本地音视频引擎说明
 
-本仓库在 `src/` 下原生实现并集成全部 7 个本地音视频微服务，直接复用项目 `.venv`（Python 3.12 + CUDA）与本机 Node.js / FFmpeg / Chrome，开箱即用。
+本仓库已全面升级为**零端口进程内本地媒体运行时（`LocalMediaRuntime`）**：无需启动或维护任何后台 HTTP 微服务端口，所有音视频与渲染模块均在 `src/` 下原生实现，由 `d2l` CLI 或 `d2l ui` 在同一进程内按需调用，直接复用项目 `.venv`（Python 3.12 + CUDA）与本机 FFmpeg / Chrome / Node.js，任务结束后自动释放 GPU 显存与无头浏览器进程。
 
-## 服务拓扑与端口
+---
 
-| 服务 | 目录 | 端口 | 健康检查 | 接口文档 | 说明 |
-| --- | --- | --- | --- | --- | --- |
-| 本地 TTS (GPU) | `src/tts_service` | `8016` | `/health` | `/docs` | ModelScope `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`，支持 `teacher_01` 等音色映射与 `pronunciation_dict.json` |
-| 本地 ASR & 对齐 (GPU) | `src/asr_service` | `8012` | `/health` | `/docs` | ModelScope `Qwen/Qwen3-ASR-0.6B` + `Qwen/Qwen3-ForcedAligner-0.6B` 逐词毫秒对齐 |
-| 音频处理 | `src/audio_processing` | `8020` | `/audio/health` | `/docs` | `POST /audio/pipeline`：TTS → FFmpeg 响度归一(-16 LUFS) → 采样级精确拼接 → 音频质检 → ASR 复核 → 逐词对齐 |
-| 视频合成 | `src/video_production` | `8021` | `/video/health` | `/docs` | `POST /video/compose`：时间轴硬校验、image/frames/video 混编、零漂移 `xfade` 转场、雅黑 52px 硬/软字幕 |
-| 媒体质检 | `src/media_qa` | `8022` | `/media/health` | `/docs` | `POST /media/validate` / `extract-frames` / `inspect`：规格与解码验收、冻结/静音检测、镜头首中尾抽帧 |
-| 画面渲染 | `src/visual_render` | `8023` | `/render/health` | `/docs` | `POST /render/svg` / `html` / `frames`：Playwright + 本机 Chrome 常驻池、`window.renderAt(seconds)`、零外网请求拦截 |
-| 动效渲染 | `src/motion_render` | `8024` | `/motion/health` | `/docs` | 基于 `fourzkw/dsh-drawai` 的 `workbuddy` (Remotion) 引擎封装，支持单任务串行建工程/预览/渲片/帧检 |
+## 1. 本地引擎模块总览
 
-## 数据与模型目录
+| 模块标识 | 代码目录 | 依赖运行时 | 核心职责 |
+| :--- | :--- | :--- | :--- |
+| `tts` | `src/tts_service` | Python + CUDA | ModelScope `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` 语音合成，支持 `teacher_01` 等 5 种内置讲师音色与 `configs/pronunciation_dict.json` 发音纠偏 |
+| `asr` / `align` | `src/asr_service` | Python + CUDA | ModelScope `Qwen/Qwen3-ASR-0.6B` 转写校核 + `Qwen/Qwen3-ForcedAligner-0.6B` 逐词毫秒绝对时间对齐 |
+| `audio` | `src/audio_processing` | `tts` + `asr` + `ffmpeg` | `run_local_audio_pipeline`：分段 TTS → `-16 LUFS` 响度归一 → 48kHz PCM 采样级精确拼接 → 削波/静音检测 → ASR 术语校核 → 词级强制对齐 |
+| `render` | `src/visual_render` | Playwright + 本机 Chrome | `render_svg_to_png` / `render_html_to_frames`：复用无头 Chrome、拦截全部外网请求、执行 DOM 6 项防穿模布局审计、`window.renderAt(seconds)` 确定性抽帧 |
+| `motion` | `src/motion_render` | Node.js + Remotion (`workbuddy`) | Pro 模式动效渲染，通过全局串行锁直接调用 `node src/motion_render/workbuddy/scripts/wb.mjs` 完成建工程、渲染 MP4 与关键帧探测 |
+| `video` | `src/video_production` | `ffmpeg` + `libass` | `compose_video_sync`：时间轴硬校验、image/frames/video 混编、零漂移 `xfade` 转场、开源字体主题自适应无底框 ASS 字幕烧录或软字幕封装 |
+| `qa` | `src/media_qa` | `ffprobe` + `ffmpeg` | `validate_media_sync` / `extract_frames_sync`：分辨率/帧率/编码验收、全量解码检查、静帧/静音/削波检测、镜头首中尾与定间隔抽帧 |
 
-所有运行时产物统一收敛在仓库本地（已加入 `.gitignore`）：
-- 模型权重：`models/`（`Qwen3-TTS-12Hz-1.7B-CustomVoice`、`Qwen3-ASR-0.6B`、`Qwen3-ForcedAligner-0.6B`）
-- 服务运行数据：`services_data/{audio-processing,visual-render,video-production,media-qa,motion-render}/`
-- 服务日志：`logs/*.log`
+---
 
-## 常用运维命令
+## 2. 模型、字体与运行数据目录
+
+所有运行时资产统一收敛在仓库本地（均由 `src/media_common/env.py` 按相对路径自动解析，无硬编码路径）：
+
+- **GPU 语音与对齐权重**：`models/`
+  - `Qwen3-TTS-12Hz-1.7B-CustomVoice`
+  - `Qwen3-ASR-0.6B`
+  - `Qwen3-ForcedAligner-0.6B`
+- **离线开源商用字体（SIL OFL 1.1）**：`services_data/fonts/`
+  - `NotoSansSC-VF.ttf`（画面排版主字体）
+  - `NotoSansSC-Subtitle-Medium.ttf`（专供 Windows `libass` 的静态 Medium 500 字重字体，家族名 `Noto Sans SC Subtitle`，避免 Variable Font 在 `libass` 中退化为 Thin 100 细体）
+  - `Inter` / `JetBrains Mono`（英文字体与代码等宽字体）
+- **本地动效临时缓存**：`services_data/motion-render/`
+
+---
+
+## 3. 常用环境准备与体检命令
 
 ```powershell
-# 1. 下载/补齐 ModelScope Qwen3 权重
+# 1. 下载/补齐 ModelScope Qwen3 语音与对齐权重到 models/
 uv run python scripts/download_models.py
 
-# 2. 一键启动全部 7 个本地服务
-uv run d2l services start
-# 或仅启动 Fast 模式必需的 6 个服务（不含 8024 动效）
-uv run d2l services start --only tts,asr,audio,video,qa,render
-
-# 3. 检查全部服务与 LLM 健康状态
-uv run d2l services status
+# 2. 检查全部本地运行时依赖（FFmpeg / Chrome / 开源字体 / Qwen3 权重 / Node & Remotion / LLM）
+uv run d2l check-env
+# 如仅检查本地媒体环境（跳过远程 LLM 连通性测试）：
 uv run d2l check-env --no-ping-llm
 
-# 4. 停止全部托管服务
-uv run d2l services stop
+# 3. 启动单进程本地 Web 课程工坊（默认 http://127.0.0.1:8765）
+uv run d2l ui
 ```
 
-## 核心工程特性
+> 说明：如本机未将 `ffmpeg` / `ffprobe` / `chrome` 加入系统 `PATH`，可通过 `.env` 中的 `FFMPEG_PATH`、`FFPROBE_PATH`、`CHROME_PATH` 或 `D2L_FONTS_DIR` 显式指定路径；`media_common/env.py` 也会自动探测常见安装位置。
 
-1. **统一本地目录与零路径硬编码**：所有服务数据路径默认相对当前仓库 `services_data/` 自动解析，无跨盘符或绝对路径硬编码依赖。
-2. **GPU 词级强制对齐**：利用本机 GPU 部署 `Qwen3-ForcedAligner-0.6B`，精准对齐中英混排技术术语（如 ReAct、RAG、MCP、DAG）的毫秒级词时间戳。
-3. **采样级零漂移音频拼接**：`8020` 在 48kHz PCM 上按精确采样点拼接段落与 `gap_ms`，保证 `audio_manifest.json` 与 `narration.wav` 毫秒级一致。
-4. **像素精确 1080p 字幕烧录**：`8021` 将 UTF-8 SRT 编译为 `PlayRes 1920x1080` 的 ASS 样式（Microsoft YaHei 52px、底部居中、安全区 MarginV=44），避免 FFmpeg 默认 SRT 缩放漂移。
-5. **常驻 Chrome 渲染池与零外链拦截**：`8023` 复用单个本机 Chrome 进程 + 隔离 Context，且通过路由钩子拦截并计数全部 `http(s)` 请求，硬保证离线安全。
+---
+
+## 4. 核心工程特性
+
+1. **按需加载与显存自动释放**：
+   - 仅在 Stage 3A 配音对齐阶段加载 Qwen3-TTS 与 Qwen3-ASR / ForcedAligner 到 GPU，每个子引擎执行完毕后立即调用 `unload()` 并清理 CUDA 显存，避免长期占用显卡。
+   - 仅在 Stage 4 渲染阶段启动本机 Chrome，任务结束后自动关闭浏览器池。
+2. **采样级零漂移音频拼接与单段纠偏重配**：
+   - `audio_processing` 在 48kHz 单声道 PCM16 上按精确采样点拼接各段 WAV 与 `gap_ms`，保证 `audio_manifest.json` 与 `narration.wav` 毫秒级完全一致。
+   - 支持在 Web UI Stage 3A 针对单个发音偏差段落修改口播文本或添加 `pronunciation_dict.json` 发音映射后**仅重配该段**，其余段落直接复用缓存 WAV。
+3. **无底框主题自适应开源字幕**：
+   - `video_production` 将 UTF-8 SRT 编译为 `PlayRes 1920x1080` 的 ASS 字幕，使用 `Noto Sans SC Subtitle` 44px、`BorderStyle=1`、`BackColour=&HFF000000`（完全透明、无矩形黑框）、`Shadow=0`，位于底部安全区（`MarginV=40`、`MarginL/R=88`）。
+   - 字幕文字颜色自动读取 `configs/course_style_guide.json` 的 `palette.background_primary` 与 `palette.text_primary` 计算画布感知亮度：浅色白板自动配深炭灰墨色（如 `#1E293B`），深色画布自动切亮色文字（`#F8FAFC`），并配 2px 同画布底色防串色描边。
+4. **离线安全与 DOM 6 项防穿模质检**：
+   - `visual_render` 通过 Playwright 路由拦截全部 `http(s)` 外网请求，硬保证所有 SVG / HTML 视觉资产 100% 离线自包含。
+   - 渲染前自动在真实浏览器 DOM 中检测文本溢出、节点重叠、底部字幕安全区侵入、小字号、高对比度与越界裁切，触发违规即反馈给视觉编码模型自动局部修复。

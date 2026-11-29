@@ -610,6 +610,19 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         status.save(pdir)
         return {"status": "ok", "project": _summarize_project(pdir)}
 
+    @app.delete("/api/projects/{project_id}")
+    async def delete_project(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        running = jobs.active_jobs_for_project(project_id)
+        if running:
+            titles = "、".join(r.title for r in running[:3])
+            raise HTTPException(
+                status_code=409,
+                detail=f"项目 '{project_id}' 当前有正在运行的任务（{titles}），请先取消任务后再删除。",
+            )
+        shutil.rmtree(pdir)
+        return {"status": "ok", "deleted_project_id": project_id}
+
     @app.get("/api/projects/{project_id}")
     async def get_project_detail(project_id: str) -> dict[str, Any]:
         pdir = _project_dir(project_id)
