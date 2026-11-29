@@ -514,6 +514,7 @@ export function A4AuditPanel({
   const [reAuditAfter, setReAuditAfter] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [reAuditing, setReAuditing] = useState(false);
+  const [applyingAll, setApplyingAll] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
 
   const isA4JobRunning = Boolean(
@@ -662,6 +663,23 @@ export function A4AuditPanel({
     }
   }
 
+  async function triggerApplyAllAndReAudit() {
+    if (isRunning || openCount === 0) return;
+    setApplyingAll(true);
+    try {
+      const job = await apiRequest<JobRecord>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/curriculum/apply-all-audit-issues`,
+        { method: 'POST', body: JSON.stringify({ re_audit_after: true }) },
+      );
+      toast(`已启动一键全部修订（${openCount} 条）+ A4 独立复审，下方可查看实时步骤进度`, 'info');
+      onTrackJob(job, () => void onReload());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setApplyingAll(false);
+    }
+  }
+
   async function triggerStandaloneReAudit() {
     if (isRunning) return;
     setReAuditing(true);
@@ -698,6 +716,18 @@ export function A4AuditPanel({
           right={
             <>
               <Badge tone={audit.verdict === 'PASS' ? 'green' : 'amber'}>{audit.verdict}</Badge>
+              {openCount > 0 && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={applyingAll}
+                  disabled={isRunning}
+                  icon={<Sparkles size={14} />}
+                  onClick={() => void triggerApplyAllAndReAudit()}
+                >
+                  一键全部修订 + 复审 ({openCount})
+                </Button>
+              )}
               <Button
                 size="sm"
                 loading={reAuditing || (isA4JobRunning && liveJob?.stage === 'a4_reaudit')}
@@ -707,8 +737,8 @@ export function A4AuditPanel({
               >
                 重新独立复审 A4
               </Button>
-              <Button size="sm" variant="primary" onClick={() => onJumpToA3()}>
-                返回 A3 审校与放行大纲 →
+              <Button size="sm" onClick={() => onJumpToA3()}>
+                返回 A3 大纲 →
               </Button>
             </>
           }
