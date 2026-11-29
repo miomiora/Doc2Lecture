@@ -99,6 +99,7 @@ class RenderSvgRequest(BaseModel):
     width: int = Field(default=1920, ge=64, le=3840)
     height: int = Field(default=1080, ge=64, le=2160)
     background: str = "#0F172A"
+    check_layout: bool = True
 
 
 class RenderHtmlRequest(BaseModel):
@@ -107,6 +108,7 @@ class RenderHtmlRequest(BaseModel):
     width: int = Field(default=1920, ge=64, le=3840)
     height: int = Field(default=1080, ge=64, le=2160)
     at_seconds: float | None = None
+    check_layout: bool = True
 
 
 class RenderFramesRequest(BaseModel):
@@ -116,6 +118,77 @@ class RenderFramesRequest(BaseModel):
     fps: int = Field(default=30, ge=1, le=60)
     width: int = Field(default=1920, ge=64, le=3840)
     height: int = Field(default=1080, ge=64, le=2160)
+    check_layout: bool = True
+
+
+_LAYOUT_AUDIT_JS = """
+(cfg) => {
+  const { width, height } = cfg;
+  function effectiveOpacity(el) {
+    let op = 1.0;
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden') return 0;
+      const v = parseFloat(st.opacity);
+      if (!Number.isNaN(v)) op *= v;
+      if (op < 0.05) return 0;
+      cur = cur.parentElement;
+    }
+    return op;
+  }
+  function ownerLabel(el) {
+    let cur = el;
+    let idPart = '';
+    while (cur && cur !== document.body) {
+      if (cur.id) { idPart = '#' + cur.id; break; }
+      cur = cur.parentElement;
+    }
+    const cls = (typeof el.className === 'string' && el.className.trim())
+      ? '.' + el.className.trim().split(/\\s+/)[0]
+      : '';
+    return `${el.tagName.toLowerCase()}${idPart}${cls}`;
+  }
+  if (!document.body) return null;
+  const textBoxes = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const txt = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+    if (!txt) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = parent.tagName.toLowerCase();
+    if (['script', 'style', 'title', 'desc', 'defs'].includes(tag)) continue;
+    if (parent.closest && parent.closest('defs')) continue;
+    const op = effectiveOpacity(parent);
+    if (op < 0.55) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const r = range.getBoundingClientRect();
+    if (r.width < 6 || r.height < 8) continue;
+    if (r.right > width + 36 || r.left < -36 || r.bottom > height + 36 || r.top < -36) {
+      return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds ${width}x${height} viewport.`;
+    }
+    textBoxes.push({ parent, txt: txt.slice(0, 24), r, area: r.width * r.height });
+  }
+  for (let i = 0; i < textBoxes.length; i++) {
+    for (let j = i + 1; j < textBoxes.length; j++) {
+      const a = textBoxes[i], b = textBoxes[j];
+      if (a.parent === b.parent || a.parent.contains(b.parent) || b.parent.contains(a.parent)) continue;
+      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
+      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
+      if (ix <= 4 || iy <= 4) continue;
+      const inter = ix * iy;
+      const minArea = Math.min(a.area, b.area);
+      if (inter / minArea >= 0.45) {
+        return `Visible text collision (${Math.round((inter / minArea) * 100)}% glyph overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Ensure sibling cards/rows have distinct top/left coordinates (or use Flexbox gap) and set opacity=0 on inactive overlapping items.`;
+      }
+    }
+  }
+  return null;
+}
+"""
 
 
 def _resolve_input_file(rel_or_abs: str) -> Path:
@@ -211,6 +284,14 @@ async def render_svg(req: RenderSvgRequest) -> dict[str, Any]:
                 detail=f"SVG attempted {len(external_reqs)} forbidden external network request(s): {external_reqs[:5]}",
             )
 
+        if req.check_layout:
+            collision_err = await page.evaluate(
+                _LAYOUT_AUDIT_JS,
+                {"width": req.width, "height": req.height},
+            )
+            if collision_err:
+                raise HTTPException(status_code=422, detail=f"SVG layout check failed: {collision_err}")
+
         await page.screenshot(path=str(out_png), type="png", full_page=False)
     finally:
         await context.close()
@@ -297,6 +378,25 @@ async def render_frames(req: RenderFramesRequest) -> dict[str, Any]:
                 status_code=422,
                 detail="HTML animation MUST implement window.renderAt(seconds) for deterministic frame rendering.",
             )
+
+        if req.check_layout:
+            dur_sec = req.duration_ms / 1000.0
+            sample_fracs = (0.15, 0.35, 0.55, 0.75, 0.92)
+            for frac in sample_fracs:
+                t_probe = round(dur_sec * frac, 3)
+                await page.evaluate(
+                    "async (t) => { await window.renderAt(t); await new Promise(r => requestAnimationFrame(() => r())); }",
+                    t_probe,
+                )
+                collision_err = await page.evaluate(
+                    _LAYOUT_AUDIT_JS,
+                    {"width": req.width, "height": req.height},
+                )
+                if collision_err:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Layout collision check failed at t={t_probe}s: {collision_err}",
+                    )
 
         for idx in range(total_frames):
             t_sec = idx / float(req.fps)

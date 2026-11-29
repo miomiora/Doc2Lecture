@@ -89,3 +89,35 @@ def test_video_timeline_validation_detects_gap_and_overlap_mismatch(tmp_path: Pa
     gap_tl.scenes[1].start_ms = 3500
     with pytest.raises(ValueError, match="Gap detected"):
         _validate_timeline(tmp_path, gap_tl)
+
+
+@pytest.mark.asyncio
+async def test_visual_render_layout_collision_gate() -> None:
+    from visual_render.app import _LAYOUT_AUDIT_JS, pool
+
+    browser = await pool.get_browser()
+    context = await browser.new_context(viewport={"width": 1920, "height": 1080})
+    try:
+        page = await context.new_page()
+        stacked_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;'>"
+            "<div id='card0' style='position:absolute;left:260px;top:226px;font-size:30px;'>user 任务描述</div>"
+            "<div id='card1' style='position:absolute;left:260px;top:226px;font-size:30px;'>assistant 工具调用</div>"
+            "</body></html>"
+        )
+        await page.set_content(stacked_html, wait_until="load")
+        err = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080})
+        assert err is not None and "collision" in err
+
+        clean_html = (
+            "<!DOCTYPE html><html><body style='margin:0;width:1920px;height:1080px;position:relative;'>"
+            "<div id='card0' style='position:absolute;left:260px;top:226px;font-size:30px;'>user 任务描述</div>"
+            "<div id='card1' style='position:absolute;left:260px;top:418px;font-size:30px;'>assistant 工具调用</div>"
+            "</body></html>"
+        )
+        await page.set_content(clean_html, wait_until="load")
+        assert await page.evaluate(_LAYOUT_AUDIT_JS, {"width": 1920, "height": 1080}) is None
+    finally:
+        await context.close()
+        await pool.shutdown()
+
