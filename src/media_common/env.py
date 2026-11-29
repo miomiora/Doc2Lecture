@@ -154,15 +154,27 @@ def find_fonts_dir() -> Path | None:
     return None
 
 
-def load_theme_background(default: str = "#FAF8F5") -> str:
-    """Read background_primary hex color from configs/course_style_guide.json."""
+def load_theme_palette() -> dict[str, str]:
+    """Read palette hex colors from configs/course_style_guide.json."""
     style_path = get_repo_root() / "configs" / "course_style_guide.json"
     if style_path.exists():
         try:
             data = json.loads(style_path.read_text(encoding="utf-8"))
-            bg = str(data.get("palette", {}).get("background_primary", "")).strip()
-            if bg.startswith("#") and len(bg) in (4, 7):
-                return bg
+            palette = data.get("palette", {})
+            if isinstance(palette, dict):
+                return {
+                    str(k): str(v).strip()
+                    for k, v in palette.items()
+                    if isinstance(v, str) and v.strip().startswith("#") and len(v.strip()) in (4, 7)
+                }
         except Exception:
             pass
+    return {}
+
+
+def load_theme_background(default: str = "#FAF8F5") -> str:
+    """Read background_primary hex color from configs/course_style_guide.json."""
+    bg = load_theme_palette().get("background_primary", "")
+    if bg:
+        return bg
     return default

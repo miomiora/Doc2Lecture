@@ -54,15 +54,24 @@ def test_srt_to_ass_conversion(tmp_path: Path) -> None:
         "1\n00:00:00,000 --> 00:00:02,500\n第一行测试字幕\n\n2\n00:00:02,500 --> 00:00:05,000\n第二行测试字幕\n",
         encoding="utf-8",
     )
+    # Default light whiteboard theme (#FAF8F5 bg / #1E293B dark charcoal text, no background box)
     ass = tmp_path / "demo.ass"
-    count = _srt_to_ass(srt, ass, width=1920, height=1080)
+    count = _srt_to_ass(srt, ass, width=1920, height=1080, bg_hex="#FAF8F5", text_hex="#1E293B")
     assert count == 2
     content = ass.read_text(encoding="utf-8")
     assert "Noto Sans SC" in content and ",44," in content
     assert "Microsoft YaHei" not in content
-    assert ",3,10,0,2," in content
+    assert "&H003B291E,&H000000FF,&H00F5F8FA,&HFF000000," in content
+    assert ",1,2,0,2," in content  # BorderStyle=1 (no background box), Outline=2, Shadow=0, Align=2
     assert "PlayResX: 1920" in content
     assert "Dialogue: 0,0:00:00.00,0:00:02.50" in content
+
+    # Dark theme auto-adaptation (#0F172A bg -> crisp light #F8FAFC text, still no background box)
+    ass_dark = tmp_path / "demo_dark.ass"
+    _srt_to_ass(srt, ass_dark, width=1920, height=1080, bg_hex="#0F172A", text_hex="#1E293B")
+    dark_content = ass_dark.read_text(encoding="utf-8")
+    assert "&H00FCFAF8,&H000000FF,&H002A170F,&HFF000000," in dark_content
+    assert ",1,2,0,2," in dark_content
 
     flt = _build_ass_filter(ass)
     assert flt.startswith("ass='")

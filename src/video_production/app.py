@@ -21,6 +21,7 @@ from media_common.env import (
     escape_ffmpeg_filter_path,
     find_fonts_dir,
     load_theme_background,
+    load_theme_palette,
     safe_resolve_under,
     sha256_file,
 )
@@ -62,15 +63,79 @@ def _build_ass_filter(ass_path: Path) -> str:
     return f"ass='{escaped_ass}'"
 
 
+def _parse_hex_rgb(hex_color: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Parse #RGB or #RRGGBB hex string into (R, G, B) integers."""
+    s = hex_color.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return fallback
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except ValueError:
+        return fallback
+
+
+def _perceived_luminance(rgb: tuple[int, int, int]) -> float:
+    r, g, b = rgb
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _rgb_to_ass_color(rgb: tuple[int, int, int], alpha: int = 0) -> str:
+    """Convert (R, G, B) + alpha (0=opaque, 255=transparent) into ASS &HAABBGGRR."""
+    r, g, b = rgb
+    a = max(0, min(255, alpha))
+    return f"&H{a:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _resolve_subtitle_colors(
+    bg_hex: str | None = None,
+    text_hex: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve theme-adaptive borderless subtitle colors (Primary, Outline, Back) for ASS.
+
+    Never renders a background box (BackColour is always fully transparent &HFF000000 and BorderStyle=1).
+    - Light visual themes (luminance >= 140, e.g. #FAF8F5 warm whiteboard): dark ink matching theme text_primary
+      (#1E293B) with a subtle canvas-matched halo (#FAF8F5) so text blends cleanly with zero box.
+    - Dark visual themes (luminance < 140, e.g. #0F172A): bright ink (#F8FAFC / light text_primary) with a
+      subtle dark canvas-matched halo.
+    """
+    palette = load_theme_palette() if (bg_hex is None or text_hex is None) else {}
+    eff_bg_hex = (bg_hex or palette.get("background_primary") or "#FAF8F5").strip()
+    eff_text_hex = (text_hex or palette.get("text_primary") or "#1E293B").strip()
+
+    bg_rgb = _parse_hex_rgb(eff_bg_hex, (250, 248, 245))
+    text_rgb = _parse_hex_rgb(eff_text_hex, (30, 41, 59))
+    bg_lum = _perceived_luminance(bg_rgb)
+    text_lum = _perceived_luminance(text_rgb)
+
+    if bg_lum >= 140.0:
+        # Light canvas -> enforce crisp dark charcoal ink
+        if text_lum > 110.0:
+            text_rgb = (30, 41, 59)  # #1E293B
+    else:
+        # Dark canvas -> enforce crisp bright ink
+        if text_lum < 150.0:
+            text_rgb = (248, 250, 252)  # #F8FAFC
+
+    primary_ass = _rgb_to_ass_color(text_rgb, alpha=0)
+    outline_ass = _rgb_to_ass_color(bg_rgb, alpha=0)
+    back_ass = "&HFF000000"  # fully transparent, zero background box
+    return primary_ass, outline_ass, back_ass
+
+
 def _srt_to_ass(
     srt_path: Path,
     ass_path: Path,
     width: int = 1920,
     height: int = 1080,
     font_name: str | None = None,
+    bg_hex: str | None = None,
+    text_hex: str | None = None,
 ) -> int:
-    """Convert UTF-8 SRT to ASS with open-source Noto Sans SC 44px soft-box styling for comfortable reading."""
+    """Convert UTF-8 SRT to ASS with theme-adaptive borderless Noto Sans SC typography (zero background box)."""
     resolved_font = font_name or _resolve_subtitle_font_name()
+    primary_ass, outline_ass, back_ass = _resolve_subtitle_colors(bg_hex=bg_hex, text_hex=text_hex)
     raw = srt_path.read_text(encoding="utf-8-sig")
     blocks = re.split(r"\r?\n\r?\n+", raw.strip())
     events: list[str] = []
@@ -98,9 +163,9 @@ def _srt_to_ass(
         events.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{ass_text}")
 
     font_size = round(44 * (height / 1080.0))
-    margin_v = round(38 * (height / 1080.0))
+    margin_v = round(40 * (height / 1080.0))
     margin_lr = round(88 * (width / 1920.0))
-    box_pad = round(10 * (height / 1080.0))
+    outline_px = max(1, round(2 * (height / 1080.0)))
     header = "\n".join(
         [
             "[Script Info]",
@@ -114,8 +179,8 @@ def _srt_to_ass(
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
             "Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: Default,{resolved_font},{font_size},&H00FCFAF8,&H000000FF,&H283B291E,&H283B291E,"
-            f"0,0,0,0,100,100,0,0,3,{box_pad},0,2,{margin_lr},{margin_lr},{margin_v},1",
+            f"Style: Default,{resolved_font},{font_size},{primary_ass},&H000000FF,{outline_ass},{back_ass},"
+            f"0,0,0,0,100,100,0,0,1,{outline_px},0,2,{margin_lr},{margin_lr},{margin_v},1",
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
