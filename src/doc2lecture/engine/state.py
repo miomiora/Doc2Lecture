@@ -70,6 +70,7 @@ class ProjectStatus(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     current_stage: str = "initialized"
+    execution_mode: str = "semi_auto"  # "auto" | "semi_auto"
     curriculum_approved: bool = False
     approved_lessons: list[str] = Field(default_factory=list)  # Empty means all lessons when approved
     steps: dict[str, StepRecord] = Field(default_factory=dict)
@@ -99,6 +100,9 @@ class LessonStatus(BaseModel):
     lesson_id: str
     updated_at: str = Field(default_factory=utc_now_iso)
     current_stage: str = "pending"
+    execution_mode: str = "semi_auto"  # "auto" | "semi_auto"
+    storyboard_mode: str = "fast"      # "fast" | "pro"
+    approved_stages: list[str] = Field(default_factory=list)  # e.g. ["stage2", "stage3"]
     audio_review_accepted: bool = False
     steps: dict[str, StepRecord] = Field(default_factory=dict)
     unresolved_issues: list[str] = Field(default_factory=list)

@@ -18,11 +18,18 @@
 uv sync --extra dev
 Copy-Item .env.example .env
 
-# 2. 一键体检本地运行环境（LLM / FFmpeg / Chrome / 开源字体 / Qwen3 权重 / Remotion）
+# 2. 启动单进程本地 Web 课程工坊（推荐：支持多 PDF / 纯文本拖入、每阶段审核/手改、全自动/半自动步进）
+uv run d2l ui
+
+# 如需开发前端 TSX（React + TypeScript + Vite，位于 web/ 目录）：
+# npm --prefix web run dev     # 开发热更新（代理 /api 与 /fonts 到 127.0.0.1:8765）
+# npm --prefix web run build   # 编译静态产物到 src/doc2lecture/web/static/
+
+# 3. 或者使用纯命令行：一键体检本地运行环境（LLM / FFmpeg / Chrome / 开源字体 / Qwen3 权重 / Remotion）
 uv run d2l check-env
 
-# 3. 初始化项目（支持直接用 --start-page / --end-page 截取大 PDF 的指定小节试产）
-uv run d2l init react_demo --pdf path\to\book.pdf --start-page 21 --end-page 25
+# 4. 初始化项目（支持多个 PDF 切片 + .txt / .md 纯文本组合导入）
+uv run d2l init react_demo --source path\to\book.pdf:21-25 --source path\to\notes.md
 
 # 4. 阶段 1：知识提取与课程规划
 uv run d2l stage1 react_demo

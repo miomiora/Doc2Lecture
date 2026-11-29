@@ -455,5 +455,45 @@ def cmd_status(
         console.print(ltable)
 
 
+@app.command("ui")
+def cmd_ui(
+    host: Annotated[str, typer.Option("--host", help="监听地址（仅建议本机回环地址）")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", "-p", help="本地 Web 界面端口")] = 8765,
+    projects_root: Annotated[Path, typer.Option("--projects-root", help="课程项目根目录")] = Path("projects"),
+    open_browser: Annotated[bool, typer.Option("--open/--no-open", help="启动后自动打开默认浏览器")] = True,
+) -> None:
+    """启动单进程本地 Web 课程生产工坊（React TSX 界面 + 零端口进程内本地引擎）。"""
+    import threading
+    import time
+    import webbrowser
+
+    import uvicorn
+
+    from doc2lecture.web.app import create_web_app
+
+    url = f"http://{host}:{port}"
+    console.print(
+        Panel(
+            f"本地 Web 工坊地址：[bold cyan]{url}[/bold cyan]\n"
+            f"项目目录：{projects_root.resolve()}\n"
+            "架构模式：单进程 Web + 零端口进程内音视频引擎（按 Ctrl+C 停止）",
+            title="Doc2Lecture 本地知识网课工坊",
+        )
+    )
+
+    if open_browser:
+        def _open_soon() -> None:
+            time.sleep(0.9)
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        threading.Thread(target=_open_soon, daemon=True).start()
+
+    web_app = create_web_app(projects_root=projects_root)
+    uvicorn.run(web_app, host=host, port=port, log_level="info")
+
+
 if __name__ == "__main__":
     app()

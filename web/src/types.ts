@@ -1,0 +1,361 @@
+export type ViewKey = 'projects' | 'curriculum' | 'studio' | 'settings';
+export type ExecutionMode = 'auto' | 'semi_auto';
+export type StoryboardMode = 'fast' | 'pro';
+export type AssetType = 'svg' | 'html_anim' | 'remotion_motion';
+export type JobStatus = 'PENDING' | 'RUNNING' | 'PAUSED_FOR_REVIEW' | 'SUCCESS' | 'FAILED';
+
+export interface EnvComponent {
+  id: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface EnvHealth {
+  llm: { ok: boolean; detail: string };
+  components: EnvComponent[];
+}
+
+export interface JobRecord {
+  job_id: string;
+  scope_key: string;
+  title: string;
+  status: JobStatus;
+  stage?: string;
+  created_at?: string;
+  started_at?: string;
+  ended_at?: string;
+  logs: string[];
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+}
+
+export interface SourceFileSummary {
+  doc_id?: string;
+  filename: string;
+  doc_type: 'pdf' | 'text' | string;
+  page_count?: number;
+  start_page?: number;
+  end_page?: number;
+}
+
+export interface ProjectLessonSummary {
+  lesson_id: string;
+  lesson_title: string;
+  module_id: string;
+  chapter_id: string;
+  duration_minutes: number;
+  current_stage: string;
+  execution_mode: ExecutionMode;
+  is_delivered: boolean;
+  actual_duration_ms?: number | null;
+}
+
+export interface ProjectSummary {
+  project_id: string;
+  course_title: string;
+  current_stage: string;
+  execution_mode: ExecutionMode;
+  curriculum_approved: boolean;
+  approved_lessons: string[];
+  updated_at: string;
+  total_pages: number;
+  source_files: SourceFileSummary[];
+  suspect_pages: number[];
+  lesson_count: number;
+  delivered_count: number;
+  core_coverage?: number | null;
+  lessons: ProjectLessonSummary[];
+  active_job?: JobRecord | null;
+}
+
+export interface CurriculumLesson {
+  lesson_id: string;
+  lesson_title: string;
+  duration_minutes: number;
+  is_optional?: boolean;
+  learning_objectives: string[];
+  knowledge_points: string[];
+  prerequisites?: string[];
+  teaching_sequence?: string[];
+  teaching_method?: string[];
+  visualization_requirements?: string[];
+  practical_examples?: string[];
+  [key: string]: unknown;
+}
+
+export interface CurriculumChapter {
+  chapter_id: string;
+  chapter_title: string;
+  lessons: CurriculumLesson[];
+}
+
+export interface CurriculumModule {
+  module_id: string;
+  module_title: string;
+  chapters: CurriculumChapter[];
+}
+
+export interface CurriculumPlan {
+  course_title: string;
+  target_audience?: string;
+  modules: CurriculumModule[];
+  [key: string]: unknown;
+}
+
+export interface CoverageReport {
+  core?: { coverage_rate: number; covered?: number; covered_count?: number; total: number };
+  important?: { coverage_rate: number; covered?: number; covered_count?: number; total: number };
+  extended?: { coverage_rate: number; covered?: number; covered_count?: number; total: number };
+}
+
+export interface CurriculumAudit {
+  verdict: string;
+  summary?: string;
+  issues?: Array<{ severity?: string; description?: string; suggestion?: string }>;
+}
+
+export interface KnowledgePoint {
+  knowledge_id: string;
+  name: string;
+  importance?: string;
+  description?: string;
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  toc: Array<Record<string, unknown>>;
+  curriculum_plan: CurriculumPlan | null;
+  coverage_report: CoverageReport | null;
+  curriculum_audit: CurriculumAudit | null;
+  knowledge_master: { knowledge_points?: KnowledgePoint[] } | null;
+  dependency_graph: { edges?: Array<Record<string, unknown>> } | null;
+}
+
+export interface ScriptParagraph {
+  paragraph_id: string;
+  segment_title: string;
+  related_knowledge_ids: string[];
+  narration: string;
+  teaching_purpose: string;
+  estimated_duration_seconds?: number;
+  visual_hint?: string;
+  [key: string]: unknown;
+}
+
+export interface LessonScript {
+  lesson_id: string;
+  title: string;
+  version: number;
+  paragraphs: ScriptParagraph[];
+  [key: string]: unknown;
+}
+
+export interface ScriptAudit {
+  verdict?: string;
+  technical_verdict?: string;
+  pedagogical_verdict?: string;
+  overall_verdict?: string;
+  summary?: string;
+  issues?: Array<{
+    severity?: string;
+    category?: string;
+    paragraph_id?: string;
+    description?: string;
+    suggestion?: string;
+  }>;
+}
+
+export interface AudioParagraph {
+  paragraph_id: string;
+  narration?: string;
+  status?: string;
+  audio_path?: string;
+  playback_url?: string;
+  duration_ms: number;
+  start_ms?: number;
+  end_ms?: number;
+}
+
+export interface TranscriptMismatch {
+  paragraph_id?: string;
+  expected?: string;
+  recognized?: string;
+  term?: string;
+  severity?: string;
+  detail?: string;
+}
+
+export interface TranscriptVerify {
+  lesson_id?: string;
+  transcript_recommendation?: 'accept' | 'manual_review' | 'regenerate';
+  term_mismatches?: TranscriptMismatch[];
+  summary?: string;
+}
+
+export interface StoryboardScene {
+  scene_id: string;
+  sequence: number;
+  paragraph_ids: string[];
+  knowledge_ids?: string[];
+  narration: string;
+  audio_start_ms: number;
+  audio_end_ms: number;
+  visual_type?: string;
+  visual_purpose: string;
+  visual_description: string;
+  composition: string;
+  on_screen_text?: string[];
+  asset_ids: string[];
+  [key: string]: unknown;
+}
+
+export interface Storyboard {
+  lesson_id: string;
+  mode?: string;
+  total_audio_ms: number;
+  scenes: StoryboardScene[];
+  [key: string]: unknown;
+}
+
+export interface AssetSpec {
+  asset_id: string;
+  scene_ids: string[];
+  asset_type: AssetType;
+  visual_type?: string;
+  title: string;
+  description: string;
+  composition?: string;
+  on_screen_text?: string[];
+  width: number;
+  height: number;
+  duration_ms: number;
+  remotion_style?: string | null;
+  [key: string]: unknown;
+}
+
+export interface AssetManifest {
+  lesson_id: string;
+  assets: AssetSpec[];
+  [key: string]: unknown;
+}
+
+export interface ProducedAsset {
+  asset_id: string;
+  scene_ids?: string[];
+  asset_type: AssetType;
+  render_status: string;
+  rendered_path?: string;
+  source_code_path?: string;
+  preview_url?: string | null;
+  has_source?: boolean;
+  repair_attempts?: number;
+  error_message?: string;
+  [key: string]: unknown;
+}
+
+export interface TimelineSceneSegment {
+  scene_id: string;
+  start_ms: number;
+  duration_ms: number;
+}
+
+export interface LessonDetail {
+  project_id: string;
+  lesson_id: string;
+  lesson_meta: Partial<CurriculumLesson> & { lesson_id: string; lesson_title: string };
+  lesson_status: {
+    project_id: string;
+    lesson_id: string;
+    current_stage: string;
+    execution_mode: ExecutionMode;
+    storyboard_mode: StoryboardMode;
+    approved_stages: string[];
+    audio_review_accepted?: boolean;
+    unresolved_issues?: string[];
+  };
+  stage_flags: {
+    stage2_done: boolean;
+    stage2_approved: boolean;
+    stage3_done: boolean;
+    stage3_approved: boolean;
+    stage4_done: boolean;
+  };
+  stage2: {
+    lesson_spec: Record<string, unknown> | null;
+    script_final: LessonScript | null;
+    script_audit: ScriptAudit | null;
+  };
+  stage3: {
+    audio_manifest: { paragraphs?: AudioParagraph[]; total_duration_ms?: number } | null;
+    transcript_verify: TranscriptVerify | null;
+    storyboard: Storyboard | null;
+    asset_manifest: AssetManifest | null;
+    timeline: {
+      profile?: string;
+      scenes?: TimelineSceneSegment[];
+    } | null;
+    timeline_validation: { is_valid?: boolean; drift_ms?: number; errors?: string[]; warnings?: string[] } | null;
+    narration_url: string | null;
+  };
+  stage4: {
+    production_assets: { assets?: ProducedAsset[] } | null;
+    production_manifest: {
+      total_duration_ms?: number;
+      video_path?: string;
+      storyboard_mode?: string;
+      scene_count?: number;
+      asset_count?: number;
+      qa_status?: string;
+      [key: string]: unknown;
+    } | null;
+    media_qa_report: {
+      overall_status?: string;
+      anomalies?: Array<Record<string, unknown>>;
+      warning_assessment?: string[];
+      [key: string]: unknown;
+    } | null;
+    frames_manifest: Record<string, unknown> | null;
+    video_url: string | null;
+    srt_text: string;
+  };
+  active_job?: JobRecord | null;
+}
+
+export interface ThemePreset {
+  style_id: string;
+  style_name: string;
+  palette: {
+    background_primary: string;
+    background_card: string;
+    border_subtle: string;
+    text_primary: string;
+    accent_primary: string;
+    [key: string]: string;
+  };
+}
+
+export interface VoiceOption {
+  id: string;
+  name: string;
+  desc: string;
+}
+
+export interface SettingsResponse {
+  config: {
+    video?: { subtitle_mode?: string; max_subtitle_chars_per_line?: number };
+    tts?: { voice_id?: string; gap_ms?: number };
+    pipeline?: {
+      storyboard_mode?: StoryboardMode;
+      max_scene_seconds_pro?: number;
+      enable_vision_qa?: boolean;
+    };
+    llm?: {
+      base_url?: string;
+      default_model?: string;
+      role_models?: Record<string, string>;
+    };
+  };
+  style_guide: { style_id?: string; style_name?: string; palette?: Record<string, string> };
+  theme_presets: ThemePreset[];
+  pronunciation_terms: Record<string, string>;
+  voices: VoiceOption[];
+}

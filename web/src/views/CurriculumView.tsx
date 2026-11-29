@@ -1,0 +1,553 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, Edit3, Play, RefreshCw, Save, X } from 'lucide-react';
+import { apiRequest } from '../api/client';
+import { Badge, Button, Card, CardHeader, Topbar, useToast } from '../components';
+import type {
+  CurriculumLesson,
+  CurriculumPlan,
+  JobRecord,
+  ProjectDetail,
+  ProjectSummary,
+  ViewKey,
+} from '../types';
+
+export interface CurriculumViewProps {
+  projectId: string | null;
+  projects: ProjectSummary[];
+  onSelectProject: (projectId: string) => void;
+  onProjectDetailLoaded: (detail: ProjectDetail) => void;
+  onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
+  onTrackJob: (job: JobRecord, onDone?: () => void) => void;
+}
+
+export function CurriculumView({
+  projectId,
+  projects,
+  onSelectProject,
+  onProjectDetailLoaded,
+  onNavigate,
+  onTrackJob,
+}: CurriculumViewProps) {
+  const { toast } = useToast();
+  const effectivePid = projectId || projects[0]?.project_id || null;
+
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  // Inline LessonSpec edit draft
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftDuration, setDraftDuration] = useState(12);
+  const [draftObjectives, setDraftObjectives] = useState('');
+  const [draftVisReqs, setDraftVisReqs] = useState('');
+  const [draftExamples, setDraftExamples] = useState('');
+
+  const loadDetail = useCallback(async () => {
+    if (!effectivePid) {
+      setDetail(null);
+      return;
+    }
+    setLoading(true);
+    try {
+      const d = await apiRequest<ProjectDetail>(`/api/projects/${encodeURIComponent(effectivePid)}`);
+      setDetail(d);
+      onProjectDetailLoaded(d);
+
+      const allIds: string[] = [];
+      for (const m of d.curriculum_plan?.modules || []) {
+        for (const ch of m.chapters || []) {
+          for (const les of ch.lessons || []) {
+            allIds.push(les.lesson_id);
+          }
+        }
+      }
+      setCheckedIds(
+        new Set(d.approved_lessons && d.approved_lessons.length ? d.approved_lessons : allIds),
+      );
+      setSelectedLessonId((cur) => (cur && allIds.includes(cur) ? cur : allIds[0] || null));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [effectivePid, onProjectDetailLoaded, toast]);
+
+  useEffect(() => {
+    if (effectivePid && effectivePid !== projectId) {
+      onSelectProject(effectivePid);
+    }
+    void loadDetail();
+  }, [effectivePid, projectId, onSelectProject, loadDetail]);
+
+  const flatLessons = useMemo(() => {
+    const out: Array<{ moduleTitle: string; chapterTitle: string; lesson: CurriculumLesson }> = [];
+    for (const m of detail?.curriculum_plan?.modules || []) {
+      for (const ch of m.chapters || []) {
+        for (const les of ch.lessons || []) {
+          out.push({ moduleTitle: m.module_title, chapterTitle: ch.chapter_title, lesson: les });
+        }
+      }
+    }
+    return out;
+  }, [detail]);
+
+  const selectedEntry =
+    flatLessons.find((x) => x.lesson.lesson_id === selectedLessonId) || flatLessons[0] || null;
+
+  const kpMap = useMemo(() => {
+    const map: Record<string, { name: string; importance?: string }> = {};
+    for (const kp of detail?.knowledge_master?.knowledge_points || []) {
+      map[kp.knowledge_id] = kp;
+    }
+    return map;
+  }, [detail]);
+
+  const lessonStatusMap = useMemo(() => {
+    return Object.fromEntries((detail?.lessons || []).map((l) => [l.lesson_id, l]));
+  }, [detail]);
+
+  function startEdit(les: CurriculumLesson) {
+    setDraftTitle(les.lesson_title);
+    setDraftDuration(les.duration_minutes || 12);
+    setDraftObjectives((les.learning_objectives || []).join('\n'));
+    setDraftVisReqs((les.visualization_requirements || []).join('\n'));
+    setDraftExamples((les.practical_examples || []).join('\n'));
+    setEditing(true);
+  }
+
+  async function saveLessonEdit() {
+    if (!detail?.curriculum_plan || !selectedEntry) return;
+    setSaving(true);
+    try {
+      const updatedPlan: CurriculumPlan = structuredClone(detail.curriculum_plan);
+      for (const m of updatedPlan.modules) {
+        for (const ch of m.chapters) {
+          for (const les of ch.lessons) {
+            if (les.lesson_id === selectedEntry.lesson.lesson_id) {
+              les.lesson_title = draftTitle.trim() || les.lesson_title;
+              les.duration_minutes = Math.max(3, Math.min(90, Number(draftDuration) || 12));
+              les.learning_objectives = draftObjectives
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean);
+              les.visualization_requirements = draftVisReqs
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean);
+              les.practical_examples = draftExamples
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean);
+            }
+          }
+        }
+      }
+      const res = await apiRequest<{ warnings?: string[] }>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/curriculum`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ curriculum_plan: updatedPlan }),
+        },
+      );
+      setEditing(false);
+      toast(
+        res.warnings?.length
+          ? `大纲已保存（注意：${res.warnings[0]}）`
+          : '课程大纲修改已保存并重新校验覆盖率',
+        res.warnings?.length ? 'amber' : 'success',
+      );
+      await loadDetail();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function runStage1() {
+    if (!detail) return;
+    try {
+      const job = await apiRequest<JobRecord>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/stage1/run`,
+        { method: 'POST', body: JSON.stringify({ force: Boolean(detail.curriculum_plan) }) },
+      );
+      toast('已启动 Stage 1 课程规划任务', 'info');
+      onTrackJob(job, () => void loadDetail());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async function approveCurriculum() {
+    if (!detail) return;
+    if (!checkedIds.size) {
+      toast('请至少勾选 1 节要放行的课程', 'error');
+      return;
+    }
+    try {
+      await apiRequest(`/api/projects/${encodeURIComponent(detail.project_id)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ lessons: Array.from(checkedIds) }),
+      });
+      toast(`已放行 ${checkedIds.size} 节课，正在进入单课生产工坊！`, 'success');
+      const targetLid = selectedLessonId || Array.from(checkedIds)[0];
+      onNavigate('studio', { projectId: detail.project_id, lessonId: targetLid });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  function toggleChecked(lid: string) {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(lid)) next.delete(lid);
+      else next.add(lid);
+      return next;
+    });
+  }
+
+  const plan = detail?.curriculum_plan;
+  const cov = detail?.coverage_report;
+  const totalMin = flatLessons.reduce((acc, x) => acc + (x.lesson.duration_minutes || 0), 0);
+  const corePct = cov ? Math.round((cov.core?.coverage_rate ?? 1) * 100) : 100;
+  const edgeCount = detail?.dependency_graph?.edges?.length || 0;
+
+  return (
+    <>
+      <Topbar
+        crumb={
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>课程项目 /</span>
+            {projects.length > 1 ? (
+              <select
+                className="select"
+                style={{ width: 'auto', padding: '2px 8px', fontSize: 12 }}
+                value={effectivePid || ''}
+                onChange={(e) => onSelectProject(e.target.value)}
+              >
+                {projects.map((p) => (
+                  <option key={p.project_id} value={p.project_id}>
+                    {p.project_id} · {p.course_title}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="mono">{effectivePid || '未选择'}</span>
+            )}
+          </div>
+        }
+        title="Stage 1 · 课程大纲规划与人工放行闸门"
+        actions={
+          <>
+            <Button
+              disabled={!detail}
+              icon={plan ? <RefreshCw size={14} /> : <Play size={14} />}
+              onClick={runStage1}
+            >
+              {plan ? '重跑 Stage 1' : '运行 Stage 1 规划'}
+            </Button>
+            <Button
+              variant="success"
+              disabled={!plan}
+              icon={<Check size={15} />}
+              onClick={approveCurriculum}
+            >
+              放行已选 {checkedIds.size} 节课生产
+            </Button>
+          </>
+        }
+      />
+
+      <main className="content-scroll">
+        {!effectivePid ? (
+          <Card>暂无项目，请先在「课程项目」中导入资料。</Card>
+        ) : loading && !detail ? (
+          <Card>正在加载 Stage 1 课程规划…</Card>
+        ) : !plan ? (
+          <Card style={{ textAlign: 'center', padding: '48px 24px' }}>
+            <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+              尚未生成 Stage 1 课程规划
+            </div>
+            <div className="card-sub" style={{ marginBottom: 18 }}>
+              已解析资料共 {detail?.total_pages || 0} 页，点击下方按钮自动提取知识点并生成课程大纲
+            </div>
+            <Button variant="primary" icon={<Play size={15} />} onClick={runStage1}>
+              开始提取知识点并规划课程大纲
+            </Button>
+          </Card>
+        ) : (
+          <>
+            {/* 4 KPI Cards */}
+            <div className="grid-4" style={{ marginBottom: 20 }}>
+              <Card>
+                <div className="card-sub">核心知识点覆盖率</div>
+                <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--accent-green)', marginTop: 4 }}>
+                  {corePct}%
+                </div>
+                <div className="card-sub">
+                  Core{' '}
+                  {cov?.core?.covered_count ??
+                    cov?.core?.covered ??
+                    (cov?.core ? Math.round((cov.core.coverage_rate ?? 0) * cov.core.total) : '-')}{' '}
+                  / {cov?.core?.total ?? '-'}
+                </div>
+              </Card>
+              <Card>
+                <div className="card-sub">规划课时总数</div>
+                <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>
+                  {flatLessons.length} 节
+                </div>
+                <div className="card-sub">预计总时长 {totalMin} 分钟</div>
+              </Card>
+              <Card>
+                <div className="card-sub">前置依赖关系</div>
+                <div style={{ fontSize: 28, fontWeight: 700, marginTop: 4 }}>{edgeCount} 条</div>
+                <div className="card-sub">知识点 DAG 拓扑无环</div>
+              </Card>
+              <Card>
+                <div className="card-sub">大纲审计结论</div>
+                <div style={{ marginTop: 10 }}>
+                  <Badge
+                    tone={
+                      detail?.curriculum_audit?.verdict === 'PASS'
+                        ? 'green'
+                        : detail?.curriculum_audit
+                          ? 'amber'
+                          : 'gray'
+                    }
+                  >
+                    {detail?.curriculum_audit?.verdict || '已规划'}
+                  </Badge>
+                </div>
+                <div className="card-sub" style={{ marginTop: 6 }}>
+                  {detail?.curriculum_approved ? '✓ 已人工放行' : '⏸ 等待勾选放行'}
+                </div>
+              </Card>
+            </div>
+
+            {/* Split Tree + Lesson Spec Inspector */}
+            <div className="split-main-aside">
+              <Card>
+                <CardHeader
+                  title={plan.course_title}
+                  subtitle="勾选要生产的课时，点击任意课时可在右侧审核或手动修改其大纲规格"
+                  right={
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <Button
+                        size="sm"
+                        onClick={() => setCheckedIds(new Set(flatLessons.map((x) => x.lesson.lesson_id)))}
+                      >
+                        全选
+                      </Button>
+                      <Button size="sm" onClick={() => setCheckedIds(new Set())}>
+                        清空
+                      </Button>
+                    </div>
+                  }
+                />
+
+                {plan.modules.map((mod) => (
+                  <div key={mod.module_id} style={{ marginBottom: 14 }}>
+                    <div
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: 'var(--bg-canvas)',
+                        fontSize: 13,
+                        fontWeight: 700,
+                        color: 'var(--text-secondary)',
+                        marginBottom: 8,
+                      }}
+                    >
+                      {mod.module_id} · {mod.module_title}
+                    </div>
+                    {mod.chapters.flatMap((ch) => ch.lessons).map((les) => {
+                      const isSel = selectedEntry?.lesson.lesson_id === les.lesson_id;
+                      const st = lessonStatusMap[les.lesson_id];
+                      return (
+                        <div
+                          key={les.lesson_id}
+                          className={`lesson-row-card ${isSel ? 'selected' : ''}`.trim()}
+                          onClick={() => {
+                            setSelectedLessonId(les.lesson_id);
+                            setEditing(false);
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <input
+                              type="checkbox"
+                              checked={checkedIds.has(les.lesson_id)}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => toggleChecked(les.lesson_id)}
+                            />
+                            <Badge tone="blue">{les.lesson_id}</Badge>
+                            <strong style={{ flex: 1 }}>{les.lesson_title}</strong>
+                            <span className="card-sub">{les.duration_minutes} 分钟</span>
+                            {st?.is_delivered && <Badge tone="green">✓ 已出片</Badge>}
+                          </div>
+                          <div
+                            className="card-sub"
+                            style={{ marginTop: 6, paddingLeft: 24, lineHeight: 1.5 }}
+                          >
+                            {(les.learning_objectives || []).join(' · ') || '点击右侧查看或编辑本课大纲'}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </Card>
+
+              {/* Right Inspector & Inline Manual Editor */}
+              <Card>
+                {selectedEntry ? (
+                  <>
+                    <CardHeader
+                      title={`${selectedEntry.lesson.lesson_id} 课时规格`}
+                      subtitle={selectedEntry.chapterTitle}
+                      right={
+                        !editing ? (
+                          <Button
+                            size="sm"
+                            icon={<Edit3 size={13} />}
+                            onClick={() => startEdit(selectedEntry.lesson)}
+                          >
+                            手动编辑
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<X size={13} />}
+                            onClick={() => setEditing(false)}
+                          >
+                            取消
+                          </Button>
+                        )
+                      }
+                    />
+
+                    {!editing ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                        <div>
+                          <div className="field-label">课时标题</div>
+                          <div style={{ fontWeight: 700, fontSize: 15 }}>
+                            {selectedEntry.lesson.lesson_title}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="field-label">学习目标</div>
+                          <ul style={{ paddingLeft: 18, color: 'var(--text-secondary)', fontSize: 13 }}>
+                            {(selectedEntry.lesson.learning_objectives || []).map((obj, idx) => (
+                              <li key={idx} style={{ marginBottom: 4 }}>{obj}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        {(selectedEntry.lesson.visualization_requirements || []).length > 0 && (
+                          <div>
+                            <div className="field-label">白板可视化建议</div>
+                            <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+                              {(selectedEntry.lesson.visualization_requirements || []).join('；')}
+                            </div>
+                          </div>
+                        )}
+                        <div>
+                          <div className="field-label">
+                            绑定知识点（{(selectedEntry.lesson.knowledge_points || []).length}）
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            {(selectedEntry.lesson.knowledge_points || []).map((kid) => (
+                              <Badge key={kid} tone="blue">
+                                {kid} {kpMap[kid]?.name ? `· ${kpMap[kid].name}` : ''}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
+                        <div style={{ paddingTop: 10, borderTop: '1px solid var(--bg-subtle)' }}>
+                          <Button
+                            variant="primary"
+                            style={{ width: '100%' }}
+                            onClick={() =>
+                              onNavigate('studio', {
+                                projectId: detail!.project_id,
+                                lessonId: selectedEntry.lesson.lesson_id,
+                              })
+                            }
+                          >
+                            进入 {selectedEntry.lesson.lesson_id} 单课生产工坊 →
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        <div>
+                          <label className="field-label">课时标题</label>
+                          <input
+                            className="input"
+                            value={draftTitle}
+                            onChange={(e) => setDraftTitle(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">建议时长（分钟）</label>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={3}
+                            max={90}
+                            value={draftDuration}
+                            onChange={(e) => setDraftDuration(Number(e.target.value))}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">学习目标（每行一条）</label>
+                          <textarea
+                            className="textarea"
+                            rows={3}
+                            value={draftObjectives}
+                            onChange={(e) => setDraftObjectives(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">可视化要求（每行一条）</label>
+                          <textarea
+                            className="textarea"
+                            rows={2}
+                            value={draftVisReqs}
+                            onChange={(e) => setDraftVisReqs(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">实战案例（每行一条）</label>
+                          <textarea
+                            className="textarea"
+                            rows={3}
+                            value={draftExamples}
+                            onChange={(e) => setDraftExamples(e.target.value)}
+                          />
+                        </div>
+                        <Button
+                          variant="primary"
+                          loading={saving}
+                          icon={<Save size={14} />}
+                          onClick={saveLessonEdit}
+                        >
+                          保存大纲修改并校验覆盖率
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="card-sub">请从左侧选择一节课</div>
+                )}
+              </Card>
+            </div>
+          </>
+        )}
+      </main>
+    </>
+  );
+}

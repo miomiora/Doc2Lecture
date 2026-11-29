@@ -1,0 +1,1307 @@
+"""Single-process local Web UI & API server (`d2l ui`).
+
+Serves the warm-whiteboard SPA frontend, local open-source fonts, media streams,
+and full Stage 1~4 review / manual-edit / full-auto & semi-auto step-gate APIs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from doc2lecture.compilers.pdf_parser import (
+    SUPPORTED_SOURCE_EXTS,
+    parse_source_documents,
+    slice_pdf_book,
+)
+from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
+from doc2lecture.config import get_repo_root, load_app_config
+from doc2lecture.engine.gates import (
+    compute_and_validate_curriculum,
+    validate_html_anim_code,
+    validate_lesson_script,
+    validate_remotion_tsx_code,
+    validate_storyboard_and_assets,
+    validate_svg_code,
+)
+from doc2lecture.engine.state import (
+    LessonStatus,
+    ProjectStatus,
+    StepRecord,
+    TaskStatus,
+    compute_inputs_hash,
+    utc_now_iso,
+)
+from doc2lecture.gateways.llm_client import OpenAICompatClient
+from doc2lecture.gateways.media_gateway import LocalMediaRuntime
+from doc2lecture.prompts import SCRIPT_REVISER_SYSTEM
+from doc2lecture.schemas.stage1 import (
+    CurriculumPlan,
+    KnowledgeDependencyGraph,
+    KnowledgeMaster,
+)
+from doc2lecture.schemas.stage2 import LessonScript, LessonSpec, RelatedKnowledgePack
+from doc2lecture.schemas.stage3 import (
+    AssetManifest,
+    AudioManifest,
+    ParagraphAlignment,
+    Storyboard,
+)
+from doc2lecture.stages.stage1_curriculum import render_curriculum_outline_md, run_stage1_curriculum
+from doc2lecture.stages.stage2_script import run_stage2_script
+from doc2lecture.stages.stage3_audio_storyboard import run_stage3_audio_and_storyboard
+from doc2lecture.stages.stage4_production import (
+    _format_scene_timing_cues,
+    _produce_single_asset,
+    run_stage4_production,
+)
+from doc2lecture.web.jobs import JobManager, JobRecord
+from media_common.env import find_fonts_dir, safe_resolve_under
+
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+THEME_PRESETS: dict[str, dict[str, Any]] = {
+    "STYLE-LECTURE-LIGHT-01": {
+        "style_id": "STYLE-LECTURE-LIGHT-01",
+        "style_name": "护眼暖白纸质白板教学风格",
+        "palette": {
+            "background_primary": "#FAF8F5",
+            "background_card": "#FFFFFF",
+            "background_subtle": "#F1F5F9",
+            "background_highlight": "#EFF6FF",
+            "border_subtle": "#E2E8F0",
+            "border_strong": "#CBD5E1",
+            "accent_primary": "#2563EB",
+            "accent_secondary": "#4F46E5",
+            "accent_success": "#059669",
+            "accent_warning": "#D97706",
+            "accent_danger": "#DC2626",
+            "text_primary": "#1E293B",
+            "text_secondary": "#475569",
+            "text_muted": "#64748B",
+        },
+    },
+    "STYLE-LECTURE-COOL-01": {
+        "style_id": "STYLE-LECTURE-COOL-01",
+        "style_name": "清爽冷白板教学风格",
+        "palette": {
+            "background_primary": "#F8FAFC",
+            "background_card": "#FFFFFF",
+            "background_subtle": "#F1F5F9",
+            "background_highlight": "#E0F2FE",
+            "border_subtle": "#E2E8F0",
+            "border_strong": "#CBD5E1",
+            "accent_primary": "#0284C7",
+            "accent_secondary": "#4F46E5",
+            "accent_success": "#059669",
+            "accent_warning": "#D97706",
+            "accent_danger": "#DC2626",
+            "text_primary": "#0F172A",
+            "text_secondary": "#475569",
+            "text_muted": "#64748B",
+        },
+    },
+    "STYLE-LECTURE-SAGE-01": {
+        "style_id": "STYLE-LECTURE-SAGE-01",
+        "style_name": "柔和豆沙绿护眼教学风格",
+        "palette": {
+            "background_primary": "#F4F7F4",
+            "background_card": "#FFFFFF",
+            "background_subtle": "#EAF0EA",
+            "background_highlight": "#ECFDF5",
+            "border_subtle": "#D1E2D3",
+            "border_strong": "#B7D0BA",
+            "accent_primary": "#059669",
+            "accent_secondary": "#2563EB",
+            "accent_success": "#047857",
+            "accent_warning": "#D97706",
+            "accent_danger": "#DC2626",
+            "text_primary": "#1E293B",
+            "text_secondary": "#475569",
+            "text_muted": "#64748B",
+        },
+    },
+}
+
+
+def _read_json_if_exists(path: Path) -> Any:
+    if path.exists() and path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+class RunStage1Request(BaseModel):
+    force: bool = False
+    chapters: list[str] | None = None
+
+
+class ApproveCurriculumRequest(BaseModel):
+    lessons: list[str] = Field(default_factory=list)
+
+
+class UpdateCurriculumRequest(BaseModel):
+    curriculum_plan: dict[str, Any]
+
+
+class UpdateLessonModeRequest(BaseModel):
+    execution_mode: Literal["auto", "semi_auto"] | None = None
+    storyboard_mode: Literal["fast", "pro"] | None = None
+
+
+class RunLessonActionRequest(BaseModel):
+    action: Literal["run_all", "run_stage2", "run_stage3", "run_stage4", "approve_and_next"] = "run_all"
+    force: bool = False
+    execution_mode: Literal["auto", "semi_auto"] | None = None
+    storyboard_mode: Literal["fast", "pro"] | None = None
+    accept_audio_review: bool = False
+
+
+class SaveScriptRequest(BaseModel):
+    script: dict[str, Any]
+
+
+class AiReviseScriptRequest(BaseModel):
+    feedback: str = Field(..., min_length=2)
+    target_paragraph_ids: list[str] = Field(default_factory=list)
+
+
+class ReTtsParagraphRequest(BaseModel):
+    paragraph_id: str = Field(..., min_length=1)
+    narration: str | None = None
+    pronunciation_term: str | None = None
+    pronunciation_replacement: str | None = None
+
+
+class SaveStoryboardRequest(BaseModel):
+    storyboard: dict[str, Any]
+    asset_manifest: dict[str, Any]
+
+
+class SaveAssetSourceRequest(BaseModel):
+    code: str = Field(..., min_length=1)
+    recompose: bool = True
+
+
+class RedrawAssetRequest(BaseModel):
+    feedback: str = Field(..., min_length=2)
+    recompose: bool = True
+
+
+class UpdateSettingsRequest(BaseModel):
+    theme_id: str | None = None
+    subtitle_mode: Literal["burn", "soft"] | None = None
+    max_subtitle_chars_per_line: int | None = None
+    voice_id: str | None = None
+    gap_ms: int | None = None
+    storyboard_mode: Literal["fast", "pro"] | None = None
+    max_scene_seconds_pro: float | None = None
+    enable_vision_qa: bool | None = None
+    llm_base_url: str | None = None
+    llm_default_model: str | None = None
+    llm_visual_model: str | None = None
+    pronunciation_terms: dict[str, str] | None = None
+
+
+def create_web_app(projects_root: Path | None = None) -> FastAPI:
+    repo_root = get_repo_root()
+    proj_root = (projects_root or (repo_root / "projects")).resolve()
+    proj_root.mkdir(parents=True, exist_ok=True)
+    jobs = JobManager()
+
+    app = FastAPI(title="Doc2Lecture Local Web Studio", version="1.0.0")
+
+    if _STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    def _project_dir(project_id: str) -> Path:
+        if not _PROJECT_ID_RE.match(project_id):
+            raise HTTPException(status_code=400, detail=f"无效的项目 ID：{project_id}")
+        pdir = safe_resolve_under(proj_root, project_id)
+        if not (pdir / "project_status.json").exists():
+            raise HTTPException(status_code=404, detail=f"未找到项目：{project_id}")
+        return pdir
+
+    def _lesson_dir(project_id: str, lesson_id: str) -> tuple[Path, Path]:
+        pdir = _project_dir(project_id)
+        if not re.match(r"^[A-Za-z0-9_\-]+$", lesson_id):
+            raise HTTPException(status_code=400, detail=f"无效的课时 ID：{lesson_id}")
+        ldir = safe_resolve_under(pdir / "lessons", lesson_id)
+        ldir.mkdir(parents=True, exist_ok=True)
+        return pdir, ldir
+
+    # -------------------------------------------------------------------------
+    # Static Frontend & Local Open-Source Fonts
+    # -------------------------------------------------------------------------
+    @app.get("/", response_class=HTMLResponse)
+    async def serve_index() -> HTMLResponse:
+        index_file = _STATIC_DIR / "index.html"
+        if not index_file.exists():
+            return HTMLResponse("<h1>Doc2Lecture UI static assets missing.</h1>", status_code=500)
+        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+
+    @app.get("/fonts/{filename}")
+    async def serve_local_font(filename: str) -> FileResponse:
+        fonts_dir = find_fonts_dir()
+        if fonts_dir is None:
+            raise HTTPException(status_code=404, detail="Open-source fonts directory not found.")
+        try:
+            fp = safe_resolve_under(fonts_dir, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not fp.exists():
+            raise HTTPException(status_code=404, detail=f"Font file not found: {filename}")
+        media_type = "font/ttf" if fp.suffix.lower() == ".ttf" else "font/otf"
+        return FileResponse(fp, media_type=media_type)
+
+    # -------------------------------------------------------------------------
+    # Environment Health & Settings
+    # -------------------------------------------------------------------------
+    @app.get("/api/env")
+    async def get_env_health(ping_llm: bool = False) -> dict[str, Any]:
+        cfg = load_app_config()
+        llm = OpenAICompatClient(cfg.llm)
+        runtime = LocalMediaRuntime(cfg.media_services)
+        if ping_llm:
+            llm_ok, llm_detail = await llm.ping()
+        else:
+            llm_ok = bool(cfg.llm.resolve_api_key())
+            llm_detail = f"{cfg.llm.resolve_base_url()} | {cfg.llm.model_for_role('default')}"
+        checks = await runtime.check_all_health()
+        return {
+            "llm": {"ok": llm_ok, "detail": llm_detail},
+            "components": [
+                {"id": cid, "ok": ok, "detail": detail}
+                for cid, (ok, detail) in checks.items()
+            ],
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        cfg = load_app_config()
+        style_path = repo_root / "configs" / "course_style_guide.json"
+        pdict_path = repo_root / "configs" / "pronunciation_dict.json"
+        style_guide = _read_json_if_exists(style_path) or {}
+        pdict = _read_json_if_exists(pdict_path) or {"terms": {}}
+        return {
+            "config": cfg.model_dump(),
+            "style_guide": style_guide,
+            "theme_presets": [
+                {"style_id": v["style_id"], "style_name": v["style_name"], "palette": v["palette"]}
+                for v in THEME_PRESETS.values()
+            ],
+            "pronunciation_terms": pdict.get("terms", {}),
+            "voices": [
+                {"id": "teacher_01", "name": "teacher_01 (Serena)", "desc": "专业讲师 · 吐字清晰沉稳"},
+                {"id": "teacher_male", "name": "teacher_male (Uncle_Fu)", "desc": "资深技术讲师 · 沉稳大气"},
+                {"id": "teacher_female", "name": "teacher_female (Vivian)", "desc": "亲切流畅 · 温和讲解"},
+                {"id": "teacher_young_male", "name": "teacher_young_male (Dylan)", "desc": "技术分享 · 条理清脆"},
+                {"id": "narrator_en", "name": "narrator_en (Ryan)", "desc": "英文技术讲解"},
+            ],
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+        default_yaml = repo_root / "configs" / "default_config.yaml"
+        raw_cfg: dict[str, Any] = yaml.safe_load(default_yaml.read_text(encoding="utf-8")) if default_yaml.exists() else {}
+
+        if req.subtitle_mode is not None:
+            raw_cfg.setdefault("video", {})["subtitle_mode"] = req.subtitle_mode
+        if req.max_subtitle_chars_per_line is not None:
+            raw_cfg.setdefault("video", {})["max_subtitle_chars_per_line"] = max(12, min(40, req.max_subtitle_chars_per_line))
+        if req.voice_id is not None:
+            raw_cfg.setdefault("tts", {})["voice_id"] = req.voice_id
+        if req.gap_ms is not None:
+            raw_cfg.setdefault("tts", {})["gap_ms"] = max(100, min(2000, req.gap_ms))
+        if req.storyboard_mode is not None:
+            raw_cfg.setdefault("pipeline", {})["storyboard_mode"] = req.storyboard_mode
+        if req.max_scene_seconds_pro is not None:
+            raw_cfg.setdefault("pipeline", {})["max_scene_seconds_pro"] = max(12.0, min(58.0, req.max_scene_seconds_pro))
+        if req.enable_vision_qa is not None:
+            raw_cfg.setdefault("pipeline", {})["enable_vision_qa"] = req.enable_vision_qa
+        if req.llm_base_url is not None and req.llm_base_url.strip():
+            raw_cfg.setdefault("llm", {})["base_url"] = req.llm_base_url.strip()
+        if req.llm_default_model is not None and req.llm_default_model.strip():
+            raw_cfg.setdefault("llm", {})["default_model"] = req.llm_default_model.strip()
+        if req.llm_visual_model is not None and req.llm_visual_model.strip():
+            raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = req.llm_visual_model.strip()
+
+        default_yaml.write_text(yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        if req.theme_id and req.theme_id in THEME_PRESETS:
+            style_path = repo_root / "configs" / "course_style_guide.json"
+            cur_style = _read_json_if_exists(style_path) or {}
+            preset = THEME_PRESETS[req.theme_id]
+            cur_style["style_id"] = preset["style_id"]
+            cur_style["style_name"] = preset["style_name"]
+            cur_style["palette"] = preset["palette"]
+            style_path.write_text(json.dumps(cur_style, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if req.pronunciation_terms is not None:
+            pdict_path = repo_root / "configs" / "pronunciation_dict.json"
+            pdict = _read_json_if_exists(pdict_path) or {}
+            pdict["terms"] = {str(k).strip(): str(v).strip() for k, v in req.pronunciation_terms.items() if str(k).strip() and str(v).strip()}
+            pdict_path.write_text(json.dumps(pdict, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return await get_settings()
+
+    # -------------------------------------------------------------------------
+    # Jobs
+    # -------------------------------------------------------------------------
+    @app.get("/api/jobs")
+    async def list_jobs() -> dict[str, Any]:
+        return {"jobs": jobs.list_recent(30)}
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str) -> dict[str, Any]:
+        rec = jobs.get(job_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return rec.to_dict()
+
+    # -------------------------------------------------------------------------
+    # Projects & Multi-Source Basket (PDF + TXT/MD + Pasted Text)
+    # -------------------------------------------------------------------------
+    def _summarize_project(pdir: Path) -> dict[str, Any]:
+        st = ProjectStatus.load(pdir)
+        parsed = _read_json_if_exists(pdir / "source" / "parsed_pages.json") or {}
+        plan_raw = _read_json_if_exists(pdir / "stage1_curriculum" / "curriculum_plan.json")
+        cov_raw = _read_json_if_exists(pdir / "stage1_curriculum" / "coverage_report.json")
+
+        lessons_summary: list[dict[str, Any]] = []
+        delivered_count = 0
+        course_title = st.project_id
+
+        if plan_raw:
+            plan = CurriculumPlan.model_validate(plan_raw)
+            course_title = plan.course_title
+            for mod_id, ch_id, les in plan.iter_lessons():
+                ldir = pdir / "lessons" / les.lesson_id
+                ls = LessonStatus.load_or_create(st.project_id, les.lesson_id, ldir) if (ldir / "lesson_status.json").exists() else None
+                delivery_mp4 = ldir / "stage4_production" / "delivery" / "lesson.mp4"
+                is_delivered = delivery_mp4.exists()
+                if is_delivered:
+                    delivered_count += 1
+                prod_man = _read_json_if_exists(ldir / "stage4_production" / "delivery" / "production_manifest.json")
+                lessons_summary.append(
+                    {
+                        "lesson_id": les.lesson_id,
+                        "lesson_title": les.lesson_title,
+                        "module_id": mod_id,
+                        "chapter_id": ch_id,
+                        "duration_minutes": les.duration_minutes,
+                        "current_stage": ls.current_stage if ls else "pending",
+                        "execution_mode": ls.execution_mode if ls else st.execution_mode,
+                        "is_delivered": is_delivered,
+                        "actual_duration_ms": (prod_man or {}).get("total_duration_ms"),
+                    }
+                )
+
+        return {
+            "project_id": st.project_id,
+            "course_title": course_title,
+            "current_stage": st.current_stage,
+            "execution_mode": st.execution_mode,
+            "curriculum_approved": st.curriculum_approved,
+            "approved_lessons": st.approved_lessons,
+            "updated_at": st.updated_at,
+            "total_pages": parsed.get("total_pages", 0),
+            "source_files": parsed.get("source_files") or [{"filename": parsed.get("source_filename", st.source_pdf), "doc_type": "pdf", "page_count": parsed.get("total_pages", 0)}],
+            "suspect_pages": parsed.get("suspect_pages", []),
+            "lesson_count": len(lessons_summary),
+            "delivered_count": delivered_count,
+            "core_coverage": (cov_raw or {}).get("core", {}).get("coverage_rate"),
+            "lessons": lessons_summary,
+            "active_job": (jobs.active_job_for(f"project:{st.project_id}").to_dict() if jobs.active_job_for(f"project:{st.project_id}") else None),
+        }
+
+    @app.get("/api/projects")
+    async def list_projects() -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        if proj_root.exists():
+            for child in sorted(proj_root.iterdir()):
+                if child.is_dir() and (child / "project_status.json").exists():
+                    try:
+                        items.append(_summarize_project(child))
+                    except Exception:
+                        continue
+        items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+        return {"projects": items}
+
+    @app.post("/api/projects")
+    async def create_project(
+        project_id: str = Form(...),
+        execution_mode: str = Form("semi_auto"),
+        storyboard_mode: str = Form("fast"),
+        file_specs_json: str = Form("[]"),
+        pasted_texts_json: str = Form("[]"),
+        overwrite: bool = Form(False),
+        files: list[UploadFile] = File(default=[]),
+    ) -> dict[str, Any]:
+        pid = project_id.strip()
+        if not _PROJECT_ID_RE.match(pid):
+            raise HTTPException(status_code=400, detail="项目 ID 仅支持字母、数字、下划线、横杠与点号。")
+
+        pdir = safe_resolve_under(proj_root, pid)
+        if (pdir / "project_status.json").exists() and not overwrite:
+            raise HTTPException(status_code=409, detail=f"项目 '{pid}' 已存在，请更换项目 ID 或勾选覆盖。")
+
+        try:
+            file_specs = json.loads(file_specs_json or "[]")
+            pasted_texts = json.loads(pasted_texts_json or "[]")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效的素材参数 JSON：{exc}") from exc
+
+        if not files and not pasted_texts:
+            raise HTTPException(status_code=400, detail="请至少上传 1 份 PDF / TXT / MD 文件，或粘贴一段纯文本。")
+
+        source_dir = pdir / "source"
+        if overwrite and source_dir.exists():
+            shutil.rmtree(source_dir, ignore_errors=True)
+        source_dir.mkdir(parents=True, exist_ok=True)
+        tmp_upload_dir = source_dir / "_uploads"
+        tmp_upload_dir.mkdir(parents=True, exist_ok=True)
+
+        staged_paths: list[Path] = []
+        staged_rels: list[str] = []
+        idx = 1
+
+        try:
+            for i, uf in enumerate(files):
+                orig_name = Path(uf.filename or f"doc_{i + 1}.txt").name
+                ext = Path(orig_name).suffix.lower()
+                if ext not in SUPPORTED_SOURCE_EXTS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"不支持的文件格式 '{orig_name}'，仅支持 PDF 与纯文本（.txt / .md）。",
+                    )
+                raw_saved = tmp_upload_dir / f"{i:02d}_{orig_name}"
+                raw_saved.write_bytes(await uf.read())
+
+                spec = file_specs[i] if i < len(file_specs) and isinstance(file_specs[i], dict) else {}
+                s_page = spec.get("start_page")
+                e_page = spec.get("end_page")
+
+                dst_name = f"{idx:02d}_{orig_name}"
+                dst_path = source_dir / dst_name
+                if ext == ".pdf" and s_page and e_page:
+                    slice_pdf_book(raw_saved, dst_path, int(s_page), int(e_page))
+                else:
+                    shutil.copy2(raw_saved, dst_path)
+                staged_paths.append(dst_path)
+                staged_rels.append(f"source/{dst_name}")
+                idx += 1
+
+            for j, item in enumerate(pasted_texts):
+                content = str((item or {}).get("content", "")).strip()
+                if not content:
+                    continue
+                raw_title = str((item or {}).get("title", "")).strip() or f"pasted_note_{j + 1}"
+                safe_stem = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_\-]", "_", raw_title)[:48] or f"note_{j + 1}"
+                dst_name = f"{idx:02d}_{safe_stem}.md"
+                dst_path = source_dir / dst_name
+                dst_path.write_text(content, encoding="utf-8")
+                staged_paths.append(dst_path)
+                staged_rels.append(f"source/{dst_name}")
+                idx += 1
+        finally:
+            shutil.rmtree(tmp_upload_dir, ignore_errors=True)
+
+        if not staged_paths:
+            raise HTTPException(status_code=400, detail="没有有效的非空资料内容。")
+
+        default_cfg_file = repo_root / "configs" / "default_config.yaml"
+        proj_cfg_file = pdir / "config.yaml"
+        if default_cfg_file.exists():
+            cfg_dict = yaml.safe_load(default_cfg_file.read_text(encoding="utf-8")) or {}
+            cfg_dict.setdefault("pipeline", {})["storyboard_mode"] = storyboard_mode if storyboard_mode in ("fast", "pro") else "fast"
+            proj_cfg_file.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        parsed = await asyncio.to_thread(parse_source_documents, staged_paths)
+        parsed_out = source_dir / "parsed_pages.json"
+        parsed_out.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
+
+        a0_hash = compute_inputs_hash(staged_paths)
+        status = ProjectStatus(
+            project_id=pid,
+            source_pdf=staged_rels[0],
+            source_files=staged_rels,
+            execution_mode=execution_mode if execution_mode in ("auto", "semi_auto") else "semi_auto",
+            current_stage="initialized",
+            steps={
+                "A0_parse_pdf": StepRecord(
+                    task_id="A0_parse_pdf",
+                    status=TaskStatus.SUCCESS,
+                    input_hash=a0_hash,
+                    input_files=[str(p) for p in staged_paths],
+                    output_files=[str(parsed_out)],
+                    start_time=utc_now_iso(),
+                    end_time=utc_now_iso(),
+                )
+            },
+        )
+        status.save(pdir)
+        return {"status": "ok", "project": _summarize_project(pdir)}
+
+    @app.get("/api/projects/{project_id}")
+    async def get_project_detail(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        summary = _summarize_project(pdir)
+        s1_dir = pdir / "stage1_curriculum"
+        parsed = _read_json_if_exists(pdir / "source" / "parsed_pages.json") or {}
+        return {
+            **summary,
+            "toc": parsed.get("toc", []),
+            "curriculum_plan": _read_json_if_exists(s1_dir / "curriculum_plan.json"),
+            "coverage_report": _read_json_if_exists(s1_dir / "coverage_report.json"),
+            "curriculum_audit": _read_json_if_exists(s1_dir / "curriculum_audit.json"),
+            "knowledge_master": _read_json_if_exists(s1_dir / "knowledge_master.json"),
+            "dependency_graph": _read_json_if_exists(s1_dir / "knowledge_dependency.json"),
+        }
+
+    # -------------------------------------------------------------------------
+    # Stage 1: Run, Manual Curriculum Edit & Approval Gate
+    # -------------------------------------------------------------------------
+    @app.post("/api/projects/{project_id}/stage1/run")
+    async def api_run_stage1(project_id: str, req: RunStage1Request) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            ch_filter = set(req.chapters) if req.chapters else None
+            job.log("正在执行 Stage 1（文档结构识别 → 逐章知识点提取 → 课程规划与审计）...", stage="stage1")
+            plan, cov, audit = await run_stage1_curriculum(pdir, cfg, llm, chapter_filter=ch_filter, force=req.force)
+            return {
+                "course_title": plan.course_title,
+                "lesson_count": len(plan.iter_lessons()),
+                "core_coverage": cov.core.coverage_rate,
+                "verdict": str(audit.verdict),
+                "paused_for_review": True,
+                "message": "Stage 1 课程大纲规划完成，请审校并勾选放行课时。",
+            }
+
+        try:
+            rec = jobs.submit(f"project:{project_id}", f"{project_id} · Stage 1 课程规划", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.put("/api/projects/{project_id}/curriculum")
+    async def api_save_curriculum(project_id: str, req: UpdateCurriculumRequest) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        s1_dir = pdir / "stage1_curriculum"
+        try:
+            plan = CurriculumPlan.model_validate(req.curriculum_plan)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"课程规划格式不合法：{exc}") from exc
+
+        master_path = s1_dir / "knowledge_master.json"
+        dep_path = s1_dir / "knowledge_dependency.json"
+        if master_path.exists():
+            master = KnowledgeMaster.model_validate_json(master_path.read_text(encoding="utf-8"))
+            dep = (
+                KnowledgeDependencyGraph.model_validate_json(dep_path.read_text(encoding="utf-8"))
+                if dep_path.exists()
+                else KnowledgeDependencyGraph()
+            )
+            cov, errs = compute_and_validate_curriculum(master, dep, plan)
+            (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
+            (s1_dir / "curriculum_outline.md").write_text(render_curriculum_outline_md(plan, cov), encoding="utf-8")
+        else:
+            cov, errs = None, []
+
+        (s1_dir / "curriculum_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        return {
+            "status": "ok",
+            "warnings": errs,
+            "coverage_report": cov.model_dump() if cov else None,
+        }
+
+    @app.post("/api/projects/{project_id}/approve")
+    async def api_approve_curriculum(project_id: str, req: ApproveCurriculumRequest) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        plan_path = pdir / "stage1_curriculum" / "curriculum_plan.json"
+        if not plan_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成 curriculum_plan.json，请先运行 Stage 1。")
+        plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        valid_ids = {item.lesson_id for _, _, item in plan.iter_lessons()}
+        unknown = [lid for lid in req.lessons if lid not in valid_ids]
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"包含未知课时 ID：{unknown}")
+
+        st = ProjectStatus.load(pdir)
+        st.curriculum_approved = True
+        st.approved_lessons = req.lessons
+        st.current_stage = "curriculum_approved"
+        st.save(pdir)
+        return {"status": "ok", "approved_lessons": st.approved_lessons}
+
+    # -------------------------------------------------------------------------
+    # Lesson Studio: Full State, Mode Toggle & Auto/Semi-Auto Runner
+    # -------------------------------------------------------------------------
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}")
+    async def get_lesson_detail(project_id: str, lesson_id: str) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        p_status = ProjectStatus.load(pdir)
+        cfg = load_app_config(project_dir=pdir)
+        if not (ldir / "lesson_status.json").exists():
+            l_status = LessonStatus(
+                project_id=project_id,
+                lesson_id=lesson_id,
+                execution_mode=p_status.execution_mode,
+                storyboard_mode=cfg.pipeline.storyboard_mode,
+            )
+            l_status.save(ldir)
+        else:
+            l_status = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+
+        s2 = ldir / "stage2_script"
+        s3 = ldir / "stage3_audio_storyboard"
+        s4 = ldir / "stage4_production"
+        delivery = s4 / "delivery"
+
+        plan_raw = _read_json_if_exists(pdir / "stage1_curriculum" / "curriculum_plan.json")
+        lesson_meta: dict[str, Any] = {"lesson_id": lesson_id, "lesson_title": lesson_id}
+        if plan_raw:
+            plan = CurriculumPlan.model_validate(plan_raw)
+            found = plan.get_lesson(lesson_id)
+            if found:
+                lesson_meta = found[2].model_dump()
+
+        # Enrich audio paragraphs with local audio playback URLs
+        audio_manifest = _read_json_if_exists(s3 / "audio_manifest.json")
+        if audio_manifest and isinstance(audio_manifest.get("paragraphs"), list):
+            for p in audio_manifest["paragraphs"]:
+                ap = Path(p.get("audio_path", "")) if p.get("audio_path") else None
+                if ap and ap.exists():
+                    p["playback_url"] = f"/api/projects/{project_id}/lessons/{lesson_id}/media/audio-para/{p['paragraph_id']}"
+
+        # Enrich production assets with preview URLs
+        prod_assets = _read_json_if_exists(s4 / "production_assets.json")
+        if prod_assets and isinstance(prod_assets.get("assets"), list):
+            for a in prod_assets["assets"]:
+                aid = a.get("asset_id", "")
+                preview_candidates = [
+                    s4 / "assets" / f"{aid}.png",
+                    s4 / "assets" / f"{aid}_preview.png",
+                    s4 / "assets" / f"{aid}_vqa" / "probe_2.png",
+                ]
+                prev_file = next((c for c in preview_candidates if c.exists()), None)
+                a["preview_url"] = (
+                    f"/api/projects/{project_id}/lessons/{lesson_id}/media/asset/{prev_file.relative_to(s4 / 'assets').as_posix()}"
+                    if prev_file
+                    else None
+                )
+                a["has_source"] = bool(a.get("source_code_path") and Path(a["source_code_path"]).exists())
+
+        video_file = delivery / "lesson.mp4"
+        narration_file = s3 / "narration.wav"
+        srt_file = delivery / "lesson.srt" if (delivery / "lesson.srt").exists() else (s3 / "lesson.srt")
+
+        # Determine stage states for the 4-step studio bar
+        has_s2 = (s2 / "script_final.json").exists()
+        has_s3 = (s3 / "storyboard.json").exists() and narration_file.exists()
+        has_s4 = video_file.exists()
+
+        return {
+            "project_id": project_id,
+            "lesson_id": lesson_id,
+            "lesson_meta": lesson_meta,
+            "lesson_status": l_status.model_dump(),
+            "stage_flags": {
+                "stage2_done": has_s2,
+                "stage2_approved": "stage2" in l_status.approved_stages,
+                "stage3_done": has_s3,
+                "stage3_approved": "stage3" in l_status.approved_stages,
+                "stage4_done": has_s4,
+            },
+            "stage2": {
+                "lesson_spec": _read_json_if_exists(s2 / "lesson_spec.json"),
+                "script_final": _read_json_if_exists(s2 / "script_final.json"),
+                "script_audit": _read_json_if_exists(s2 / "script_audit_final.json"),
+            },
+            "stage3": {
+                "audio_manifest": audio_manifest,
+                "transcript_verify": _read_json_if_exists(s3 / "transcript_verify.json"),
+                "storyboard": _read_json_if_exists(s3 / "storyboard.json"),
+                "asset_manifest": _read_json_if_exists(s3 / "asset_manifest.json"),
+                "timeline": _read_json_if_exists(s3 / "timeline.json"),
+                "timeline_validation": _read_json_if_exists(s3 / "timeline_validation.json"),
+                "narration_url": f"/api/projects/{project_id}/lessons/{lesson_id}/media/narration" if narration_file.exists() else None,
+            },
+            "stage4": {
+                "production_assets": prod_assets,
+                "production_manifest": _read_json_if_exists(delivery / "production_manifest.json"),
+                "media_qa_report": _read_json_if_exists(delivery / "media_qa_report.json"),
+                "frames_manifest": _read_json_if_exists(delivery / "frames" / "frames.json"),
+                "video_url": f"/api/projects/{project_id}/lessons/{lesson_id}/media/video?t={int(video_file.stat().st_mtime)}" if video_file.exists() else None,
+                "srt_text": srt_file.read_text(encoding="utf-8") if srt_file.exists() else "",
+            },
+            "active_job": (
+                jobs.active_job_for(f"lesson:{project_id}:{lesson_id}").to_dict()
+                if jobs.active_job_for(f"lesson:{project_id}:{lesson_id}")
+                else None
+            ),
+        }
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/mode")
+    async def api_update_lesson_mode(
+        project_id: str,
+        lesson_id: str,
+        req: UpdateLessonModeRequest,
+    ) -> dict[str, Any]:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+        if req.execution_mode is not None:
+            ls.execution_mode = req.execution_mode
+        if req.storyboard_mode is not None:
+            ls.storyboard_mode = req.storyboard_mode
+        ls.save(ldir)
+        return {"status": "ok", "lesson_status": ls.model_dump()}
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/run")
+    async def api_run_lesson_action(
+        project_id: str,
+        lesson_id: str,
+        req: RunLessonActionRequest,
+    ) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+        if req.execution_mode:
+            ls.execution_mode = req.execution_mode
+        if req.storyboard_mode:
+            ls.storyboard_mode = req.storyboard_mode
+        ls.save(ldir)
+
+        exec_mode = ls.execution_mode
+        sb_mode = ls.storyboard_mode
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            media = LocalMediaRuntime(cfg.media_services)
+            try:
+                cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+
+                async def _do_s2(force_flag: bool) -> None:
+                    job.log("正在运行 Stage 2（资料拼装 → 讲稿编写 → 技术/教学双审）...", stage="stage2")
+                    await run_stage2_script(pdir, lesson_id, cfg, llm, force=force_flag)
+
+                async def _do_s3(force_flag: bool) -> None:
+                    job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3")
+                    await run_stage3_audio_and_storyboard(
+                        pdir,
+                        lesson_id,
+                        cfg,
+                        llm,
+                        media,
+                        mode_override=sb_mode,
+                        accept_audio_review=req.accept_audio_review,
+                        force=force_flag,
+                    )
+
+                async def _do_s4(force_flag: bool) -> None:
+                    job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4")
+                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=force_flag)
+
+                if req.action == "run_stage2":
+                    await _do_s2(req.force)
+                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                    if "stage2" in cur_ls.approved_stages:
+                        cur_ls.approved_stages.remove("stage2")
+                        cur_ls.save(ldir)
+                    return {
+                        "stage": "stage2",
+                        "paused_for_review": exec_mode == "semi_auto",
+                        "message": "Stage 2 讲稿已完成，可审校或手动编辑后放行。",
+                    }
+
+                if req.action == "run_stage3":
+                    await _do_s3(req.force)
+                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                    if "stage3" in cur_ls.approved_stages:
+                        cur_ls.approved_stages.remove("stage3")
+                        cur_ls.save(ldir)
+                    return {
+                        "stage": "stage3",
+                        "paused_for_review": exec_mode == "semi_auto",
+                        "message": "Stage 3 配音对齐与分镜已完成，可试听与微调后放行渲染。",
+                    }
+
+                if req.action == "run_stage4":
+                    await _do_s4(req.force)
+                    return {"stage": "stage4", "paused_for_review": False, "message": "Stage 4 成片合成与质检完成！"}
+
+                if req.action == "approve_and_next":
+                    has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
+                    has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
+                    if has_s2 and "stage2" not in cur_ls.approved_stages:
+                        cur_ls.approved_stages.append("stage2")
+                        cur_ls.save(ldir)
+                        await _do_s3(req.force)
+                        if exec_mode == "semi_auto":
+                            return {
+                                "stage": "stage3",
+                                "paused_for_review": True,
+                                "message": "Stage 2 已放行，Stage 3 配音与分镜完成，等待审核放行进入渲染。",
+                            }
+                        await _do_s4(req.force)
+                        return {"stage": "stage4", "paused_for_review": False, "message": "全链路出片完成！"}
+                    if has_s3 and "stage3" not in cur_ls.approved_stages:
+                        cur_ls.approved_stages.append("stage3")
+                        cur_ls.save(ldir)
+                    await _do_s4(req.force)
+                    return {"stage": "stage4", "paused_for_review": False, "message": "Stage 3 已放行，Stage 4 成片交付完成！"}
+
+                # Default: action == "run_all"
+                if exec_mode == "auto":
+                    await _do_s2(req.force)
+                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                    if "stage2" not in cur_ls.approved_stages:
+                        cur_ls.approved_stages.append("stage2")
+                        cur_ls.save(ldir)
+                    await _do_s3(req.force)
+                    cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                    if "stage3" not in cur_ls.approved_stages:
+                        cur_ls.approved_stages.append("stage3")
+                        cur_ls.save(ldir)
+                    await _do_s4(req.force)
+                    return {"stage": "stage4", "paused_for_review": False, "message": "全自动模式：Stage 2 → 3 → 4 全部完成！"}
+
+                # Semi-auto step-by-step gate progression
+                has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
+                if not has_s2 or "stage2" not in cur_ls.approved_stages:
+                    await _do_s2(req.force)
+                    return {
+                        "stage": "stage2",
+                        "paused_for_review": True,
+                        "message": "半自动步进：Stage 2 讲稿已完成，暂停等待审核放行。",
+                    }
+                has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
+                if not has_s3 or "stage3" not in cur_ls.approved_stages:
+                    await _do_s3(req.force)
+                    return {
+                        "stage": "stage3",
+                        "paused_for_review": True,
+                        "message": "半自动步进：Stage 3 配音与分镜已完成，暂停等待审核放行。",
+                    }
+                await _do_s4(req.force)
+                return {"stage": "stage4", "paused_for_review": False, "message": "Stage 4 成片合成与质检完成！"}
+            finally:
+                await media.close()
+
+        try:
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · {req.action}", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    # -------------------------------------------------------------------------
+    # Stage 2: Manual Script Editing & AI Surgical Revision
+    # -------------------------------------------------------------------------
+    @app.put("/api/projects/{project_id}/lessons/{lesson_id}/script")
+    async def api_save_script(project_id: str, lesson_id: str, req: SaveScriptRequest) -> dict[str, Any]:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        s2_dir = ldir / "stage2_script"
+        s2_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            script = LessonScript.model_validate(req.script)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"讲稿 JSON 校验失败：{exc}") from exc
+
+        spec_path = s2_dir / "lesson_spec.json"
+        warnings: list[str] = []
+        if spec_path.exists():
+            spec = LessonSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
+            warnings = validate_lesson_script(spec, script)
+
+        script.version = max(1, script.version + 1)
+        final_json = s2_dir / "script_final.json"
+        final_md = s2_dir / "script_final.md"
+        final_json.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+        final_md.write_text(script.to_markdown(), encoding="utf-8")
+
+        # Mark Stage 2 manual edit & clear downstream stage2 approval if needed
+        ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+        ls.current_stage = "stage2_edited"
+        ls.save(ldir)
+        return {"status": "ok", "version": script.version, "warnings": warnings, "script": script.model_dump()}
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/script/ai-revise")
+    async def api_ai_revise_script(project_id: str, lesson_id: str, req: AiReviseScriptRequest) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        s2_dir = ldir / "stage2_script"
+        script_path = s2_dir / "script_final.json"
+        if not script_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成 Stage 2 讲稿。")
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            cur_script = LessonScript.model_validate_json(script_path.read_text(encoding="utf-8"))
+            target_desc = ", ".join(req.target_paragraph_ids) if req.target_paragraph_ids else "按修改意见相关段落"
+            job.log(f"正在调用讲稿修订专家按意见修改（范围：{target_desc}）...", stage="stage2")
+            revised = await llm.complete_structured(
+                role="script_writer",
+                system_prompt=SCRIPT_REVISER_SYSTEM,
+                user_prompt=(
+                    f"当前讲稿（LessonScript）：\n{cur_script.model_dump_json(indent=2)}\n\n"
+                    f"用户人工审校修改意见（范围：{target_desc}）：\n{req.feedback}\n\n"
+                    "请遵循最小改动原则完成局部修订并输出完整合法的 LessonScript。"
+                ),
+                response_model=LessonScript,
+            )
+            revised.lesson_id = lesson_id
+            revised.version = cur_script.version + 1
+            script_path.write_text(revised.model_dump_json(indent=2), encoding="utf-8")
+            (s2_dir / "script_final.md").write_text(revised.to_markdown(), encoding="utf-8")
+            return {"version": revised.version, "message": f"讲稿已按意见修订至 v{revised.version}"}
+
+        try:
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · AI 局部修订讲稿", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    # -------------------------------------------------------------------------
+    # Stage 3: Single-Paragraph Re-TTS, Audio Review Accept & Storyboard Edit
+    # -------------------------------------------------------------------------
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/audio/accept-review")
+    async def api_accept_audio_review(project_id: str, lesson_id: str) -> dict[str, Any]:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+        ls.audio_review_accepted = True
+        ls.unresolved_issues = []
+        ls.save(ldir)
+        return {"status": "ok"}
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/audio/re-tts")
+    async def api_re_tts_paragraph(project_id: str, lesson_id: str, req: ReTtsParagraphRequest) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        s2_dir = ldir / "stage2_script"
+        s3_dir = ldir / "stage3_audio_storyboard"
+        script_path = s2_dir / "script_final.json"
+        if not script_path.exists():
+            raise HTTPException(status_code=422, detail="未找到 Stage 2 讲稿。")
+
+        # Apply optional pronunciation dict update immediately
+        if req.pronunciation_term and req.pronunciation_replacement:
+            pdict_path = repo_root / "configs" / "pronunciation_dict.json"
+            pdict = _read_json_if_exists(pdict_path) or {}
+            terms = pdict.setdefault("terms", {})
+            terms[req.pronunciation_term.strip()] = req.pronunciation_replacement.strip()
+            pdict_path.write_text(json.dumps(pdict, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Update paragraph narration if provided & invalidate only that paragraph's raw wav cache
+        script = LessonScript.model_validate_json(script_path.read_text(encoding="utf-8"))
+        matched = False
+        for p in script.paragraphs:
+            if p.paragraph_id == req.paragraph_id:
+                matched = True
+                if req.narration is not None and req.narration.strip():
+                    p.narration = req.narration.strip()
+                break
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"未找到段落 {req.paragraph_id}")
+
+        script_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+        (s2_dir / "script_final.md").write_text(script.to_markdown(), encoding="utf-8")
+
+        raw_dir = s3_dir / "audio_work" / "raw"
+        (raw_dir / f"{req.paragraph_id}.wav").unlink(missing_ok=True)
+        (raw_dir / f"{req.paragraph_id}.key").unlink(missing_ok=True)
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            media = LocalMediaRuntime(cfg.media_services)
+            try:
+                ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
+                job.log(f"仅重配段落 {req.paragraph_id}（复用其余段落缓存）并重新对齐时间轴...", stage="stage3")
+                await run_stage3_audio_and_storyboard(
+                    pdir,
+                    lesson_id,
+                    cfg,
+                    llm,
+                    media,
+                    mode_override=ls.storyboard_mode,
+                    accept_audio_review=True,
+                    force=True,
+                )
+                return {
+                    "stage": "stage3",
+                    "paused_for_review": ls.execution_mode == "semi_auto",
+                    "message": f"段落 {req.paragraph_id} 已重配完成并同步更新分镜与字幕。",
+                }
+            finally:
+                await media.close()
+
+        try:
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · 重配 {req.paragraph_id}", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.put("/api/projects/{project_id}/lessons/{lesson_id}/storyboard")
+    async def api_save_storyboard(project_id: str, lesson_id: str, req: SaveStoryboardRequest) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        s2_dir = ldir / "stage2_script"
+        s3_dir = ldir / "stage3_audio_storyboard"
+        cfg = load_app_config(project_dir=pdir)
+
+        try:
+            storyboard = Storyboard.model_validate(req.storyboard)
+            manifest = AssetManifest.model_validate(req.asset_manifest)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"分镜或资产规格不合法：{exc}") from exc
+
+        script = LessonScript.model_validate_json((s2_dir / "script_final.json").read_text(encoding="utf-8"))
+        sb_errs = validate_storyboard_and_assets(script, storyboard, manifest)
+        if sb_errs:
+            raise HTTPException(status_code=422, detail="; ".join(sb_errs))
+
+        audio_manifest = AudioManifest.model_validate_json((s3_dir / "audio_manifest.json").read_text(encoding="utf-8"))
+        alignments: dict[str, ParagraphAlignment] = {}
+        for p in script.paragraphs:
+            ap = s3_dir / "alignment" / f"{p.paragraph_id}_alignment.json"
+            if ap.exists():
+                alignments[p.paragraph_id] = ParagraphAlignment.model_validate_json(ap.read_text(encoding="utf-8"))
+
+        narration_by_pid = {p.paragraph_id: p.narration for p in script.paragraphs}
+        timeline, _, srt_text, tl_val = compile_timeline_and_srt(
+            storyboard=storyboard,
+            audio_manifest=audio_manifest,
+            alignments=alignments,
+            narration_by_pid=narration_by_pid,
+            produced_assets=None,
+            profile=cfg.video.profile,
+            subtitle_mode=cfg.video.subtitle_mode,
+            max_subtitle_chars=cfg.video.max_subtitle_chars_per_line,
+        )
+        if not tl_val.is_valid:
+            raise HTTPException(status_code=422, detail="; ".join(tl_val.errors))
+
+        (s3_dir / "storyboard.json").write_text(storyboard.model_dump_json(indent=2), encoding="utf-8")
+        (s3_dir / "storyboard.md").write_text(storyboard.to_markdown(), encoding="utf-8")
+        (s3_dir / "asset_manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        (s3_dir / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
+        (s3_dir / "lesson.srt").write_text(srt_text, encoding="utf-8")
+        (s3_dir / "timeline_validation.json").write_text(tl_val.model_dump_json(indent=2), encoding="utf-8")
+        return {"status": "ok", "timeline_validation": tl_val.model_dump()}
+
+    # -------------------------------------------------------------------------
+    # Stage 4: Single-Asset Source Edit, AI Redraw & Incremental Recompose
+    # -------------------------------------------------------------------------
+    def _find_asset_spec_and_file(ldir: Path, asset_id: str) -> tuple[Any, Path]:
+        s3_dir = ldir / "stage3_audio_storyboard"
+        s4_assets = ldir / "stage4_production" / "assets"
+        manifest = AssetManifest.model_validate_json((s3_dir / "asset_manifest.json").read_text(encoding="utf-8"))
+        spec = next((a for a in manifest.assets if a.asset_id == asset_id), None)
+        if not spec:
+            raise HTTPException(status_code=404, detail=f"未找到资产 {asset_id}")
+        ext_map = {"svg": ".svg", "html_anim": ".html", "remotion_motion": ".tsx"}
+        src_file = s4_assets / f"{asset_id}{ext_map.get(spec.asset_type, '.svg')}"
+        return spec, src_file
+
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/assets/{asset_id}/source")
+    async def api_get_asset_source(project_id: str, lesson_id: str, asset_id: str) -> dict[str, Any]:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        spec, src_file = _find_asset_spec_and_file(ldir, asset_id)
+        return {
+            "asset_id": asset_id,
+            "asset_type": spec.asset_type,
+            "path": str(src_file),
+            "code": src_file.read_text(encoding="utf-8") if src_file.exists() else "",
+        }
+
+    @app.put("/api/projects/{project_id}/lessons/{lesson_id}/assets/{asset_id}/source")
+    async def api_save_asset_source(
+        project_id: str,
+        lesson_id: str,
+        asset_id: str,
+        req: SaveAssetSourceRequest,
+    ) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        spec, src_file = _find_asset_spec_and_file(ldir, asset_id)
+
+        if spec.asset_type == "svg":
+            errs = validate_svg_code(req.code, expected_width=spec.width, expected_height=spec.height)
+        elif spec.asset_type == "html_anim":
+            errs = validate_html_anim_code(req.code)
+        else:
+            errs = validate_remotion_tsx_code(req.code)
+        if errs:
+            raise HTTPException(status_code=422, detail="; ".join(errs))
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            media = LocalMediaRuntime(cfg.media_services)
+            assets_dir = ldir / "stage4_production" / "assets"
+            try:
+                job.log(f"正在重新渲染手动修改后的 {asset_id} ({spec.asset_type})...", stage="stage4")
+                src_file.parent.mkdir(parents=True, exist_ok=True)
+                src_file.write_text(req.code, encoding="utf-8")
+                if spec.asset_type == "svg":
+                    await media.render_svg(lesson_id, asset_id, req.code, assets_dir)
+                elif spec.asset_type == "html_anim":
+                    render_ms = max(1000, spec.duration_ms + 150)
+                    await media.render_html_frames(
+                        lesson_id, asset_id, req.code, render_ms, cfg.video.fps, spec.width, spec.height, assets_dir
+                    )
+                else:
+                    import math
+
+                    dur_s = max(2, min(60, math.ceil((spec.duration_ms + 250) / 1000.0)))
+                    await media.render_remotion_motion(
+                        lesson_id, asset_id, req.code, dur_s, spec.title, spec.remotion_style, spec.width, spec.height, cfg.video.fps, assets_dir
+                    )
+                if req.recompose:
+                    job.log("单镜渲染成功，正在增量重新合成 MP4（复用其余已渲染镜头）...", stage="stage4")
+                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=False)
+                return {"asset_id": asset_id, "message": f"资产 {asset_id} 源码已保存并完成重绘合成！"}
+            finally:
+                await media.close()
+
+        try:
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · 手改源码重绘 {asset_id}", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/assets/{asset_id}/redraw")
+    async def api_redraw_single_asset(
+        project_id: str,
+        lesson_id: str,
+        asset_id: str,
+        req: RedrawAssetRequest,
+    ) -> dict[str, Any]:
+        pdir, ldir = _lesson_dir(project_id, lesson_id)
+        spec, _ = _find_asset_spec_and_file(ldir, asset_id)
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            media = LocalMediaRuntime(cfg.media_services)
+            s2_dir = ldir / "stage2_script"
+            s3_dir = ldir / "stage3_audio_storyboard"
+            assets_dir = ldir / "stage4_production" / "assets"
+            try:
+                job.log(f"正在按人工反馈重新设计并渲染单镜 {asset_id}...", stage="stage4")
+                rel_kp = RelatedKnowledgePack.model_validate_json((s2_dir / "related_knowledge.json").read_text(encoding="utf-8"))
+                audio_m = AudioManifest.model_validate_json((s3_dir / "audio_manifest.json").read_text(encoding="utf-8"))
+                sb = Storyboard.model_validate_json((s3_dir / "storyboard.json").read_text(encoding="utf-8"))
+                script = LessonScript.model_validate_json((s2_dir / "script_final.json").read_text(encoding="utf-8"))
+                alignments: dict[str, ParagraphAlignment] = {}
+                for p in script.paragraphs:
+                    ap = s3_dir / "alignment" / f"{p.paragraph_id}_alignment.json"
+                    if ap.exists():
+                        alignments[p.paragraph_id] = ParagraphAlignment.model_validate_json(ap.read_text(encoding="utf-8"))
+
+                scene = next((sc for sc in sb.scenes if sc.scene_id in spec.scene_ids), None)
+                cues = _format_scene_timing_cues(scene, audio_m, alignments)
+                style_guide = _read_json_if_exists(repo_root / "configs" / "course_style_guide.json") or {}
+                kp_lookup = {kp.knowledge_id: kp.model_dump() for kp in rel_kp.target_knowledge}
+
+                # Inject user feedback directly into asset description for this targeted redraw
+                tweaked_spec = spec.model_copy(
+                    update={"description": f"{spec.description}\n\n【用户人工修改要求（务必落实）】\n{req.feedback}"}
+                )
+                produced = await _produce_single_asset(
+                    lesson_id=lesson_id,
+                    asset=tweaked_spec,
+                    scene=scene,
+                    timing_cues=cues,
+                    kp_lookup=kp_lookup,
+                    style_guide=style_guide,
+                    project_assets_dir=assets_dir,
+                    max_repair_rounds=cfg.pipeline.max_stage4_asset_repair_rounds,
+                    fps=cfg.video.fps,
+                    llm=llm,
+                    media=media,
+                    force=True,
+                    enable_vision_qa=cfg.pipeline.enable_vision_qa,
+                )
+                if produced.render_status != "SUCCESS":
+                    raise RuntimeError(f"单镜重绘失败：{produced.error_message}")
+
+                if req.recompose:
+                    job.log("单镜重绘成功，正在增量重新合成 MP4...", stage="stage4")
+                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=False)
+                return {"asset_id": asset_id, "message": f"单镜 {asset_id} 已按修改意见重绘并增量合片完成！"}
+            finally:
+                await media.close()
+
+        try:
+            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · AI 重绘 {asset_id}", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    # -------------------------------------------------------------------------
+    # Local Media Streaming (MP4, WAV, Preview PNGs) & Open Folder
+    # -------------------------------------------------------------------------
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/media/video")
+    async def stream_lesson_video(project_id: str, lesson_id: str) -> FileResponse:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        mp4 = ldir / "stage4_production" / "delivery" / "lesson.mp4"
+        if not mp4.exists():
+            raise HTTPException(status_code=404, detail="成片 MP4 尚未生成。")
+        return FileResponse(mp4, media_type="video/mp4")
+
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/media/narration")
+    async def stream_lesson_narration(project_id: str, lesson_id: str) -> FileResponse:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        wav = ldir / "stage3_audio_storyboard" / "narration.wav"
+        if not wav.exists():
+            raise HTTPException(status_code=404, detail="合并配音文件尚未生成。")
+        return FileResponse(wav, media_type="audio/wav")
+
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/media/audio-para/{paragraph_id}")
+    async def stream_paragraph_audio(project_id: str, lesson_id: str, paragraph_id: str) -> FileResponse:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        am = _read_json_if_exists(ldir / "stage3_audio_storyboard" / "audio_manifest.json") or {}
+        for p in am.get("paragraphs", []):
+            if p.get("paragraph_id") == paragraph_id and p.get("audio_path"):
+                ap = Path(p["audio_path"])
+                if ap.exists():
+                    return FileResponse(ap, media_type="audio/wav")
+        raise HTTPException(status_code=404, detail=f"未找到段落音频：{paragraph_id}")
+
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/media/asset/{rel_path:path}")
+    async def serve_lesson_asset(project_id: str, lesson_id: str, rel_path: str) -> FileResponse:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        assets_root = ldir / "stage4_production" / "assets"
+        try:
+            fp = safe_resolve_under(assets_root, rel_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not fp.exists():
+            raise HTTPException(status_code=404, detail=f"未找到预览文件：{rel_path}")
+        return FileResponse(fp)
+
+    @app.post("/api/projects/{project_id}/lessons/{lesson_id}/open-folder")
+    async def api_open_lesson_folder(project_id: str, lesson_id: str) -> dict[str, Any]:
+        _, ldir = _lesson_dir(project_id, lesson_id)
+        delivery = ldir / "stage4_production" / "delivery"
+        target = delivery if delivery.exists() else ldir
+        if os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        return {"status": "ok", "path": str(target)}
+
+    return app

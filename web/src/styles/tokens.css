@@ -1,0 +1,53 @@
+/* 100% Open-Source Offline Fonts (SIL OFL) served by local FastAPI /fonts/ */
+@font-face {
+  font-family: 'Noto Sans SC';
+  src: url('/fonts/NotoSansSC-VF.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/Google-Inter-opsz-wght-.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/Google-JetBrainsMono-wght-.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg-canvas: #FAF8F5;
+  --bg-sidebar: #F4F1EC;
+  --bg-card: #FFFFFF;
+  --bg-subtle: #F1F5F9;
+  --bg-highlight: #EFF6FF;
+  --bg-amber-soft: #FFFBEB;
+  --bg-green-soft: #ECFDF5;
+  --bg-red-soft: #FEF2F2;
+  --border-warm: #E6E1D8;
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --text-primary: #1E293B;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --accent-blue: #2563EB;
+  --accent-blue-dark: #1D4ED8;
+  --accent-green: #059669;
+  --accent-amber: #D97706;
+  --accent-amber-dark: #92400E;
+  --accent-red: #DC2626;
+  --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.045);
+  --radius-lg: 14px;
+  --radius-md: 10px;
+  --radius-sm: 8px;
+  --font-sans: 'Noto Sans SC', 'Inter', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
