@@ -205,6 +205,35 @@ export function Stage3AudioStoryboardPanel({
 
   return (
     <>
+      {/* Semi-Auto Approval Gate Bar (Top for immediate visibility) */}
+      <ApprovalGateBar
+        approved={isApproved}
+        title={
+          isApproved
+            ? 'Stage 3 配音与分镜已放行'
+            : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
+        }
+        description="放行后将逐镜生成开源字体白板画面、执行 DOM 6项防穿模 + Vision QA 审图，并由 FFmpeg 合成 1080p MP4。"
+        actions={
+          <>
+            <Button
+              loading={savingSb}
+              icon={<Save size={14} />}
+              onClick={() => void saveStoryboard()}
+            >
+              仅保存分镜与时间轴
+            </Button>
+            <Button
+              variant="success"
+              icon={<Check size={15} />}
+              onClick={() => void approveAndRender()}
+            >
+              审核通过 → 开始渲染出片
+            </Button>
+          </>
+        }
+      />
+
       <div className="split-equal">
         {/* Left Column: Stage 3A Audio Playback & Single-Paragraph Re-TTS */}
         <Card
@@ -469,35 +498,6 @@ export function Stage3AudioStoryboardPanel({
           )}
         </Card>
       </div>
-
-      {/* Semi-Auto Approval Gate Bar */}
-      <ApprovalGateBar
-        approved={isApproved}
-        title={
-          isApproved
-            ? 'Stage 3 配音与分镜已放行'
-            : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
-        }
-        description="放行后将逐镜生成开源字体白板画面、执行 DOM 6项防穿模 + Vision QA 审图，并由 FFmpeg 合成 1080p MP4。"
-        actions={
-          <>
-            <Button
-              loading={savingSb}
-              icon={<Save size={14} />}
-              onClick={() => void saveStoryboard()}
-            >
-              仅保存分镜与时间轴
-            </Button>
-            <Button
-              variant="success"
-              icon={<Check size={15} />}
-              onClick={() => void approveAndRender()}
-            >
-              审核通过 → 开始渲染出片
-            </Button>
-          </>
-        }
-      />
     </>
   );
 }

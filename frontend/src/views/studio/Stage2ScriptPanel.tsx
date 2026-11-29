@@ -170,6 +170,35 @@ export function Stage2ScriptPanel({
 
   return (
     <>
+      {/* Semi-Auto Gate Bar (Top for immediate visibility) */}
+      <ApprovalGateBar
+        approved={isApproved}
+        title={
+          isApproved
+            ? 'Stage 2 讲稿已放行（您仍可随时修改后重新配音）'
+            : '⏸ 半自动审核闸门 · 请确认讲稿无误后放行进入配音与分镜'
+        }
+        description="放行后将按当前讲稿启动本地 GPU Qwen3-TTS 配音、强制对齐与视觉分镜规划。"
+        actions={
+          <>
+            <Button
+              loading={saving}
+              icon={<Save size={14} />}
+              onClick={() => void saveScript()}
+            >
+              仅保存草稿
+            </Button>
+            <Button
+              variant="success"
+              icon={<Check size={15} />}
+              onClick={() => void handleApproveAndNext()}
+            >
+              审核通过 → 开始配音与分镜
+            </Button>
+          </>
+        }
+      />
+
       <div className="split-main-aside">
         {/* Left: Editable Paragraph Cards */}
         <Card>
@@ -359,35 +388,6 @@ export function Stage2ScriptPanel({
           </Card>
         </div>
       </div>
-
-      {/* Semi-Auto Gate Bar */}
-      <ApprovalGateBar
-        approved={isApproved}
-        title={
-          isApproved
-            ? 'Stage 2 讲稿已放行（您仍可随时修改后重新配音）'
-            : '⏸ 半自动审核闸门 · 请确认讲稿无误后放行进入配音与分镜'
-        }
-        description="放行后将按当前讲稿启动本地 GPU Qwen3-TTS 配音、强制对齐与视觉分镜规划。"
-        actions={
-          <>
-            <Button
-              loading={saving}
-              icon={<Save size={14} />}
-              onClick={() => void saveScript()}
-            >
-              仅保存草稿
-            </Button>
-            <Button
-              variant="success"
-              icon={<Check size={15} />}
-              onClick={() => void handleApproveAndNext()}
-            >
-              审核通过 → 开始配音与分镜
-            </Button>
-          </>
-        }
-      />
     </>
   );
 }

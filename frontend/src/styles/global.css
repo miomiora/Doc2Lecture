@@ -765,9 +765,9 @@ button, input, textarea, select {
   border: 1.5px solid var(--accent-blue);
 }
 
-/* Sticky Semi-Auto Approval Gate Bar */
+/* Semi-Auto Approval Gate Bar */
 .gate-bar {
-  margin-top: 20px;
+  margin-bottom: 18px;
   padding: 14px 20px;
   border-radius: 14px;
   background: var(--bg-amber-soft);

@@ -419,46 +419,44 @@ export function CurriculumView({
 
             {/* Unmistakable Stage 1 Human Approval Gate Banner */}
             {plan && !detail.curriculum_approved && !isStage1Running && (
-              <div style={{ marginBottom: 20 }}>
-                <ApprovalGateBar
-                  approved={false}
-                  title="⏸ 待人工审批大纲 · 确认大纲无误后点击放行，即可解锁单课视频生产"
-                  description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${openAuditCount > 0 ? ` · A4 有 ${openAuditCount} 条可选优化建议（可直接点「一键全部修订 + 复审」或跳过直接放行）` : ' · 审计已通过，可直接放行'}。`}
-                  actions={
-                    <>
-                      {openAuditCount > 0 && activeTab !== 'a4' && (
-                        <Button
-                          size="sm"
-                          onClick={() => {
-                            setUserPickedTab(true);
-                            setActiveTab('a4');
-                          }}
-                        >
-                          查看 A4 建议 ({openAuditCount})
-                        </Button>
-                      )}
-                      {activeTab !== 'a3' && (
-                        <Button
-                          size="sm"
-                          onClick={() => {
-                            setUserPickedTab(true);
-                            setActiveTab('a3');
-                          }}
-                        >
-                          去 A3 勾选课时
-                        </Button>
-                      )}
+              <ApprovalGateBar
+                approved={false}
+                title="⏸ 待人工审批大纲 · 确认大纲无误后点击放行，即可解锁单课视频生产"
+                description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${openAuditCount > 0 ? ` · A4 有 ${openAuditCount} 条可选优化建议（可直接点「一键全部修订 + 复审」或跳过直接放行）` : ' · 审计已通过，可直接放行'}。`}
+                actions={
+                  <>
+                    {openAuditCount > 0 && activeTab !== 'a4' && (
                       <Button
-                        variant="success"
-                        icon={<Check size={15} />}
-                        onClick={approveCurriculum}
+                        size="sm"
+                        onClick={() => {
+                          setUserPickedTab(true);
+                          setActiveTab('a4');
+                        }}
                       >
-                        确认放行已选 {checkedIds.size} 节课生产
+                        查看 A4 建议 ({openAuditCount})
                       </Button>
-                    </>
-                  }
-                />
-              </div>
+                    )}
+                    {activeTab !== 'a3' && (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          setUserPickedTab(true);
+                          setActiveTab('a3');
+                        }}
+                      >
+                        去 A3 勾选课时
+                      </Button>
+                    )}
+                    <Button
+                      variant="success"
+                      icon={<Check size={15} />}
+                      onClick={approveCurriculum}
+                    >
+                      确认放行已选 {checkedIds.size} 节课生产
+                    </Button>
+                  </>
+                }
+              />
             )}
 
             {/* A0 Artifact Panel */}
