@@ -72,84 +72,93 @@ export function Sidebar({
         ))}
       </nav>
 
-      {activeProjectId ? (
-        <div className="sidebar-lessons">
-          <div className="nav-label" style={{ marginBottom: 6 }}>
-            当前工作项目
-          </div>
+      <div className="sidebar-lessons">
+        <div className="nav-label" style={{ marginBottom: 6 }}>
+          当前工作项目
+        </div>
+        {projects.length > 0 ? (
           <select
             className="select"
-            aria-label="切换当前工作项目"
+            aria-label="选择或切换当前工作项目"
             style={{
               width: '100%',
               fontSize: 12,
               padding: '6px 8px',
               marginBottom: 10,
-              fontWeight: 600,
+              fontWeight: activeProjectId ? 600 : 400,
+              color: activeProjectId ? 'var(--text-primary)' : 'var(--text-muted)',
             }}
-            value={activeProjectId}
+            value={activeProjectId || ''}
             onChange={(e) => {
               const nextPid = e.target.value || null;
               onSelectProject(nextPid);
             }}
           >
+            <option value="">-- 请选择课程项目（共 {projects.length} 个）--</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
                 {p.course_title || p.project_id}
               </option>
             ))}
           </select>
+        ) : (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'var(--bg-subtle)',
+              fontSize: 11,
+              color: 'var(--text-muted)',
+              lineHeight: 1.5,
+            }}
+          >
+            暂无课程项目，请在「课程项目」导入资料建课。
+          </div>
+        )}
 
-          <div className="nav-label">课时列表（{lessons.length}）</div>
-          {lessons.length > 0 ? (
-            <div className="lesson-mini-list">
-              {lessons.map((les) => {
-                const isSelected = currentView === 'studio' && activeLessonId === les.lesson_id;
-                return (
-                  <button
-                    key={les.lesson_id}
-                    type="button"
-                    className={`lesson-mini-btn ${isSelected ? 'active' : ''}`.trim()}
-                    title={`${les.lesson_id} · ${les.lesson_title}`}
-                    onClick={() =>
-                      onNavigate('studio', { projectId: activeProjectId, lessonId: les.lesson_id })
-                    }
-                  >
-                    <span className="lesson-mini-title">
-                      {les.lesson_id} · {les.lesson_title}
-                    </span>
-                    {les.is_delivered ? (
-                      <CheckCircle2 size={14} color="#059669" style={{ flexShrink: 0 }} />
-                    ) : (
-                      <span style={{ fontSize: 10, color: 'var(--text-muted)', flexShrink: 0 }}>
-                        {les.current_stage === 'pending' ? '待产' : '进行中'}
+        {activeProjectId ? (
+          <>
+            <div className="nav-label">课时列表（{lessons.length}）</div>
+            {lessons.length > 0 ? (
+              <div className="lesson-mini-list">
+                {lessons.map((les) => {
+                  const isSelected = currentView === 'studio' && activeLessonId === les.lesson_id;
+                  return (
+                    <button
+                      key={les.lesson_id}
+                      type="button"
+                      className={`lesson-mini-btn ${isSelected ? 'active' : ''}`.trim()}
+                      title={`${les.lesson_id} · ${les.lesson_title}`}
+                      onClick={() =>
+                        onNavigate('studio', { projectId: activeProjectId, lessonId: les.lesson_id })
+                      }
+                    >
+                      <span className="lesson-mini-title">
+                        {les.lesson_id} · {les.lesson_title}
                       </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 4px' }}>
-              尚未规划课时，请先运行 Stage 1
-            </div>
-          )}
-        </div>
-      ) : (
-        <div
-          style={{
-            marginTop: 12,
-            padding: '10px 10px',
-            borderRadius: 10,
-            background: 'var(--bg-subtle)',
-            fontSize: 11,
-            color: 'var(--text-muted)',
-            lineHeight: 1.5,
-          }}
-        >
-          未选定课程项目。请在「课程项目」中选择或新建项目，选定后此处将显示对应课时列表。
-        </div>
-      )}
+                      {les.is_delivered ? (
+                        <CheckCircle2 size={14} color="#059669" style={{ flexShrink: 0 }} />
+                      ) : (
+                        <span style={{ fontSize: 10, color: 'var(--text-muted)', flexShrink: 0 }}>
+                          {les.current_stage === 'pending' ? '待产' : '进行中'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 4px' }}>
+                尚未规划课时，请先运行 Stage 1
+              </div>
+            )}
+          </>
+        ) : projects.length > 0 ? (
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 4px', lineHeight: 1.5 }}>
+            在上方下拉框选定项目后，此处将显示该项目的课时列表。
+          </div>
+        ) : null}
+      </div>
 
       <div className="engine-card">
         <div className="engine-card-top">
