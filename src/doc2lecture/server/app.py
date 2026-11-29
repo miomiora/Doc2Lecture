@@ -45,7 +45,11 @@ from doc2lecture.engine.state import (
 )
 from doc2lecture.gateways.llm_client import OpenAICompatClient
 from doc2lecture.gateways.media_gateway import LocalMediaRuntime
-from doc2lecture.prompts import CURRICULUM_SURGICAL_REVISER_SYSTEM, SCRIPT_REVISER_SYSTEM
+from doc2lecture.prompts import (
+    CURRICULUM_AUDITOR_SYSTEM,
+    CURRICULUM_SURGICAL_REVISER_SYSTEM,
+    SCRIPT_REVISER_SYSTEM,
+)
 from doc2lecture.schemas.common import AuditReport
 from doc2lecture.schemas.stage1 import (
     CurriculumPlan,
@@ -62,6 +66,7 @@ from doc2lecture.schemas.stage3 import (
 )
 from doc2lecture.stages.stage1_curriculum import (
     _backfill_plan_source_mapping,
+    _format_compact_kp_digest,
     render_curriculum_outline_md,
     run_stage1_curriculum,
 )
@@ -169,6 +174,7 @@ class ApplyAuditIssueRequest(BaseModel):
     selected_knowledge_ids: list[str] = Field(default_factory=list)
     instruction: str = Field(min_length=2)
     target_lesson_ids: list[str] = Field(default_factory=list)
+    re_audit_after: bool = False
 
 
 class UpdateAuditIssueStatusRequest(BaseModel):
@@ -847,9 +853,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     max_lnum = max(max_lnum, int(m.group(1)))
             next_lid_hint = f"L{max_lnum + 1:03d}"
 
+            total_steps = 5 if req.re_audit_after else 4
             job.log(
-                f"正在按建议 {req.issue_id} 局部修订课时 {', '.join(target_lids)}（涉及 {len(req.selected_knowledge_ids) or len(involved_kp_ids)} 个知识点）...",
-                stage="stage1",
+                f"[1/{total_steps}] 已定位目标课时 {', '.join(target_lids)}，正在组装所选 {len(req.selected_knowledge_ids) or len(involved_kp_ids)} 个知识点与相邻章节上下文...",
+                stage="a4_revise",
+                progress=15,
             )
 
             user_prompt = (
@@ -863,6 +871,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 f"涉及知识点完整详情：\n{json.dumps(kp_details, ensure_ascii=False, indent=2)}"
             )
 
+            job.log(
+                f"[2/{total_steps}] 正在调用大模型局部修订 {', '.join(target_lids)}（仅改目标课时，预计 10~30 秒）...",
+                stage="a4_revise",
+                progress=35,
+            )
             patch = await llm.complete_structured(
                 role="curriculum_architect",
                 system_prompt=CURRICULUM_SURGICAL_REVISER_SYSTEM,
@@ -870,6 +883,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 response_model=_SurgicalLessonPatch,
             )
 
+            job.log(
+                f"[3/{total_steps}] 大模型已返回修订方案，正在校验核心知识点零丢失并重算全书覆盖率...",
+                stage="a4_revise",
+                progress=70,
+            )
             # Enforce unique lesson_ids & guard against accidentally dropping any original core KP
             other_lids = valid_lids - target_set
             used_lids = set(other_lids)
@@ -913,6 +931,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             _backfill_plan_source_mapping(plan, master)
             cov, errs = compute_and_validate_curriculum(master, dep, plan)
 
+            job.log(
+                f"[4/{total_steps}] 覆盖率校验完成（Core {cov.core.coverage_rate * 100:.0f}%），正在落盘大纲与审计状态...",
+                stage="a4_revise",
+                progress=85 if req.re_audit_after else 95,
+            )
             plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
             (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
             (s1_dir / "curriculum_outline.md").write_text(render_curriculum_outline_md(plan, cov), encoding="utf-8")
@@ -921,18 +944,128 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 issue_obj.status = "resolved"
                 audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
 
+            re_audit_verdict: str | None = None
+            if req.re_audit_after:
+                job.log(
+                    f"[5/{total_steps}] 正在调用独立教学审计专家对更新后的大纲执行新一轮 A4 复审...",
+                    stage="a4_reaudit",
+                    progress=90,
+                )
+                kp_payload_text = (
+                    _format_compact_kp_digest(master)
+                    if master.total_count > 30
+                    else master.model_dump_json(indent=2)
+                )
+                next_round = (audit.round_index if audit else 0) + 1
+                new_audit = await llm.complete_structured(
+                    role="curriculum_auditor",
+                    system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                    user_prompt=(
+                        f"当前轮次：第 {next_round} 轮（局部修订后独立复审）\n"
+                        f"程序实算覆盖率报告：\n{cov.model_dump_json(indent=2)}\n\n"
+                        f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
+                        f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+                    ),
+                    response_model=AuditReport,
+                )
+                new_audit.stage = "stage1_curriculum"
+                new_audit.target_id = project_id
+                new_audit.round_index = next_round
+                audit_path.write_text(new_audit.model_dump_json(indent=2), encoding="utf-8")
+                re_audit_verdict = str(new_audit.verdict)
+
             updated_ids = [r.lesson_id for r in patch.replacement_lessons]
             summary = patch.change_summary or f"已完成局部修订（更新课时：{', '.join(updated_ids)}）"
-            job.log(f"✓ 局部修订完成：{summary}", stage="stage1")
+            if re_audit_verdict:
+                summary += f" | 已完成 A4 独立复审（结论：{re_audit_verdict}）"
+            job.log(f"✓ 局部修订完成：{summary}", stage="a4_revise", progress=100)
             return {
                 "issue_id": req.issue_id,
                 "updated_lesson_ids": updated_ids,
                 "warnings": errs,
+                "re_audit_verdict": re_audit_verdict,
                 "message": summary,
             }
 
         try:
             rec = jobs.submit(f"project:{project_id}", f"{project_id} · 按建议 {req.issue_id} 局部修订大纲", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.post("/api/projects/{project_id}/stage1/re-audit")
+    async def api_reaudit_curriculum(project_id: str) -> dict[str, Any]:
+        """Run standalone A4 independent audit against the current curriculum_plan.json."""
+        pdir = _project_dir(project_id)
+        s1_dir = pdir / "stage1_curriculum"
+        plan_path = s1_dir / "curriculum_plan.json"
+        master_path = s1_dir / "knowledge_master.json"
+        if not plan_path.exists() or not master_path.exists():
+            raise HTTPException(status_code=422, detail="尚未生成课程大纲或知识点主表，无法执行独立复审。")
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            cfg = load_app_config(project_dir=pdir)
+            llm = OpenAICompatClient(cfg.llm)
+            job.log("[1/3] 正在读取最新课程大纲并重新执行程序覆盖率与 DAG 校验...", stage="a4_reaudit", progress=20)
+            plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+            master = KnowledgeMaster.model_validate_json(master_path.read_text(encoding="utf-8"))
+            dep_path = s1_dir / "knowledge_dependency.json"
+            dep = (
+                KnowledgeDependencyGraph.model_validate_json(dep_path.read_text(encoding="utf-8"))
+                if dep_path.exists()
+                else KnowledgeDependencyGraph()
+            )
+            cov, errs = compute_and_validate_curriculum(master, dep, plan)
+            (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
+
+            audit_path = s1_dir / "curriculum_audit.json"
+            prev_round = 0
+            if audit_path.exists():
+                try:
+                    prev_round = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8")).round_index
+                except Exception:
+                    prev_round = 1
+            next_round = prev_round + 1
+
+            kp_payload_text = (
+                _format_compact_kp_digest(master)
+                if master.total_count > 30
+                else master.model_dump_json(indent=2)
+            )
+            job.log(
+                f"[2/3] 正在调用独立教学审计专家执行第 {next_round} 轮复审（共 {len(plan.iter_lessons())} 节课 / {master.total_count} 项知识点）...",
+                stage="a4_reaudit",
+                progress=50,
+            )
+            new_audit = await llm.complete_structured(
+                role="curriculum_auditor",
+                system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                user_prompt=(
+                    f"当前轮次：第 {next_round} 轮（修订后独立复审）\n"
+                    f"程序实算覆盖率报告：\n{cov.model_dump_json(indent=2)}\n\n"
+                    f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
+                    f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+                ),
+                response_model=AuditReport,
+            )
+            new_audit.stage = "stage1_curriculum"
+            new_audit.target_id = project_id
+            new_audit.round_index = next_round
+            job.log("[3/3] 独立复审完成，正在更新 curriculum_audit.json...", stage="a4_reaudit", progress=95)
+            audit_path.write_text(new_audit.model_dump_json(indent=2), encoding="utf-8")
+
+            msg = f"A4 第 {next_round} 轮独立复审完成：结论 {new_audit.verdict}（{len(new_audit.issues)} 条意见）"
+            job.log(f"✓ {msg}", stage="a4_reaudit", progress=100)
+            return {
+                "round_index": next_round,
+                "verdict": str(new_audit.verdict),
+                "issue_count": len(new_audit.issues),
+                "warnings": errs,
+                "message": msg,
+            }
+
+        try:
+            rec = jobs.submit(f"project:{project_id}", f"{project_id} · A4 重新独立复审大纲", _worker)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()

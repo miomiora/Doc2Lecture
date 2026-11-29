@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -111,10 +111,30 @@ export function Stage1Stepper({
   onRunStage1,
 }: Stage1StepperProps) {
   const [logsOpen, setLogsOpen] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
 
   const st = computeStage1Statuses(detail, liveJob);
   const isFailed = Boolean(liveJob && liveJob.status === 'FAILED');
   const isCancelled = Boolean(liveJob && liveJob.status === 'CANCELLED');
+  const isSubJob = Boolean(
+    liveJob && (liveJob.stage === 'a4_revise' || liveJob.stage === 'a4_reaudit'),
+  );
+  const displayPct =
+    st.isRunning && typeof liveJob?.progress === 'number'
+      ? liveJob.progress
+      : st.overallPct;
+
+  useEffect(() => {
+    if (!st.isRunning || !liveJob?.created_at) {
+      setElapsedSec(0);
+      return;
+    }
+    const startMs = Date.parse(liveJob.created_at) || Date.now();
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    update();
+    const t = window.setInterval(update, 1000);
+    return () => window.clearInterval(t);
+  }, [st.isRunning, liveJob?.created_at]);
 
   const cards: Array<{
     key: Stage1TabKey;
@@ -196,10 +216,12 @@ export function Stage1Stepper({
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13, fontWeight: 700 }}>
                 {st.isRunning
-                  ? `Stage 1 正在后台执行（${st.overallPct}%）· 点击下方任意阶段卡片可随时查看对应产物`
+                  ? isSubJob
+                    ? `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
+                    : `Stage 1 正在后台执行（${displayPct}% · 已耗时 ${elapsedSec}s）· 点击下方任意阶段卡片可随时查看对应产物`
                   : isFailed
-                    ? 'Stage 1 执行中断（已完成步骤已缓存，可直接断点续跑）'
-                    : 'Stage 1 已手动取消（已完成步骤已缓存）'}
+                    ? '任务执行中断（已完成步骤已缓存，可直接断点续跑）'
+                    : '任务已手动取消（已完成步骤已缓存）'}
               </div>
               <div
                 className="mono card-sub"
@@ -247,8 +269,8 @@ export function Stage1Stepper({
       {/* Progress Bar */}
       <div style={{ marginBottom: 14 }}>
         <ProgressBar
-          percent={st.overallPct}
-          tone={isFailed ? 'amber' : st.overallPct === 100 ? 'green' : 'blue'}
+          percent={displayPct}
+          tone={isFailed ? 'amber' : displayPct === 100 && !st.isRunning ? 'green' : 'blue'}
         />
       </div>
 

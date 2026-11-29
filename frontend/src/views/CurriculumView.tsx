@@ -818,6 +818,7 @@ export function CurriculumView({
               <A4AuditPanel
                 detail={detail}
                 kpMap={kpMap}
+                liveJob={projectLiveJob}
                 isRunning={isStage1Running}
                 onSelectKp={(kp) => setActiveKp(kp)}
                 onJumpToA3={(lessonId) => {

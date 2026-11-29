@@ -25,6 +25,7 @@ import {
   KnowledgeListModal,
   KnowledgePointModal,
   Modal,
+  ProgressBar,
   useToast,
 } from '../../components';
 import type {
@@ -488,6 +489,7 @@ export function A2ChaptersPanel({
 export function A4AuditPanel({
   detail,
   kpMap,
+  liveJob,
   isRunning,
   onSelectKp,
   onJumpToA3,
@@ -496,6 +498,7 @@ export function A4AuditPanel({
 }: {
   detail: ProjectDetail;
   kpMap: Record<string, KnowledgePoint>;
+  liveJob: JobRecord | null;
   isRunning: boolean;
   onSelectKp: (kp: KnowledgePoint) => void;
   onJumpToA3: (lessonId?: string) => void;
@@ -508,7 +511,26 @@ export function A4AuditPanel({
   const [activeIssue, setActiveIssue] = useState<AuditIssueItem | null>(null);
   const [selectedKps, setSelectedKps] = useState<Set<string>>(new Set());
   const [instruction, setInstruction] = useState('');
+  const [reAuditAfter, setReAuditAfter] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reAuditing, setReAuditing] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const isA4JobRunning = Boolean(
+    isRunning && liveJob && (liveJob.stage === 'a4_revise' || liveJob.stage === 'a4_reaudit'),
+  );
+
+  useEffect(() => {
+    if (!isA4JobRunning || !liveJob?.created_at) {
+      setElapsedSec(0);
+      return;
+    }
+    const startMs = Date.parse(liveJob.created_at) || Date.now();
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isA4JobRunning, liveJob?.created_at]);
 
   const lessonById = useMemo(() => {
     const map: Record<string, CurriculumLesson> = {};
@@ -572,6 +594,7 @@ export function A4AuditPanel({
     setActiveIssue(iss);
     setSelectedKps(new Set(defaultChecked));
     setInstruction(iss.recommended_action || iss.description || '');
+    setReAuditAfter(false);
   }
 
   function toggleKp(kid: string) {
@@ -625,16 +648,34 @@ export function A4AuditPanel({
             selected_knowledge_ids: Array.from(selectedKps),
             instruction: instruction.trim(),
             target_lesson_ids: targetLessonIds,
+            re_audit_after: reAuditAfter,
           }),
         },
       );
       setActiveIssue(null);
-      toast(`已提交局部修订任务（仅修改目标课时，不重跑全书）`, 'info');
+      toast(`已提交局部修订任务（仅修改目标课时，下方可查看实时步骤进度）`, 'info');
       onTrackJob(job, () => void onReload());
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function triggerStandaloneReAudit() {
+    if (isRunning) return;
+    setReAuditing(true);
+    try {
+      const job = await apiRequest<JobRecord>(
+        `/api/projects/${encodeURIComponent(detail.project_id)}/stage1/re-audit`,
+        { method: 'POST' },
+      );
+      toast('已启动新一轮 A4 独立复审（仅复审当前大纲，不重跑提取）', 'info');
+      onTrackJob(job, () => void onReload());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setReAuditing(false);
     }
   }
 
@@ -657,12 +698,68 @@ export function A4AuditPanel({
           right={
             <>
               <Badge tone={audit.verdict === 'PASS' ? 'green' : 'amber'}>{audit.verdict}</Badge>
+              <Button
+                size="sm"
+                loading={reAuditing || (isA4JobRunning && liveJob?.stage === 'a4_reaudit')}
+                disabled={isRunning}
+                icon={<ShieldCheck size={14} />}
+                onClick={() => void triggerStandaloneReAudit()}
+              >
+                重新独立复审 A4
+              </Button>
               <Button size="sm" variant="primary" onClick={() => onJumpToA3()}>
                 返回 A3 审校与放行大纲 →
               </Button>
             </>
           }
         />
+
+        {/* Dedicated Live Step Progress Card while Surgical Revision or Re-Audit is Running */}
+        {isA4JobRunning && liveJob && (
+          <div
+            className="para-card editing"
+            style={{ marginBottom: 16, background: 'var(--bg-highlight)' }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                marginBottom: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
+                <Loader2 size={15} className="spin" color="#2563EB" />
+                <span>{liveJob.title}</span>
+              </div>
+              <Badge tone="blue">
+                {typeof liveJob.progress === 'number' ? `${liveJob.progress}%` : '处理中'} · 已耗时{' '}
+                {elapsedSec}s
+              </Badge>
+            </div>
+            <div style={{ marginBottom: 10 }}>
+              <ProgressBar percent={liveJob.progress ?? 35} tone="blue" />
+            </div>
+            <div
+              className="mono"
+              style={{
+                background: '#1E293B',
+                color: '#E2E8F0',
+                borderRadius: 8,
+                padding: '9px 12px',
+                fontSize: 12,
+                lineHeight: 1.6,
+                maxHeight: 140,
+                overflowY: 'auto',
+              }}
+            >
+              {liveJob.logs.map((line, i) => (
+                <div key={i}>{line}</div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {audit.summary && (
           <div className="para-card" style={{ marginBottom: 16, lineHeight: 1.65 }}>
@@ -1007,6 +1104,35 @@ export function A4AuditPanel({
                 placeholder="写明你希望如何修改这些知识点对应的课时安排…"
               />
             </div>
+
+            {/* Optional Auto Re-Audit Toggle */}
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                fontSize: 12,
+                color: 'var(--text-secondary)',
+                cursor: 'pointer',
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: 'var(--bg-canvas)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={reAuditAfter}
+                style={{ marginTop: 2 }}
+                onChange={(e) => setReAuditAfter(e.target.checked)}
+              />
+              <span>
+                <strong>修订完成后立即自动重跑一次 A4 独立复审</strong>
+                <div className="card-sub" style={{ marginTop: 2 }}>
+                  默认仅重算硬覆盖率与依赖图（更快省 Token）；如果你准备连续改多条建议，建议先不勾选，全部改完后点页面右上角「重新独立复审 A4」统一复审一次。
+                </div>
+              </span>
+            </label>
           </div>
         )}
       </Modal>

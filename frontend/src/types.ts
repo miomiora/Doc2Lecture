@@ -27,6 +27,8 @@ export interface JobRecord {
   title: string;
   status: JobStatus;
   stage?: string;
+  progress?: number | null;
+  message?: string;
   created_at?: string;
   started_at?: string;
   ended_at?: string;

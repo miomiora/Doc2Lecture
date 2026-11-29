@@ -18,6 +18,7 @@ class JobRecord:
     title: str
     status: str = "PENDING"  # PENDING | RUNNING | PAUSED_FOR_REVIEW | SUCCESS | FAILED | CANCELLED
     stage: str = ""
+    progress: int | None = None
     message: str = ""
     logs: list[str] = field(default_factory=list)
     result: dict[str, Any] | None = None
@@ -26,10 +27,12 @@ class JobRecord:
     updated_at: str = field(default_factory=utc_now_iso)
     finished_at: str | None = None
 
-    def log(self, text: str, stage: str | None = None) -> None:
+    def log(self, text: str, stage: str | None = None, progress: int | None = None) -> None:
         self.updated_at = utc_now_iso()
         if stage:
             self.stage = stage
+        if progress is not None:
+            self.progress = max(0, min(100, int(progress)))
         self.message = text
         self.logs.append(f"[{self.updated_at[11:19]}] {text}")
         if len(self.logs) > 300:
@@ -42,6 +45,7 @@ class JobRecord:
             "title": self.title,
             "status": self.status,
             "stage": self.stage,
+            "progress": self.progress,
             "message": self.message,
             "logs": self.logs,
             "result": self.result,
