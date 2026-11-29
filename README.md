@@ -6,6 +6,26 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 
 ---
 
+## 效果与界面预览
+
+### 1080p 实拍成片画面（护眼暖白板 + 开源字体 + 无底框自适应字幕）
+
+| 开放任务动效分镜（Remotion + 无底框深炭灰字幕） | 数据对比与追踪图示（HTML 动效 + 无底框字幕） |
+| :---: | :---: |
+| ![1080p 成片样例 1](docs/screenshots/demo_slide_01.png) | ![1080p 成片样例 2](docs/screenshots/demo_slide_02.png) |
+
+### 单进程本地 Web 课程工坊（`uv run d2l ui`）
+
+| 1. 多资料导入篮与项目看板（支持多 PDF 切片 + 纯文本） | 2. Stage 1 · 课程大纲规划、A0~A4 产物与独立审计 |
+| :---: | :---: |
+| ![课程项目看板](docs/screenshots/ui_01_projects.png) | ![Stage 1 课程大纲审批](docs/screenshots/ui_02_curriculum.png) |
+
+| 3. Stage 4 · 单课成片预览、单镜手改源码与 AI 重绘 | 4. 护眼白板主题、本地 Qwen3-TTS 音色与双模型设置 |
+| :---: | :---: |
+| ![单课生产工坊 Stage 4](docs/screenshots/ui_03_studio_stage4.png) | ![画面与声音偏好设置](docs/screenshots/ui_04_settings.png) |
+
+---
+
 ## 核心特性
 
 ### 1. 确定性 4 阶段流水线（代码强控，非黑盒 Agent）
