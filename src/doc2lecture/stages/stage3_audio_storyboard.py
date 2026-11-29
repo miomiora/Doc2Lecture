@@ -526,6 +526,15 @@ async def run_stage3_audio_and_storyboard(
     l_status = LessonStatus.load_or_create(project_dir.name, lesson_id, lesson_dir)
     if accept_audio_review:
         l_status.audio_review_accepted = True
+        c1_existing = l_status.steps.get("C1_audio_pipeline")
+        if (
+            c1_existing
+            and c1_existing.status == TaskStatus.NEEDS_REVIEW
+            and (s3_dir / "audio_manifest.json").exists()
+            and (s3_dir / "narration.wav").exists()
+        ):
+            c1_existing.status = TaskStatus.SUCCESS
+            c1_existing.error_message = ""
         l_status.save(lesson_dir)
 
     script = LessonScript.model_validate_json(script_path.read_text(encoding="utf-8"))

@@ -23,7 +23,11 @@ export interface Stage3AudioStoryboardPanelProps {
   focusTab: 'stage3a' | 'stage3b';
   isRunning?: boolean;
   onReload: () => Promise<void>;
-  onRunAction: (action: 'run_stage3' | 'approve_and_next', force?: boolean) => Promise<void>;
+  onRunAction: (
+    action: 'run_stage3' | 'approve_and_next',
+    force?: boolean,
+    acceptAudioReview?: boolean,
+  ) => Promise<void>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
@@ -90,19 +94,26 @@ export function Stage3AudioStoryboardPanel({
   const needsReview =
     verify?.transcript_recommendation === 'manual_review' ||
     verify?.transcript_recommendation === 'regenerate';
+  const mismatchTermsByPid: Record<string, string[]> = {};
   const mismatchByPid: Record<string, string[]> = {};
   for (const m of verify?.term_mismatches || []) {
     if (m.paragraph_id) {
       mismatchByPid[m.paragraph_id] = mismatchByPid[m.paragraph_id] || [];
+      mismatchTermsByPid[m.paragraph_id] = mismatchTermsByPid[m.paragraph_id] || [];
+      const term = m.expected_term || m.expected || m.term || '术语';
+      mismatchTermsByPid[m.paragraph_id].push(term);
       mismatchByPid[m.paragraph_id].push(
-        m.detail || `${m.expected || m.term || '术语'} → 识别为 ${m.recognized || '?'}`,
+        m.detail ||
+          (m.recognized
+            ? `「${term}」→ ASR 识别为 ${m.recognized}`
+            : `「${term}」未被 ASR 完整识别（建议试听确认）`),
       );
     }
   }
 
   function openReTtsEditor(pid: string) {
     setReTtsPid(pid);
-    setReTtsTerm('');
+    setReTtsTerm(mismatchTermsByPid[pid]?.[0] || '');
     setReTtsReplace('');
     setReTtsText(scriptParaMap[pid] || '');
   }
@@ -129,11 +140,11 @@ export function Stage3AudioStoryboardPanel({
     }
   }
 
-  async function acceptAudioReview() {
+  async function acceptAudioReviewAndContinue() {
     try {
       await apiRequest(`${baseUrl}/audio/accept-review`, { method: 'POST' });
-      toast('已确认音频听感无问题，清除复核提示', 'success');
-      await onReload();
+      toast('已确认音频听感无问题，正在直接复用已合成配音继续生成分镜与时间轴…', 'success');
+      await onRunAction('run_stage3', false, true);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -203,39 +214,60 @@ export function Stage3AudioStoryboardPanel({
   }
 
   const isApproved = detail.stage_flags.stage3_approved;
+  const waitingAudioConfirm = Boolean(audioParas.length > 0 && !draftSb);
   const totalMs =
     detail.stage3.audio_manifest?.total_duration_ms || detail.stage3.storyboard?.total_audio_ms;
 
   return (
     <>
       {/* Semi-Auto Approval Gate Bar (Top for immediate visibility) */}
-      <ApprovalGateBar
-        approved={isApproved}
-        title={
-          isApproved
-            ? 'Stage 3 配音与分镜已放行'
-            : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
-        }
-        description="放行后将逐镜生成开源字体白板画面、执行 DOM 6项防穿模 + Vision QA 审图，并由 FFmpeg 合成 1080p MP4。"
-        actions={
-          <>
-            <Button
-              loading={savingSb}
-              icon={<Save size={14} />}
-              onClick={() => void saveStoryboard()}
-            >
-              仅保存分镜与时间轴
-            </Button>
+      {waitingAudioConfirm ? (
+        <ApprovalGateBar
+          approved={false}
+          title={`⏸ Stage 3A 配音已完成 · ASR 提示 ${(verify?.term_mismatches || []).length} 处英文术语建议试听确认（全部音频已缓存，无需重配）`}
+          description="英文技术词常被 ASR 误听（如 Bash→Batch、Git→get），实际听感通常正常。请试听下方标黄段落：听感没问题请直接点右侧绿色按钮秒进分镜设计；若某段确实读歪，点该段「纠偏 / 仅重配本段」。"
+          actions={
             <Button
               variant="success"
+              disabled={isRunning}
               icon={<Check size={15} />}
-              onClick={() => void approveAndRender()}
+              onClick={() => void acceptAudioReviewAndContinue()}
             >
-              审核通过 → 开始渲染出片
+              听感无误 → 直接继续生成分镜
             </Button>
-          </>
-        }
-      />
+          }
+        />
+      ) : (
+        <ApprovalGateBar
+          approved={isApproved}
+          title={
+            isApproved
+              ? 'Stage 3 配音与分镜已放行'
+              : '⏸ 半自动审核闸门 · 试听配音并核对分镜后，放行进入视觉渲染与合成成片'
+          }
+          description="放行后将逐镜生成开源字体白板画面、执行 DOM 6项防穿模 + Vision QA 审图，并由 FFmpeg 合成 1080p MP4。"
+          actions={
+            <>
+              <Button
+                loading={savingSb}
+                disabled={isRunning}
+                icon={<Save size={14} />}
+                onClick={() => void saveStoryboard()}
+              >
+                仅保存分镜与时间轴
+              </Button>
+              <Button
+                variant="success"
+                disabled={isRunning}
+                icon={<Check size={15} />}
+                onClick={() => void approveAndRender()}
+              >
+                审核通过 → 开始渲染出片
+              </Button>
+            </>
+          }
+        />
+      )}
 
       <div className="split-equal">
         {/* Left Column: Stage 3A Audio Playback & Single-Paragraph Re-TTS */}
@@ -252,8 +284,13 @@ export function Stage3AudioStoryboardPanel({
             right={
               <>
                 {needsReview && !detail.lesson_status.audio_review_accepted && (
-                  <Button size="sm" variant="amber" onClick={() => void acceptAudioReview()}>
-                    听感无误，忽略提示
+                  <Button
+                    size="sm"
+                    variant="amber"
+                    disabled={isRunning}
+                    onClick={() => void acceptAudioReviewAndContinue()}
+                  >
+                    听感无误，继续分镜
                   </Button>
                 )}
                 <Button

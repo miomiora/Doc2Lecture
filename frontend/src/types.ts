@@ -258,8 +258,11 @@ export interface AudioParagraph {
 
 export interface TranscriptMismatch {
   paragraph_id?: string;
+  expected_term?: string;
   expected?: string;
   recognized?: string;
+  asr_snippet?: string;
+  note?: string;
   term?: string;
   severity?: string;
   detail?: string;
@@ -391,6 +394,7 @@ export interface LessonDetail {
   stage_flags: {
     stage2_done: boolean;
     stage2_approved: boolean;
+    stage3a_done?: boolean;
     stage3_done: boolean;
     stage3_approved: boolean;
     stage4_done: boolean;

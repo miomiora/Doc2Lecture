@@ -28,6 +28,7 @@ from doc2lecture.compilers.pdf_parser import (
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
 from doc2lecture.config import get_repo_root, load_app_config
 from doc2lecture.engine.gates import (
+    GateError,
     compute_and_validate_curriculum,
     validate_html_anim_code,
     validate_lesson_script,
@@ -1268,6 +1269,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
         # Determine stage states for the 4-step studio bar
         has_s2 = (s2 / "script_final.json").exists()
+        has_s3a = (s3 / "audio_manifest.json").exists() and narration_file.exists()
         has_s3 = (s3 / "storyboard.json").exists() and narration_file.exists()
         has_s4 = video_file.exists()
 
@@ -1319,6 +1321,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "stage_flags": {
                 "stage2_done": has_s2,
                 "stage2_approved": "stage2" in l_status.approved_stages,
+                "stage3a_done": has_s3a,
                 "stage3_done": has_s3,
                 "stage3_approved": "stage3" in l_status.approved_stages,
                 "stage4_done": has_s4,
@@ -1457,20 +1460,32 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     )
                     job.log("✓ Stage 2 讲稿与双审已完成", stage="stage2", progress=100 if exec_mode == "semi_auto" else 35)
 
-                async def _do_s3(force_flag: bool) -> None:
+                async def _do_s3(force_flag: bool) -> bool:
+                    """Returns True if Stage 3 completed fully, False if paused at Stage 3A audio review."""
                     job.log(f"正在运行 Stage 3（本地 GPU 配音与对齐 → {sb_mode.upper()} 分镜与时间轴）...", stage="stage3", progress=10)
-                    await run_stage3_audio_and_storyboard(
-                        pdir,
-                        lesson_id,
-                        cfg,
-                        llm,
-                        media,
-                        mode_override=sb_mode,
-                        accept_audio_review=req.accept_audio_review,
-                        force=force_flag,
-                        on_progress=lambda msg, pct=None: job.log(msg, stage="stage3", progress=pct),
-                    )
+                    try:
+                        await run_stage3_audio_and_storyboard(
+                            pdir,
+                            lesson_id,
+                            cfg,
+                            llm,
+                            media,
+                            mode_override=sb_mode,
+                            accept_audio_review=req.accept_audio_review,
+                            force=force_flag,
+                            on_progress=lambda msg, pct=None: job.log(msg, stage="stage3", progress=pct),
+                        )
+                    except GateError as ge:
+                        if ge.gate_name == "C1_audio_manual_review":
+                            job.log(
+                                "⏸ Stage 3A 配音与对齐已完成！ASR 提示有英文术语建议试听确认（音频已全部缓存，确认无误可直接秒进分镜设计）",
+                                stage="stage3",
+                                progress=60,
+                            )
+                            return False
+                        raise
                     job.log("✓ Stage 3 配音对齐与分镜时间轴已完成", stage="stage3", progress=100 if exec_mode == "semi_auto" else 70)
+                    return True
 
                 async def _do_s4(force_flag: bool) -> None:
                     job.log("正在运行 Stage 4（单资产渲染与防穿模质检 → FFmpeg 合成 MP4 → 质检抽帧）...", stage="stage4", progress=5)
@@ -1498,7 +1513,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     }
 
                 if req.action == "run_stage3":
-                    await _do_s3(req.force)
+                    s3_completed = await _do_s3(req.force)
+                    if not s3_completed:
+                        return {
+                            "stage": "stage3",
+                            "paused_for_review": True,
+                            "needs_audio_review": True,
+                            "message": "Stage 3A 配音已完成！请试听标黄段落，听感无误点击「听感无误 → 继续生成分镜」即可秒级继续。",
+                        }
                     cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
                     if "stage3" in cur_ls.approved_stages:
                         cur_ls.approved_stages.remove("stage3")
@@ -1519,7 +1541,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     if has_s2 and "stage2" not in cur_ls.approved_stages:
                         cur_ls.approved_stages.append("stage2")
                         cur_ls.save(ldir)
-                        await _do_s3(req.force)
+                        s3_completed = await _do_s3(req.force)
+                        if not s3_completed:
+                            return {
+                                "stage": "stage3",
+                                "paused_for_review": True,
+                                "needs_audio_review": True,
+                                "message": "Stage 3A 配音已完成！ASR 提示有英文术语建议试听确认，无误可直接点击继续生成分镜。",
+                            }
                         if exec_mode == "semi_auto":
                             return {
                                 "stage": "stage3",
@@ -1541,7 +1570,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     if "stage2" not in cur_ls.approved_stages:
                         cur_ls.approved_stages.append("stage2")
                         cur_ls.save(ldir)
-                    await _do_s3(req.force)
+                    s3_completed = await _do_s3(req.force)
+                    if not s3_completed:
+                        return {
+                            "stage": "stage3",
+                            "paused_for_review": True,
+                            "needs_audio_review": True,
+                            "message": "Stage 3A 配音已完成，ASR 提示有英文术语待试听复核；确认无误后点击继续即可自动完成分镜与出片。",
+                        }
                     cur_ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
                     if "stage3" not in cur_ls.approved_stages:
                         cur_ls.approved_stages.append("stage3")
@@ -1560,7 +1596,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     }
                 has_s3 = (ldir / "stage3_audio_storyboard" / "storyboard.json").exists()
                 if not has_s3 or "stage3" not in cur_ls.approved_stages:
-                    await _do_s3(req.force)
+                    s3_completed = await _do_s3(req.force)
+                    if not s3_completed:
+                        return {
+                            "stage": "stage3",
+                            "paused_for_review": True,
+                            "needs_audio_review": True,
+                            "message": "Stage 3A 配音已完成，请试听标黄段落；听感无误点击继续即可秒级生成分镜。",
+                        }
                     return {
                         "stage": "stage3",
                         "paused_for_review": True,
@@ -1650,9 +1693,21 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     @app.post("/api/projects/{project_id}/lessons/{lesson_id}/audio/accept-review")
     async def api_accept_audio_review(project_id: str, lesson_id: str) -> dict[str, Any]:
         _, ldir = _lesson_dir(project_id, lesson_id)
+        s3_dir = ldir / "stage3_audio_storyboard"
         ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
         ls.audio_review_accepted = True
         ls.unresolved_issues = []
+        # Promote C1_audio_pipeline from NEEDS_REVIEW -> SUCCESS when audio artifacts already exist,
+        # so continuing into Stage 3B Storyboard skips GPU TTS/ASR in 0 seconds!
+        c1_step = ls.steps.get("C1_audio_pipeline")
+        if (
+            c1_step
+            and c1_step.status == TaskStatus.NEEDS_REVIEW
+            and (s3_dir / "audio_manifest.json").exists()
+            and (s3_dir / "narration.wav").exists()
+        ):
+            c1_step.status = TaskStatus.SUCCESS
+            c1_step.error_message = ""
         ls.save(ldir)
         return {"status": "ok"}
 

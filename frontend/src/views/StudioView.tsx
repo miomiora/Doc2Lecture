@@ -165,6 +165,7 @@ export function StudioView({
   async function runAction(
     action: 'run_all' | 'run_stage2' | 'run_stage3' | 'run_stage4' | 'approve_and_next',
     force = false,
+    acceptAudioReview = false,
   ) {
     if (!detail) return;
     try {
@@ -175,6 +176,7 @@ export function StudioView({
           body: JSON.stringify({
             action,
             force,
+            accept_audio_review: acceptAudioReview,
             execution_mode: detail.lesson_status.execution_mode,
             storyboard_mode: detail.lesson_status.storyboard_mode,
           }),
@@ -242,11 +244,13 @@ export function StudioView({
           ? execMode === 'semi_auto'
             ? '⏸ 待试听核对'
             : '已完成'
-          : '未执行',
+          : flags?.stage3a_done
+            ? '⏸ 待试听确认'
+            : '未执行',
       status: s3EffectivelyDone
         ? 'done'
-        : flags?.stage3_done
-          ? execMode === 'semi_auto'
+        : flags?.stage3_done || flags?.stage3a_done
+          ? execMode === 'semi_auto' || !flags?.stage3_done
             ? 'paused'
             : 'done'
           : 'pending',
@@ -400,7 +404,7 @@ export function StudioView({
                 focusTab={activeTab}
                 isRunning={isLessonRunning}
                 onReload={() => loadLesson(true)}
-                onRunAction={(act, force) => runAction(act, force)}
+                onRunAction={(act, force, acceptAudio) => runAction(act, force, acceptAudio)}
                 onTrackJob={onTrackJob}
               />
             )}
