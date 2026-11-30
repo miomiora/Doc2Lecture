@@ -27,12 +27,14 @@ function AppShell() {
 
   const stopPollerRef = useRef<(() => void) | null>(null);
 
-  const refreshEnv = useCallback(async (pingLlm = false) => {
+  const refreshEnv = useCallback(async (pingLlm = false): Promise<EnvHealth | null> => {
     try {
       const data = await apiRequest<EnvHealth>(`/api/env?ping_llm=${pingLlm ? 'true' : 'false'}`);
       setEnv(data);
+      return data;
     } catch {
       // ignore initial env failure quietly
+      return null;
     }
   }, []);
 

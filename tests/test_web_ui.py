@@ -102,6 +102,154 @@ def test_settings_and_env_endpoints(tmp_path: Path) -> None:
     assert shared_cfg.resolve_api_key_for_role("visual_coder") == "sk-primary-12345678"
 
 
+def test_update_settings_syncs_dotenv_and_takes_effect_immediately(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import yaml
+    import doc2lecture.config as cfg_mod
+    import doc2lecture.server.app as server_app_mod
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "configs").mkdir(parents=True, exist_ok=True)
+    proj_root = fake_repo / "projects"
+    existing_proj = proj_root / "existing_course"
+    existing_proj.mkdir(parents=True, exist_ok=True)
+
+    initial_yaml = {
+        "llm": {
+            "base_url": "https://api.deepseek.com",
+            "api_key_env": "D2L_LLM_API_KEY",
+            "default_model": "deepseek-v4-pro",
+            "visual_base_url": None,
+            "role_models": {
+                "book_analyst": "deepseek-flash",
+                "visual_coder": "deepseek-flash",
+                "visual_qa": None,
+            },
+        },
+        "pipeline": {"asset_concurrency": 6, "storyboard_mode": "fast"},
+    }
+    (fake_repo / "configs" / "default_config.yaml").write_text(
+        yaml.safe_dump(initial_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (existing_proj / "config.yaml").write_text(
+        yaml.safe_dump(initial_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (fake_repo / ".env").write_text(
+        'D2L_LLM_BASE_URL=https://api.deepseek.com\n'
+        'D2L_LLM_MODEL=deepseek-v4-pro\n'
+        'D2L_LLM_API_KEY="sk-old-key-11112222"\n',
+        encoding="utf-8",
+    )
+
+    # Isolate repo root, process env, and dotenv hot-reload tracking
+    monkeypatch.setattr(cfg_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(server_app_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(cfg_mod, "_DOTENV_MANAGED_VALUES", {})
+    for env_key in (
+        "D2L_LLM_BASE_URL",
+        "D2L_LLM_MODEL",
+        "D2L_LLM_API_KEY",
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
+        "D2L_LLM_MODEL_VISUAL_CODER",
+        "D2L_LLM_MODEL_BOOK_ANALYST",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    app = create_web_app(projects_root=proj_root)
+    client = TestClient(app)
+
+    # 1. Initial GET reflects .env values
+    init_res = client.get("/api/settings")
+    assert init_res.status_code == 200
+    assert init_res.json()["config"]["llm"]["base_url"] == "https://api.deepseek.com"
+    assert init_res.json()["config"]["llm"]["default_model"] == "deepseek-v4-pro"
+    assert init_res.json()["llm_secrets"]["primary_key_masked"] == "sk-o****2222"
+
+    # 2. Switch provider & models via PUT /api/settings -> .env, os.environ, YAML, project YAML all update
+    put_res = client.put(
+        "/api/settings",
+        json={
+            "llm_base_url": "https://api.minimax.cn/v1",
+            "llm_default_model": "MiniMax-M3.1-Flash",
+            "llm_api_key": "sk-new-minimax-99998888",
+            "llm_visual_base_url": "https://api.visual.example/v1",
+            "llm_visual_model": "claude-sonnet-4",
+            "llm_visual_api_key": "sk-vis-key-77776666",
+        },
+    )
+    assert put_res.status_code == 200, put_res.text
+    updated = put_res.json()
+    assert updated["config"]["llm"]["base_url"] == "https://api.minimax.cn/v1"
+    assert updated["config"]["llm"]["default_model"] == "MiniMax-M3.1-Flash"
+    assert updated["config"]["llm"]["visual_base_url"] == "https://api.visual.example/v1"
+    assert updated["config"]["llm"]["role_models"]["visual_coder"] == "claude-sonnet-4"
+    assert updated["config"]["llm"]["role_models"]["book_analyst"] is None
+    assert updated["llm_secrets"]["primary_key_masked"] == "sk-n****8888"
+    assert updated["llm_secrets"]["visual_key_masked"] == "sk-v****6666"
+
+    # Verify .env file on disk was actually updated
+    dotenv_text = (fake_repo / ".env").read_text(encoding="utf-8")
+    assert 'D2L_LLM_BASE_URL="https://api.minimax.cn/v1"' in dotenv_text
+    assert 'D2L_LLM_MODEL="MiniMax-M3.1-Flash"' in dotenv_text
+    assert 'D2L_LLM_API_KEY="sk-new-minimax-99998888"' in dotenv_text
+    assert 'D2L_VISUAL_LLM_BASE_URL="https://api.visual.example/v1"' in dotenv_text
+    assert 'D2L_LLM_MODEL_VISUAL_CODER="claude-sonnet-4"' in dotenv_text
+    assert 'D2L_VISUAL_LLM_API_KEY="sk-vis-key-77776666"' in dotenv_text
+
+    # Verify /api/env immediately reports new URL and models (not stale DeepSeek!)
+    env_res = client.get("/api/env")
+    assert env_res.status_code == 200
+    detail = env_res.json()["llm"]["detail"]
+    assert "MiniMax-M3.1-Flash" in detail
+    assert "https://api.minimax.cn/v1" in detail
+    assert "claude-sonnet-4" in detail
+    assert "https://api.visual.example/v1" in detail
+    assert "deepseek" not in detail.lower()
+
+    # Verify existing project config also cleared stale book_analyst: deepseek-flash
+    proj_cfg = cfg_mod.load_app_config(project_dir=existing_proj)
+    assert proj_cfg.llm.resolve_base_url() == "https://api.minimax.cn/v1"
+    assert proj_cfg.llm.model_for_role("book_analyst") == "MiniMax-M3.1-Flash"
+    assert proj_cfg.llm.model_for_role("visual_coder") == "claude-sonnet-4"
+    assert proj_cfg.llm.resolve_base_url_for_role("visual_coder") == "https://api.visual.example/v1"
+    assert proj_cfg.llm.resolve_api_key_for_role("visual_coder") == "sk-vis-key-77776666"
+
+    # 3. Clearing visual overrides removes them from .env & os.environ and falls back to primary
+    clear_res = client.put(
+        "/api/settings",
+        json={
+            "llm_visual_base_url": "",
+            "llm_visual_model": "",
+            "clear_visual_api_key": True,
+        },
+    )
+    assert clear_res.status_code == 200
+    cleared = clear_res.json()
+    assert cleared["config"]["llm"]["visual_base_url"] is None
+    assert cleared["config"]["llm"]["role_models"]["visual_coder"] is None
+    assert cleared["llm_secrets"]["visual_key_configured"] is False
+    assert "D2L_VISUAL_LLM_BASE_URL" not in os.environ
+    assert "D2L_LLM_MODEL_VISUAL_CODER" not in os.environ
+    assert "D2L_VISUAL_LLM_API_KEY" not in os.environ
+
+    fallback_cfg = cfg_mod.load_app_config(project_dir=existing_proj)
+    assert fallback_cfg.llm.resolve_base_url_for_role("visual_coder") == "https://api.minimax.cn/v1"
+    assert fallback_cfg.llm.model_for_role("visual_coder") == "MiniMax-M3.1-Flash"
+    assert fallback_cfg.llm.resolve_api_key_for_role("visual_coder") == "sk-new-minimax-99998888"
+
+    # 4. Manual .env edits on disk hot-reload without restarting server
+    (fake_repo / ".env").write_text(
+        'D2L_LLM_BASE_URL="https://api.manual-edit.example/v1"\n'
+        'D2L_LLM_MODEL="manual-model-x"\n'
+        'D2L_LLM_API_KEY="sk-new-minimax-99998888"\n',
+        encoding="utf-8",
+    )
+    reloaded = cfg_mod.load_app_config(project_dir=existing_proj)
+    assert reloaded.llm.resolve_base_url() == "https://api.manual-edit.example/v1"
+    assert reloaded.llm.model_for_role("default") == "manual-model-x"
+
+
 def test_multi_source_project_and_full_stage_manual_editing(tmp_path: Path) -> None:
     app = create_web_app(projects_root=tmp_path)
     client = TestClient(app)

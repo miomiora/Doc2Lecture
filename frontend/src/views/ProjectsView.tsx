@@ -49,7 +49,7 @@ export interface ProjectsViewProps {
   projects: ProjectSummary[];
   env: EnvHealth | null;
   onRefreshProjects: () => Promise<void>;
-  onRefreshEnv: (pingLlm?: boolean) => Promise<void>;
+  onRefreshEnv: (pingLlm?: boolean) => Promise<EnvHealth | null | void>;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
   onProjectDeleted: (projectId: string) => void;

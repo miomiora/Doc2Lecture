@@ -25,7 +25,7 @@ import type { EnvHealth, JobRecord, SettingsResponse, StoryboardMode } from '../
 
 export interface SettingsViewProps {
   env: EnvHealth | null;
-  onRefreshEnv: (pingLlm?: boolean) => Promise<void>;
+  onRefreshEnv: (pingLlm?: boolean) => Promise<EnvHealth | null>;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
@@ -61,32 +61,47 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [newTerm, setNewTerm] = useState('');
   const [newReplacement, setNewReplacement] = useState('');
 
+  function applySettingsResponse(res: SettingsResponse) {
+    setData(res);
+    setThemeId(res.style_guide.style_id || 'STYLE-LECTURE-LIGHT-01');
+    setSubtitleMode((res.config.video?.subtitle_mode as 'burn' | 'soft') || 'burn');
+    setMaxSubChars(res.config.video?.max_subtitle_chars_per_line || 24);
+    setVoiceId(res.config.tts?.voice_id || 'teacher_01');
+    setGapMs(res.config.tts?.gap_ms || 480);
+    setStoryboardMode(res.config.pipeline?.storyboard_mode || 'fast');
+    setMaxSceneSec(res.config.pipeline?.max_scene_seconds_pro || 36);
+    setAssetConcurrency(res.config.pipeline?.asset_concurrency || 6);
+    setEnableVisionQa(Boolean(res.config.pipeline?.enable_vision_qa));
+    setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
+    setLlmDefaultModel(res.config.llm?.default_model || '');
+    setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
+    setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
+    setTerms({ ...(res.pronunciation_terms || {}) });
+  }
+
   useEffect(() => {
     void (async () => {
       try {
         const res = await apiRequest<SettingsResponse>('/api/settings');
-        setData(res);
-        setThemeId(res.style_guide.style_id || 'STYLE-LECTURE-LIGHT-01');
-        setSubtitleMode((res.config.video?.subtitle_mode as 'burn' | 'soft') || 'burn');
-        setMaxSubChars(res.config.video?.max_subtitle_chars_per_line || 24);
-        setVoiceId(res.config.tts?.voice_id || 'teacher_01');
-        setGapMs(res.config.tts?.gap_ms || 480);
-        setStoryboardMode(res.config.pipeline?.storyboard_mode || 'fast');
-        setMaxSceneSec(res.config.pipeline?.max_scene_seconds_pro || 36);
-        setAssetConcurrency(res.config.pipeline?.asset_concurrency || 6);
-        setEnableVisionQa(Boolean(res.config.pipeline?.enable_vision_qa));
-        setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
-        setLlmDefaultModel(res.config.llm?.default_model || '');
-        setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
-        setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
-        setTerms({ ...(res.pronunciation_terms || {}) });
+        applySettingsResponse(res);
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), 'error');
       }
     })();
   }, [toast]);
 
-  async function saveAll() {
+  const hasUnsavedLlmChanges = Boolean(
+    data &&
+      (llmBaseUrl.trim() !== (data.config.llm?.base_url || '').trim() ||
+        llmDefaultModel.trim() !== (data.config.llm?.default_model || '').trim() ||
+        llmVisualBaseUrl.trim() !== (data.config.llm?.visual_base_url || '').trim() ||
+        llmVisualModel.trim() !== (data.config.llm?.role_models?.visual_coder || '').trim() ||
+        llmApiKeyInput.trim() !== '' ||
+        llmVisualApiKeyInput.trim() !== '' ||
+        clearVisualKey),
+  );
+
+  async function saveAll(options?: { silent?: boolean }): Promise<boolean> {
     setSaving(true);
     try {
       const updated = await apiRequest<SettingsResponse>('/api/settings', {
@@ -111,14 +126,18 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           pronunciation_terms: terms,
         }),
       });
-      setData(updated);
+      applySettingsResponse(updated);
       setLlmApiKeyInput('');
       setLlmVisualApiKeyInput('');
       setClearVisualKey(false);
-      toast('画面、声音、术语读音与双模型接口/API Key 已保存并立即生效！', 'success');
-      void onRefreshEnv(false);
+      await onRefreshEnv(false);
+      if (!options?.silent) {
+        toast('画面、声音、术语读音与双模型接口/API Key 已同步保存至 .env 并立即生效！', 'success');
+      }
+      return true;
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
     } finally {
       setSaving(false);
     }
@@ -165,7 +184,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         title="画面与声音偏好"
         crumb="配置护眼浅色主题、开源字体、字幕、讲师音色、停顿节奏与大模型分工"
         actions={
-          <Button variant="primary" loading={saving} icon={<Save size={15} />} onClick={saveAll}>
+          <Button variant="primary" loading={saving} icon={<Save size={15} />} onClick={() => void saveAll()}>
             保存全部配置
           </Button>
         }
@@ -456,24 +475,43 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
               <Card>
                 <CardHeader
                   title="大模型接口与独立 API Key 配置"
-                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（密钥仅保存在本地 .env）"
+                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（配置自动同步写入本地 .env 并立即生效）"
                   right={
-                    <Button
-                      size="sm"
-                      loading={pinging}
-                      icon={<Activity size={13} />}
-                      onClick={async () => {
-                        setPinging(true);
-                        try {
-                          await onRefreshEnv(true);
-                          toast('双模型连通性测试已完成，详情见下方状态', 'success');
-                        } finally {
-                          setPinging(false);
-                        }
-                      }}
-                    >
-                      测试连通性
-                    </Button>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <Button
+                        size="sm"
+                        variant={hasUnsavedLlmChanges ? 'primary' : 'secondary'}
+                        loading={saving}
+                        icon={<Save size={13} />}
+                        onClick={() => void saveAll()}
+                      >
+                        {hasUnsavedLlmChanges ? '保存模型配置*' : '保存模型配置'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        loading={pinging}
+                        icon={<Activity size={13} />}
+                        onClick={async () => {
+                          setPinging(true);
+                          try {
+                            if (hasUnsavedLlmChanges) {
+                              const saved = await saveAll({ silent: true });
+                              if (!saved) return;
+                            }
+                            const res = await onRefreshEnv(true);
+                            if (res && !res.llm.ok) {
+                              toast(`模型连通性测试失败：${res.llm.detail}`, 'error');
+                            } else {
+                              toast('双模型连通性测试通过，详情见下方状态', 'success');
+                            }
+                          } finally {
+                            setPinging(false);
+                          }
+                        }}
+                      >
+                        测试连通性
+                      </Button>
+                    </div>
                   }
                 />
 

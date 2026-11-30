@@ -27,7 +27,7 @@ from doc2lecture.compilers.pdf_parser import (
     slice_pdf_book,
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
-from doc2lecture.config import get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
+from doc2lecture.config import LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
 from doc2lecture.engine.gates import (
     GateError,
     compute_and_validate_curriculum,
@@ -383,9 +383,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm_ok, llm_detail = await llm.ping()
         else:
             llm_ok = bool(cfg.llm.resolve_api_key())
+            primary_url = cfg.llm.resolve_base_url()
+            vis_url = cfg.llm.resolve_base_url_for_role("visual_coder")
             vis_model = cfg.llm.model_for_role("visual_coder")
+            vis_part = f"{vis_model} ({vis_url})" if vis_url != primary_url else vis_model
             llm_detail = (
-                f"写稿: {cfg.llm.model_for_role('default')} | 视觉: {vis_model} ({cfg.llm.resolve_base_url()})"
+                f"写稿: {cfg.llm.model_for_role('default')} ({primary_url}) | 视觉: {vis_part}"
                 if llm_ok
                 else f"尚未配置写稿模型 API Key（请在「画面与声音偏好」填写或配置 {cfg.llm.api_key_env}）"
             )
@@ -452,7 +455,9 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         primary_key = cfg.llm.resolve_api_key()
         visual_own_key = cfg.llm.resolve_visual_own_api_key()
         cfg_dump = cfg.model_dump()
-        # Never expose raw secret keys in API responses
+        # Expose effective resolved endpoints/models, never raw secret keys
+        cfg_dump["llm"]["base_url"] = cfg.llm.resolve_base_url()
+        cfg_dump["llm"]["visual_base_url"] = cfg.llm.resolve_visual_own_base_url()
         cfg_dump["llm"]["api_key"] = None
         cfg_dump["llm"]["visual_api_key"] = None
         return {
@@ -483,6 +488,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
     @app.put("/api/settings")
     async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+        prev_cfg = load_app_config()
         default_yaml = repo_root / "configs" / "default_config.yaml"
         raw_cfg: dict[str, Any] = yaml.safe_load(default_yaml.read_text(encoding="utf-8")) if default_yaml.exists() else {}
 
@@ -502,18 +508,56 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raw_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
         if req.enable_vision_qa is not None:
             raw_cfg.setdefault("pipeline", {})["enable_vision_qa"] = req.enable_vision_qa
-        if req.llm_base_url is not None and req.llm_base_url.strip():
-            raw_cfg.setdefault("llm", {})["base_url"] = req.llm_base_url.strip()
-        if req.llm_default_model is not None and req.llm_default_model.strip():
-            raw_cfg.setdefault("llm", {})["default_model"] = req.llm_default_model.strip()
-        if req.llm_visual_base_url is not None:
-            trimmed_vis_url = req.llm_visual_base_url.strip()
-            raw_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
-        if req.llm_visual_model is not None and req.llm_visual_model.strip():
-            raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = req.llm_visual_model.strip()
 
-        # Persist API keys ONLY in local .env (never in YAML config files)
+        # Sync LLM endpoints, models, and API keys to BOTH local .env (plus live os.environ) and YAML.
+        # API keys are persisted ONLY in local .env (never in YAML config files).
         dotenv_updates: dict[str, str | None] = {}
+        trimmed_base_url = req.llm_base_url.strip() if req.llm_base_url is not None else None
+        trimmed_default_model = req.llm_default_model.strip() if req.llm_default_model is not None else None
+        trimmed_vis_url = req.llm_visual_base_url.strip() if req.llm_visual_base_url is not None else None
+        trimmed_vis_model = req.llm_visual_model.strip() if req.llm_visual_model is not None else None
+
+        if trimmed_base_url:
+            raw_cfg.setdefault("llm", {})["base_url"] = trimmed_base_url
+            dotenv_updates["D2L_LLM_BASE_URL"] = trimmed_base_url
+        if trimmed_default_model:
+            raw_cfg.setdefault("llm", {})["default_model"] = trimmed_default_model
+            dotenv_updates["D2L_LLM_MODEL"] = trimmed_default_model
+        if req.llm_visual_base_url is not None:
+            raw_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
+            dotenv_updates["D2L_VISUAL_LLM_BASE_URL"] = trimmed_vis_url or None
+        if req.llm_visual_model is not None:
+            raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
+            dotenv_updates["D2L_LLM_MODEL_VISUAL_CODER"] = trimmed_vis_model or None
+
+        # Clear stale non-visual role overrides (e.g. legacy book_analyst: deepseek-flash) when the primary
+        # writing provider/model changes or when a non-DeepSeek endpoint still carries a DeepSeek role model.
+        effective_base_url = trimmed_base_url or prev_cfg.llm.resolve_base_url()
+        primary_changed = (
+            (bool(trimmed_base_url) and trimmed_base_url != prev_cfg.llm.resolve_base_url())
+            or (bool(trimmed_default_model) and trimmed_default_model != prev_cfg.llm.default_model)
+        )
+        roles_to_clear: set[str] = set()
+        if trimmed_base_url or trimmed_default_model:
+            raw_role_models = raw_cfg.setdefault("llm", {}).setdefault("role_models", {})
+            for role_name, role_val in list(raw_role_models.items()):
+                if LLMConfig.is_visual_role(role_name) or not role_val:
+                    continue
+                is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
+                if primary_changed or is_stale_deepseek:
+                    raw_role_models[role_name] = None
+                    roles_to_clear.add(role_name)
+            for env_k in list(os.environ.keys()):
+                if env_k.startswith("D2L_LLM_MODEL_"):
+                    role_name = env_k[len("D2L_LLM_MODEL_") :].lower()
+                    if role_name and not LLMConfig.is_visual_role(role_name):
+                        env_val = os.environ.get(env_k, "")
+                        is_stale_deepseek = "deepseek" in env_val.lower() and "deepseek.com" not in effective_base_url.lower()
+                        if primary_changed or is_stale_deepseek:
+                            roles_to_clear.add(role_name)
+            for role_name in roles_to_clear:
+                dotenv_updates[f"D2L_LLM_MODEL_{role_name.upper()}"] = None
+
         primary_key_env = str(raw_cfg.get("llm", {}).get("api_key_env") or "D2L_LLM_API_KEY")
         visual_key_env = str(raw_cfg.get("llm", {}).get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY")
         if req.llm_api_key is not None and req.llm_api_key.strip():
@@ -525,6 +569,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if dotenv_updates:
             upsert_dotenv_file(repo_root / ".env", dotenv_updates)
 
+        default_yaml.parent.mkdir(parents=True, exist_ok=True)
         default_yaml.write_text(yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
         # Keep existing projects' config.yaml synced for LLM endpoints/models & asset concurrency
@@ -534,14 +579,22 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 if child.is_dir() and p_cfg_file.exists():
                     try:
                         p_cfg = yaml.safe_load(p_cfg_file.read_text(encoding="utf-8")) or {}
-                        if req.llm_base_url is not None and req.llm_base_url.strip():
-                            p_cfg.setdefault("llm", {})["base_url"] = req.llm_base_url.strip()
-                        if req.llm_default_model is not None and req.llm_default_model.strip():
-                            p_cfg.setdefault("llm", {})["default_model"] = req.llm_default_model.strip()
+                        if trimmed_base_url:
+                            p_cfg.setdefault("llm", {})["base_url"] = trimmed_base_url
+                        if trimmed_default_model:
+                            p_cfg.setdefault("llm", {})["default_model"] = trimmed_default_model
                         if req.llm_visual_base_url is not None:
-                            p_cfg.setdefault("llm", {})["visual_base_url"] = req.llm_visual_base_url.strip() or None
-                        if req.llm_visual_model is not None and req.llm_visual_model.strip():
-                            p_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = req.llm_visual_model.strip()
+                            p_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
+                        if req.llm_visual_model is not None:
+                            p_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
+                        if roles_to_clear or trimmed_base_url or trimmed_default_model:
+                            p_roles = p_cfg.setdefault("llm", {}).setdefault("role_models", {})
+                            for role_name, role_val in list(p_roles.items()):
+                                if LLMConfig.is_visual_role(role_name) or not role_val:
+                                    continue
+                                is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
+                                if role_name in roles_to_clear or primary_changed or is_stale_deepseek:
+                                    p_roles[role_name] = None
                         if req.asset_concurrency is not None:
                             p_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
                         p_cfg_file.write_text(yaml.safe_dump(p_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -550,6 +603,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
         if req.theme_id and req.theme_id in THEME_PRESETS:
             style_path = repo_root / "configs" / "course_style_guide.json"
+            style_path.parent.mkdir(parents=True, exist_ok=True)
             cur_style = _read_json_if_exists(style_path) or {}
             preset = THEME_PRESETS[req.theme_id]
             cur_style["style_id"] = preset["style_id"]
@@ -559,6 +613,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
         if req.pronunciation_terms is not None:
             pdict_path = repo_root / "configs" / "pronunciation_dict.json"
+            pdict_path.parent.mkdir(parents=True, exist_ok=True)
             pdict = _read_json_if_exists(pdict_path) or {}
             pdict["terms"] = {str(k).strip(): str(v).strip() for k, v in req.pronunciation_terms.items() if str(k).strip() and str(v).strip()}
             pdict_path.write_text(json.dumps(pdict, ensure_ascii=False, indent=2), encoding="utf-8")
