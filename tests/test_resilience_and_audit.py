@@ -324,3 +324,153 @@ def test_web_api_health_logs_audit_and_batch_queue_endpoints(tmp_path: Path) -> 
         assert r_bq.status_code == 200
         assert r_bq.json()["batch_queue"] is None
 
+
+def test_lesson_usage_persistence_and_one_click_project_export(tmp_path: Path) -> None:
+    import json
+    from fastapi.testclient import TestClient
+    from doc2lecture.engine.exporter import build_export_filename, export_project_production
+    from doc2lecture.engine.observability import append_llm_audit, local_engine_fingerprint
+    from doc2lecture.engine.state import LessonStatus, ProjectStatus, TaskStatus, mark_step_finished, mark_step_running
+    from doc2lecture.server.app import create_web_app
+
+    # Filename sanitization on Windows-illegal characters
+    assert build_export_filename("L001", 'ReAct: 推理/行动? "核心" 架构*') == "L001·ReAct 推理 行动 核心 架构.mp4"
+
+    pdir = tmp_path / "demo_export"
+    (pdir / "stage1_curriculum").mkdir(parents=True)
+    ProjectStatus(project_id="demo_export").save(pdir)
+    (pdir / "stage1_curriculum" / "curriculum_plan.json").write_text(
+        json.dumps(
+            {
+                "course_title": "AI Agents 实战",
+                "modules": [
+                    {
+                        "module_id": "M1",
+                        "module_title": "基础篇",
+                        "chapters": [
+                            {
+                                "chapter_id": "CH-001",
+                                "chapter_title": "第一章",
+                                "lessons": [
+                                    {"lesson_id": "L001", "lesson_title": "ReAct: 循环与工具调用"},
+                                    {"lesson_id": "L002", "lesson_title": "未完成课时"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Prepare delivered L001 with Stage 2 / 3 / 4 step fingerprints + LLM audit calls
+    l1_dir = pdir / "lessons" / "L001"
+    delivery = l1_dir / "stage4_production" / "delivery"
+    delivery.mkdir(parents=True)
+    (delivery / "lesson.mp4").write_bytes(b"FAKE_MP4_STREAM_0001")
+    (delivery / "lesson.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\n你好\n", encoding="utf-8")
+    (delivery / "production_manifest.json").write_text(
+        json.dumps(
+            {
+                "project_id": "demo_export",
+                "lesson_id": "L001",
+                "lesson_title": "ReAct: 循环与工具调用",
+                "storyboard_mode": "pro",
+                "total_duration_ms": 125000,
+                "scene_count": 8,
+                "asset_count": 8,
+                "qa_status": "PASS",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    ls = LessonStatus.load_or_create("demo_export", "L001", l1_dir)
+    rec_c1 = mark_step_running(ls.steps, "C1_audio_pipeline", [], "h1")
+    mark_step_finished(rec_c1, TaskStatus.SUCCESS, fingerprint=local_engine_fingerprint("local:qwen3-tts-1.7b"))
+    ls.save(l1_dir)
+
+    with audit_context(project_dir=pdir, stage="stage1", step_id="A1_book_structure"):
+        append_llm_audit(
+            role="book_analyst",
+            base_url="https://api.deepseek.com",
+            model_requested="deepseek-v4-pro",
+            model_actual="deepseek-v4-pro",
+            prompt_tokens=1000,
+            completion_tokens=400,
+            total_tokens=1400,
+        )
+    with audit_context(project_dir=pdir, stage="stage2", step_id="B2_script_and_audit", lesson_id="L001"):
+        append_llm_audit(
+            role="script_writer",
+            base_url="https://api.deepseek.com",
+            model_requested="deepseek-v4-pro",
+            model_actual="deepseek-v4-pro",
+            prompt_tokens=2000,
+            completion_tokens=1500,
+            total_tokens=3500,
+        )
+    with audit_context(project_dir=pdir, stage="stage4", step_id="D1_render_assets", lesson_id="L001", asset_id="ASSET-001"):
+        append_llm_audit(
+            role="visual_coder",
+            base_url="https://api.minimax.cn/v1",
+            model_requested="MiniMax-M3.1-Flash",
+            model_actual="MiniMax-M3.1-Flash",
+            prompt_tokens=3000,
+            completion_tokens=12000,
+            total_tokens=15000,
+        )
+
+    # Auto-persisted lessons/L001/llm_usage.json must already exist on disk
+    l1_usage_path = l1_dir / "llm_usage.json"
+    assert l1_usage_path.exists()
+    l1_usage = json.loads(l1_usage_path.read_text(encoding="utf-8"))
+    assert l1_usage["totals"]["total_tokens"] == 18500
+    assert l1_usage["stages"]["stage2"]["models"] == ["deepseek-v4-pro"]
+    assert l1_usage["stages"]["stage4"]["models"] == ["MiniMax-M3.1-Flash"]
+    assert l1_usage["stages"]["stage4"]["assets"]["ASSET-001"]["total_tokens"] == 15000
+
+    # Export project -> projects/<id>/production/L001·ReAct 循环与工具调用.mp4 + production_export.json
+    manifest = export_project_production(pdir, include_srt=True)
+    assert manifest["exported_lesson_count"] == 1
+    assert manifest["missing_lessons"] == ["L002"]
+    assert manifest["copied_count"] == 1
+    expected_mp4 = pdir / "production" / "L001·ReAct 循环与工具调用.mp4"
+    expected_srt = pdir / "production" / "L001·ReAct 循环与工具调用.srt"
+    expected_json = pdir / "production" / "production_export.json"
+    assert expected_mp4.exists()
+    assert expected_srt.exists()
+    assert expected_json.exists()
+
+    exported_entry = manifest["files"][0]
+    assert exported_entry["filename"] == "L001·ReAct 循环与工具调用.mp4"
+    assert exported_entry["llm_totals"]["total_tokens"] == 18500
+    assert exported_entry["stages"]["stage2"]["models"] == ["deepseek-v4-pro"]
+    assert exported_entry["stages"]["stage3"]["steps"]["C1_audio_pipeline"]["engines"] == ["local:qwen3-tts-1.7b"]
+    assert exported_entry["stages"]["stage4"]["models"] == ["MiniMax-M3.1-Flash"]
+    assert manifest["project_stage1_audit"]["totals"]["total_tokens"] == 1400
+
+    # Second export reuses unchanged MP4 without re-copying
+    manifest2 = export_project_production(pdir, include_srt=False)
+    assert manifest2["copied_count"] == 0
+    assert manifest2["reused_count"] == 1
+
+    # Verify REST API endpoints
+    app = create_web_app(projects_root=tmp_path)
+    with TestClient(app) as client:
+        r_la = client.get("/api/projects/demo_export/lessons/L001/audit")
+        assert r_la.status_code == 200
+        assert r_la.json()["totals"]["total_tokens"] == 18500
+
+        r_exp = client.post("/api/projects/demo_export/export")
+        assert r_exp.status_code == 200
+        assert r_exp.json()["exported_lesson_count"] == 1
+
+        r_get_exp = client.get("/api/projects/demo_export/export")
+        assert r_get_exp.status_code == 200
+        assert r_get_exp.json()["exported"] is True
+
+

@@ -13,7 +13,7 @@ from doc2lecture.compilers.material_builder import (
 )
 from doc2lecture.config import AppConfig
 from doc2lecture.engine.gates import GateError, validate_lesson_script
-from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint, write_lesson_usage_report
 from doc2lecture.engine.state import (
     LessonStatus,
     ProjectStatus,
@@ -277,6 +277,7 @@ async def run_stage2_script(
                 l_status.unresolved_issues = []
                 l_status.current_stage = "stage2_completed"
                 l_status.save(lesson_dir)
+                write_lesson_usage_report(project_dir, lesson_id)
                 return spec, script, merged_audit
 
             if round_idx < max_rounds:

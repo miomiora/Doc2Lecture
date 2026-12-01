@@ -17,7 +17,12 @@ from doc2lecture.engine.gates import (
     validate_remotion_tsx_code,
     validate_svg_code,
 )
-from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
+from doc2lecture.engine.observability import (
+    audit_context,
+    local_engine_fingerprint,
+    write_lesson_usage_report,
+    write_project_usage_summary,
+)
 from doc2lecture.engine.state import (
     LessonStatus,
     TaskStatus,
@@ -786,4 +791,6 @@ async def run_stage4_production(
     l_status.current_stage = "delivered"
     l_status.unresolved_issues = []
     l_status.save(lesson_dir)
+    write_lesson_usage_report(project_dir, lesson_id)
+    write_project_usage_summary(project_dir)
     return final_manifest

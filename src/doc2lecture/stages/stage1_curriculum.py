@@ -16,7 +16,7 @@ from doc2lecture.engine.gates import (
     validate_book_structure,
     validate_chapter_knowledge,
 )
-from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint, write_project_usage_summary
 from doc2lecture.engine.state import (
     ProjectStatus,
     TaskStatus,
@@ -500,6 +500,7 @@ async def run_stage1_curriculum(
                 status.unresolved_issues = []
                 status.current_stage = "stage1_completed_awaiting_approval"
                 status.save(project_dir)
+                write_project_usage_summary(project_dir)
                 return plan, coverage, audit
 
             # Route missing_knowledge issues back to Book Analyst if any chapter was flagged

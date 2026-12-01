@@ -614,5 +614,48 @@ def cmd_audit(
         console.print(m_table)
 
 
+@app.command("export")
+def cmd_export(
+    project_id: Annotated[str, typer.Argument(help="项目 ID")],
+    projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
+    include_srt: Annotated[bool, typer.Option("--include-srt/--no-srt", help="是否同时导出同名 .srt 字幕文件")] = False,
+) -> None:
+    """一键导出项目所有已交付成片到 `projects/<project_id>/production/L001·<课名>.mp4` 及全链路 LLM/Token 审计清单。"""
+    from doc2lecture.engine.exporter import export_project_production
+
+    pdir = _resolve_project_dir(project_id, projects_root)
+    manifest = export_project_production(pdir, include_srt=include_srt, clean_stale=True)
+
+    console.print(
+        Panel(
+            f"导出目录：[bold green]{manifest['export_dir']}[/bold green]\n"
+            f"审计清单：[bold cyan]{manifest['manifest_path']}[/bold cyan]\n"
+            f"已导出成片：{manifest['exported_lesson_count']} / {manifest['total_planned_lessons']} 节"
+            f"（新复制 {manifest['copied_count']} · 复用未变更 {manifest['reused_count']}）\n"
+            f"项目总 Token：{manifest['project_totals']['total_tokens']:,} "
+            f"（调用 {manifest['project_totals']['calls']} 次）",
+            title=f"项目一键导出完成 · {project_id}",
+        )
+    )
+
+    if manifest["files"]:
+        ftable = Table(title="已导出视频与各阶段 Token 汇总")
+        ftable.add_column("文件名", style="cyan")
+        ftable.add_column("时长", justify="right")
+        ftable.add_column("使用模型")
+        ftable.add_column("本课总 Token", justify="right", style="bold")
+        for item in manifest["files"]:
+            dur_s = round(int(item.get("duration_ms") or 0) / 1000)
+            dur_str = f"{dur_s // 60:02d}:{dur_s % 60:02d}" if dur_s > 0 else "-"
+            tot = item.get("llm_totals") or {}
+            ftable.add_row(
+                item["filename"],
+                dur_str,
+                ", ".join(tot.get("models") or []) or "-",
+                f"{int(tot.get('total_tokens') or 0):,}",
+            )
+        console.print(ftable)
+
+
 if __name__ == "__main__":
     app()

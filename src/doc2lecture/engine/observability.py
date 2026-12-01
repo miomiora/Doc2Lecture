@@ -494,82 +494,303 @@ def append_llm_audit(
                 fh.write(line + "\n")
     except Exception:
         pass
+
+    if scope is not None and scope.project_dir is not None and scope.project_dir.exists():
+        try:
+            if scope.lesson_id:
+                write_lesson_usage_report(scope.project_dir, scope.lesson_id)
+            write_project_usage_summary(scope.project_dir)
+        except Exception:
+            pass
     return entry
+
+
+def _empty_audit_bucket() -> dict[str, Any]:
+    return {
+        "calls": 0,
+        "success_calls": 0,
+        "failed_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "latency_ms": 0,
+        "models": [],
+        "roles": [],
+        "base_urls": [],
+    }
+
+
+def _accumulate_audit_bucket(bucket: dict[str, Any], e: dict[str, Any]) -> None:
+    bucket["calls"] += 1
+    if e.get("status") == "success":
+        bucket["success_calls"] += 1
+    else:
+        bucket["failed_calls"] += 1
+    bucket["prompt_tokens"] += int(e.get("prompt_tokens") or 0)
+    bucket["completion_tokens"] += int(e.get("completion_tokens") or 0)
+    bucket["total_tokens"] += int(e.get("total_tokens") or 0)
+    bucket["cached_tokens"] += int(e.get("cached_tokens") or 0)
+    bucket["latency_ms"] += int(e.get("latency_ms") or 0)
+    m = str(e.get("model_actual") or e.get("model_requested") or "").strip()
+    if m and m not in bucket["models"]:
+        bucket["models"].append(m)
+    role = str(e.get("role") or "").strip()
+    if role and role not in bucket["roles"]:
+        bucket["roles"].append(role)
+    burl = str(e.get("base_url") or "").strip()
+    if burl and burl not in bucket["base_urls"]:
+        bucket["base_urls"].append(burl)
+
+
+def _read_audit_entries(project_dir: Path) -> list[dict[str, Any]]:
+    ledger_path = project_dir / "llm_audit.jsonl"
+    if not ledger_path.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entries.append(json.loads(raw))
+        except Exception:
+            continue
+    return entries
+
+
+def _stage_key_for_step(step_id: str) -> str:
+    if step_id.startswith("A"):
+        return "stage1"
+    if step_id.startswith("B"):
+        return "stage2"
+    if step_id.startswith("C"):
+        return "stage3"
+    if step_id.startswith("D"):
+        return "stage4"
+    return "other"
+
+
+def _resolve_lesson_title(project_dir: Path, lesson_id: str) -> str:
+    spec_path = project_dir / "lessons" / lesson_id / "stage2_script" / "lesson_spec.json"
+    if spec_path.exists():
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            if data.get("lesson_title"):
+                return str(data["lesson_title"])
+        except Exception:
+            pass
+    plan_path = project_dir / "stage1_curriculum" / "curriculum_plan.json"
+    if plan_path.exists():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            for m in plan.get("modules") or []:
+                for ch in m.get("chapters") or []:
+                    for les in ch.get("lessons") or []:
+                        if les.get("lesson_id") == lesson_id and les.get("lesson_title"):
+                            return str(les["lesson_title"])
+        except Exception:
+            pass
+    return ""
+
+
+def build_lesson_usage_report(project_dir: Path, lesson_id: str, *, include_calls: bool = True) -> dict[str, Any]:
+    """Build a complete per-lesson, per-stage model fingerprint & token consumption report."""
+    lesson_dir = project_dir / "lessons" / lesson_id
+    all_entries = _read_audit_entries(project_dir)
+    lesson_entries = [e for e in all_entries if str(e.get("lesson_id") or "") == lesson_id]
+
+    totals = _empty_audit_bucket()
+    stages: dict[str, dict[str, Any]] = {}
+
+    for e in lesson_entries:
+        _accumulate_audit_bucket(totals, e)
+        st_name = str(e.get("stage") or _stage_key_for_step(str(e.get("step_id") or "")) or "unknown")
+        if st_name not in stages:
+            stages[st_name] = {**_empty_audit_bucket(), "steps": {}, "assets": {}}
+        _accumulate_audit_bucket(stages[st_name], e)
+
+        sid = str(e.get("step_id") or st_name)
+        if sid not in stages[st_name]["steps"]:
+            stages[st_name]["steps"][sid] = _empty_audit_bucket()
+        _accumulate_audit_bucket(stages[st_name]["steps"][sid], e)
+
+        aid = str(e.get("asset_id") or "")
+        if aid:
+            if aid not in stages[st_name]["assets"]:
+                stages[st_name]["assets"][aid] = _empty_audit_bucket()
+            _accumulate_audit_bucket(stages[st_name]["assets"][aid], e)
+
+    # Merge persisted step fingerprints from lesson_status.json (captures local engines like Qwen3-TTS / FFmpeg
+    # as well as historical step fingerprints even if ledger entries were cleared).
+    status_path = lesson_dir / "lesson_status.json"
+    if status_path.exists():
+        try:
+            ls_data = json.loads(status_path.read_text(encoding="utf-8"))
+            steps_map = ls_data.get("steps") or {}
+            for sid, srec in steps_map.items():
+                st_name = _stage_key_for_step(sid)
+                if st_name not in stages:
+                    stages[st_name] = {**_empty_audit_bucket(), "steps": {}, "assets": {}}
+                fp = srec.get("fingerprint") or {}
+                step_entry = stages[st_name]["steps"].get(sid)
+                if step_entry is None:
+                    step_entry = _empty_audit_bucket()
+                    stages[st_name]["steps"][sid] = step_entry
+                step_entry["status"] = srec.get("status", "")
+                step_entry["start_time"] = srec.get("start_time")
+                step_entry["end_time"] = srec.get("end_time")
+                fp_engines = list(fp.get("engines") or [])
+                if fp_engines:
+                    step_entry["engines"] = fp_engines
+                    for eng in fp_engines:
+                        if not eng.startswith("local:") and eng not in step_entry["models"]:
+                            step_entry["models"].append(eng)
+                        if not eng.startswith("local:") and eng not in stages[st_name]["models"]:
+                            stages[st_name]["models"].append(eng)
+                else:
+                    step_entry["engines"] = list(step_entry["models"])
+                if fp.get("note"):
+                    step_entry["note"] = str(fp["note"])
+                # Backfill token stats from fingerprint if ledger had zero records for this step
+                if step_entry["calls"] == 0 and int(fp.get("llm_calls") or 0) > 0:
+                    step_entry["calls"] = int(fp.get("llm_calls") or 0)
+                    step_entry["prompt_tokens"] = int(fp.get("prompt_tokens") or 0)
+                    step_entry["completion_tokens"] = int(fp.get("completion_tokens") or 0)
+                    step_entry["total_tokens"] = int(fp.get("total_tokens") or 0)
+                    step_entry["cached_tokens"] = int(fp.get("cached_tokens") or 0)
+                    step_entry["latency_ms"] = int(fp.get("latency_ms") or 0)
+        except Exception:
+            pass
+
+    # Clean empty assets dicts for non-asset stages and order stages cleanly
+    stage_order = ["stage2", "stage2_revise", "stage3", "stage4", "stage4_redraw"]
+    ordered_stages: dict[str, Any] = {}
+    for k in stage_order + [sk for sk in sorted(stages.keys()) if sk not in stage_order]:
+        if k in stages:
+            st_obj = dict(stages[k])
+            if not st_obj.get("assets"):
+                st_obj.pop("assets", None)
+            ordered_stages[k] = st_obj
+
+    report: dict[str, Any] = {
+        "schema_version": "1.0",
+        "updated_at": utc_now_iso(),
+        "project_id": project_dir.name,
+        "lesson_id": lesson_id,
+        "lesson_title": _resolve_lesson_title(project_dir, lesson_id),
+        "usage_file_path": str(lesson_dir / "llm_usage.json"),
+        "totals": totals,
+        "stages": ordered_stages,
+    }
+    if include_calls:
+        report["calls"] = lesson_entries
+    return report
+
+
+def write_lesson_usage_report(project_dir: Path, lesson_id: str) -> dict[str, Any]:
+    """Persist per-lesson structured LLM & token usage to `lessons/<lesson_id>/llm_usage.json`."""
+    report = build_lesson_usage_report(project_dir, lesson_id, include_calls=True)
+    lesson_dir = project_dir / "lessons" / lesson_id
+    if lesson_dir.exists():
+        _atomic_write_text(lesson_dir / "llm_usage.json", json.dumps(report, ensure_ascii=False, indent=2))
+    return report
+
+
+def build_stage1_usage_report(project_dir: Path) -> dict[str, Any]:
+    """Build structured Stage 1 (project-level curriculum planning) LLM & engine usage report."""
+    all_entries = _read_audit_entries(project_dir)
+    s1_entries = [
+        e
+        for e in all_entries
+        if not str(e.get("lesson_id") or "")
+        and str(e.get("stage") or "").startswith("stage1")
+    ]
+    totals = _empty_audit_bucket()
+    steps: dict[str, dict[str, Any]] = {}
+
+    for e in s1_entries:
+        _accumulate_audit_bucket(totals, e)
+        sid = str(e.get("step_id") or e.get("stage") or "stage1")
+        if sid not in steps:
+            steps[sid] = _empty_audit_bucket()
+        _accumulate_audit_bucket(steps[sid], e)
+
+    pstatus_path = project_dir / "project_status.json"
+    if pstatus_path.exists():
+        try:
+            ps_data = json.loads(pstatus_path.read_text(encoding="utf-8"))
+            for sid, srec in (ps_data.get("steps") or {}).items():
+                fp = srec.get("fingerprint") or {}
+                step_entry = steps.get(sid)
+                if step_entry is None:
+                    step_entry = _empty_audit_bucket()
+                    steps[sid] = step_entry
+                step_entry["status"] = srec.get("status", "")
+                step_entry["start_time"] = srec.get("start_time")
+                step_entry["end_time"] = srec.get("end_time")
+                fp_engines = list(fp.get("engines") or [])
+                step_entry["engines"] = fp_engines if fp_engines else list(step_entry["models"])
+                if fp.get("note"):
+                    step_entry["note"] = str(fp["note"])
+        except Exception:
+            pass
+
+    return {"totals": totals, "steps": steps}
+
+
+def write_project_usage_summary(project_dir: Path) -> dict[str, Any]:
+    """Persist structured project-level LLM usage summary to `<project_dir>/llm_usage_summary.json`."""
+    summary = summarize_project_audit(project_dir, recent_limit=50)
+    summary["schema_version"] = "1.0"
+    summary["updated_at"] = utc_now_iso()
+    summary["summary_file_path"] = str(project_dir / "llm_usage_summary.json")
+    summary["stage1"] = build_stage1_usage_report(project_dir)
+    if project_dir.exists():
+        _atomic_write_text(project_dir / "llm_usage_summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
 
 
 def summarize_project_audit(project_dir: Path, recent_limit: int = 50) -> dict[str, Any]:
     """Aggregate `<project_dir>/llm_audit.jsonl` into totals, by_stage, by_model, by_lesson, and recent calls."""
     ledger_path = project_dir / "llm_audit.jsonl"
-    entries: list[dict[str, Any]] = []
-    if ledger_path.exists():
-        for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                entries.append(json.loads(raw))
-            except Exception:
-                continue
+    entries = _read_audit_entries(project_dir)
 
-    def _empty_bucket() -> dict[str, Any]:
-        return {
-            "calls": 0,
-            "success_calls": 0,
-            "failed_calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "cached_tokens": 0,
-            "latency_ms": 0,
-            "models": [],
-        }
-
-    def _accumulate(bucket: dict[str, Any], e: dict[str, Any]) -> None:
-        bucket["calls"] += 1
-        if e.get("status") == "success":
-            bucket["success_calls"] += 1
-        else:
-            bucket["failed_calls"] += 1
-        bucket["prompt_tokens"] += int(e.get("prompt_tokens") or 0)
-        bucket["completion_tokens"] += int(e.get("completion_tokens") or 0)
-        bucket["total_tokens"] += int(e.get("total_tokens") or 0)
-        bucket["cached_tokens"] += int(e.get("cached_tokens") or 0)
-        bucket["latency_ms"] += int(e.get("latency_ms") or 0)
-        m = str(e.get("model_actual") or e.get("model_requested") or "").strip()
-        if m and m not in bucket["models"]:
-            bucket["models"].append(m)
-
-    totals = _empty_bucket()
+    totals = _empty_audit_bucket()
     by_stage: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     by_lesson: dict[str, dict[str, Any]] = {}
 
     for e in entries:
-        _accumulate(totals, e)
+        _accumulate_audit_bucket(totals, e)
 
         st = str(e.get("stage") or "unknown")
         if st not in by_stage:
-            by_stage[st] = _empty_bucket()
-        _accumulate(by_stage[st], e)
+            by_stage[st] = _empty_audit_bucket()
+        _accumulate_audit_bucket(by_stage[st], e)
 
         mod = str(e.get("model_actual") or e.get("model_requested") or "unknown")
         if mod not in by_model:
-            by_model[mod] = _empty_bucket()
-        _accumulate(by_model[mod], e)
+            by_model[mod] = _empty_audit_bucket()
+        _accumulate_audit_bucket(by_model[mod], e)
 
         lid = str(e.get("lesson_id") or "")
         if lid:
             if lid not in by_lesson:
-                by_lesson[lid] = {**_empty_bucket(), "by_step": {}}
-            _accumulate(by_lesson[lid], e)
+                by_lesson[lid] = {**_empty_audit_bucket(), "by_stage": {}, "by_step": {}}
+            _accumulate_audit_bucket(by_lesson[lid], e)
+            if st not in by_lesson[lid]["by_stage"]:
+                by_lesson[lid]["by_stage"][st] = _empty_audit_bucket()
+            _accumulate_audit_bucket(by_lesson[lid]["by_stage"][st], e)
             sid = str(e.get("step_id") or st)
             if sid not in by_lesson[lid]["by_step"]:
-                by_lesson[lid]["by_step"][sid] = _empty_bucket()
-            _accumulate(by_lesson[lid]["by_step"][sid], e)
+                by_lesson[lid]["by_step"][sid] = _empty_audit_bucket()
+            _accumulate_audit_bucket(by_lesson[lid]["by_step"][sid], e)
 
     return {
         "project_id": project_dir.name,
         "ledger_path": str(ledger_path),
+        "summary_file_path": str(project_dir / "llm_usage_summary.json"),
         "totals": totals,
         "by_stage": by_stage,
         "by_model": by_model,

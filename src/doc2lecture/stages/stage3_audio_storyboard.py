@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import GateError, validate_storyboard_and_assets
-from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint, write_lesson_usage_report
 from doc2lecture.engine.state import (
     LessonStatus,
     TaskStatus,
@@ -720,4 +720,5 @@ async def run_stage3_audio_and_storyboard(
     l_status.unresolved_issues = []
     l_status.current_stage = "stage3_completed"
     l_status.save(lesson_dir)
+    write_lesson_usage_report(project_dir, lesson_id)
     return audio_manifest, storyboard, manifest, timeline, tl_val

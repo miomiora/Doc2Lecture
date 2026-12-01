@@ -29,6 +29,7 @@ from doc2lecture.compilers.pdf_parser import (
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
 from doc2lecture.config import AppConfig, LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
 from doc2lecture.engine.batch_queue import BatchQueueState, check_min_disk_space_gb
+from doc2lecture.engine.exporter import export_project_production
 from doc2lecture.engine.gates import (
     GateError,
     compute_and_validate_curriculum,
@@ -40,12 +41,15 @@ from doc2lecture.engine.gates import (
 )
 from doc2lecture.engine.observability import (
     audit_context,
+    build_stage1_usage_report,
     configure_runtime_logging,
     get_logs_dir,
     read_recent_incidents,
     record_incident,
     summarize_project_audit,
     tail_file_lines,
+    write_lesson_usage_report,
+    write_project_usage_summary,
 )
 from doc2lecture.engine.state import (
     LessonStatus,
@@ -1039,7 +1043,50 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     @app.get("/api/projects/{project_id}/audit")
     async def get_project_audit(project_id: str, recent_limit: int = 50) -> dict[str, Any]:
         pdir = _project_dir(project_id)
-        return summarize_project_audit(pdir, recent_limit=max(1, min(200, recent_limit)))
+        write_project_usage_summary(pdir)
+        summary = summarize_project_audit(pdir, recent_limit=max(1, min(200, recent_limit)))
+        summary["stage1"] = build_stage1_usage_report(pdir)
+        return summary
+
+    @app.get("/api/projects/{project_id}/lessons/{lesson_id}/audit")
+    async def get_lesson_audit(project_id: str, lesson_id: str) -> dict[str, Any]:
+        pdir, _ = _lesson_dir(project_id, lesson_id)
+        return write_lesson_usage_report(pdir, lesson_id)
+
+    @app.get("/api/projects/{project_id}/export")
+    async def get_project_export_manifest(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        manifest_path = pdir / "production" / "production_export.json"
+        if not manifest_path.exists():
+            return {"exported": False, "export_dir": str((pdir / "production").resolve()), "manifest": None}
+        return {
+            "exported": True,
+            "export_dir": str((pdir / "production").resolve()),
+            "manifest": json.loads(manifest_path.read_text(encoding="utf-8")),
+        }
+
+    @app.post("/api/projects/{project_id}/export")
+    async def api_export_project_production(
+        project_id: str,
+        include_srt: bool = False,
+    ) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        manifest = await asyncio.to_thread(
+            export_project_production,
+            pdir,
+            include_srt=include_srt,
+            clean_stale=True,
+        )
+        return manifest
+
+    @app.post("/api/projects/{project_id}/production/open-folder")
+    async def api_open_production_folder(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        prod_dir = pdir / "production"
+        prod_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(prod_dir))  # type: ignore[attr-defined]
+        return {"status": "ok", "path": str(prod_dir.resolve())}
 
     @app.get("/api/projects/{project_id}/batch-queue")
     async def get_project_batch_queue(project_id: str) -> dict[str, Any]:
