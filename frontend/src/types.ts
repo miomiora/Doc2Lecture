@@ -67,11 +67,98 @@ export interface AuditBucket {
 export interface ProjectAuditSummary {
   project_id: string;
   ledger_path: string;
+  summary_file_path?: string;
   totals: AuditBucket;
   by_stage: Record<string, AuditBucket>;
   by_model: Record<string, AuditBucket>;
-  by_lesson: Record<string, AuditBucket & { by_step?: Record<string, AuditBucket> }>;
+  by_lesson: Record<
+    string,
+    AuditBucket & {
+      by_stage?: Record<string, AuditBucket>;
+      by_step?: Record<string, AuditBucket>;
+    }
+  >;
+  stage1?: {
+    totals: AuditBucket;
+    steps: Record<string, AuditBucket & { status?: string; engines?: string[]; note?: string }>;
+  };
   recent_calls?: Array<Record<string, unknown>>;
+}
+
+export interface LessonUsageStageDetail extends AuditBucket {
+  roles?: string[];
+  base_urls?: string[];
+  steps: Record<
+    string,
+    AuditBucket & {
+      status?: string;
+      engines?: string[];
+      note?: string;
+      start_time?: string | null;
+      end_time?: string | null;
+    }
+  >;
+  assets?: Record<string, AuditBucket>;
+}
+
+export interface LessonUsageReport {
+  schema_version: string;
+  updated_at: string;
+  project_id: string;
+  lesson_id: string;
+  lesson_title: string;
+  usage_file_path: string;
+  totals: AuditBucket;
+  stages: Record<string, LessonUsageStageDetail>;
+  calls?: Array<Record<string, unknown>>;
+}
+
+export interface ExportedFileRecord {
+  lesson_id: string;
+  lesson_title: string;
+  module_id?: string;
+  module_title?: string;
+  chapter_id?: string;
+  chapter_title?: string;
+  filename: string;
+  file_path: string;
+  file_size_bytes: number;
+  video_sha256: string;
+  duration_ms: number;
+  storyboard_mode?: string;
+  scene_count?: number;
+  asset_count?: number;
+  qa_status?: string;
+  source_video_path: string;
+  source_srt_path?: string;
+  exported_srt_filename?: string | null;
+  lesson_usage_json_path: string;
+  llm_totals: AuditBucket;
+  stages: Record<string, LessonUsageStageDetail>;
+}
+
+export interface ProjectExportManifest {
+  schema_version: string;
+  exported_at: string;
+  project_id: string;
+  course_title: string;
+  export_dir: string;
+  manifest_path: string;
+  total_planned_lessons: number;
+  exported_lesson_count: number;
+  copied_count: number;
+  reused_count: number;
+  missing_lessons: string[];
+  project_stage1_audit?: {
+    totals: AuditBucket;
+    steps: Record<string, AuditBucket & { status?: string; engines?: string[]; note?: string }>;
+  };
+  project_totals: AuditBucket & {
+    by_model?: Record<string, AuditBucket>;
+    by_stage?: Record<string, AuditBucket>;
+  };
+  project_usage_summary_path?: string;
+  files: ExportedFileRecord[];
 }
 
 export interface BatchLessonFailure {

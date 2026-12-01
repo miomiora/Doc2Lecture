@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Pause, Play, Square, Zap } from 'lucide-react';
+import { BarChart3, FolderOpen, Pause, Play, Square, Zap } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
-  Badge,
   Button,
   Card,
+  LessonAuditModal,
   SegmentedControl,
   StageStepper,
   Topbar,
@@ -57,6 +57,7 @@ export function StudioView({
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioStageTab>('stage2');
   const [userPickedTab, setUserPickedTab] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
   const attachedJobIdRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const activeGlobalJobIdRef = useRef<string | null>(activeGlobalJob?.job_id || null);
@@ -491,6 +492,14 @@ export function StudioView({
                   { value: 'pro', label: 'Pro' },
                 ]}
               />
+              <Button
+                size="sm"
+                icon={<BarChart3 size={14} />}
+                onClick={() => setAuditModalOpen(true)}
+                title="查看本课各阶段使用的 LLM 模型与 Token 消耗（已落盘至 llm_usage.json）"
+              >
+                模型/Token
+              </Button>
               <Button size="sm" icon={<FolderOpen size={14} />} onClick={() => void openFolder()}>
                 打开目录
               </Button>
@@ -595,57 +604,6 @@ export function StudioView({
               onCancelJob={onCancelJob}
             />
 
-            {/* Per-Lesson Model Fingerprint & Token Audit Bar */}
-            {(() => {
-              const stepEntries = Object.values(detail.live_artifacts?.steps || {}).filter(
-                (st) => st.fingerprint && (st.fingerprint.engines.length > 0 || st.fingerprint.total_tokens > 0),
-              );
-              const la = detail.lesson_audit;
-              if (stepEntries.length === 0 && (!la || la.calls === 0)) return null;
-              return (
-                <Card style={{ marginBottom: 14, padding: '10px 14px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      flexWrap: 'wrap',
-                      marginBottom: stepEntries.length > 0 ? 8 : 0,
-                    }}
-                  >
-                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>
-                      🔍 本课步骤模型指纹与 Token 消耗审计
-                    </span>
-                    {la && la.calls > 0 && (
-                      <span className="mono" style={{ fontSize: 12, color: '#475569' }}>
-                        累计 {la.calls} 次调用 · 总 Token {la.total_tokens.toLocaleString()}（输入{' '}
-                        {la.prompt_tokens.toLocaleString()} / 输出 {la.completion_tokens.toLocaleString()}）
-                      </span>
-                    )}
-                  </div>
-                  {stepEntries.length > 0 && (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                      {stepEntries.map((st) => {
-                        const fp = st.fingerprint!;
-                        const eng = fp.engines.join(' + ') || '-';
-                        const tok =
-                          fp.total_tokens > 0
-                            ? ` · ${fp.total_tokens.toLocaleString()} tok (${fp.llm_calls}次)`
-                            : '';
-                        return (
-                          <Badge key={st.task_id} tone={fp.llm_calls > 0 ? 'blue' : 'gray'}>
-                            {st.task_id}: {eng}
-                            {tok}
-                          </Badge>
-                        );
-                      })}
-                    </div>
-                  )}
-                </Card>
-              );
-            })()}
-
             {activeTab === 'stage2' && (
               <Stage2ScriptPanel
                 detail={detail}
@@ -684,6 +642,14 @@ export function StudioView({
           </>
         ) : null}
       </main>
+      {detail && (
+        <LessonAuditModal
+          open={auditModalOpen}
+          onClose={() => setAuditModalOpen(false)}
+          projectId={detail.project_id}
+          lessonId={detail.lesson_id}
+        />
+      )}
     </>
   );
 }

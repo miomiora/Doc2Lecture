@@ -11,4 +11,5 @@ export { Sidebar } from './Sidebar';
 export { Topbar } from './Topbar';
 export { JobBanner } from './JobBanner';
 export { KnowledgePointModal, KnowledgeListModal } from './KnowledgePointModal';
+export { LessonAuditModal, ProjectAuditModal, ProjectExportModal } from './AuditExportModals';
 export { ToastProvider, useToast } from './ToastStack';

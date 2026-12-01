@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUp,
+  BarChart3,
   Check,
   ClipboardPaste,
   Download,
@@ -21,6 +22,8 @@ import {
   CardHeader,
   Modal,
   ProgressBar,
+  ProjectAuditModal,
+  ProjectExportModal,
   SegmentedControl,
   Topbar,
   useToast,
@@ -81,6 +84,8 @@ export function ProjectsView({
   const [pasteContent, setPasteContent] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [auditProjectId, setAuditProjectId] = useState<string | null>(null);
+  const [exportProjectId, setExportProjectId] = useState<string | null>(null);
 
   useEffect(() => {
     void onRefreshProjects();
@@ -600,6 +605,25 @@ export function ProjectsView({
                         进入单课工坊 →
                       </Button>
                     )}
+                    {p.delivered_count > 0 && (
+                      <Button
+                        size="sm"
+                        icon={<Download size={13} />}
+                        onClick={() => setExportProjectId(p.project_id)}
+                        title="一键导出全部已交付成片至 production/ 并生成审计清单 JSON"
+                      >
+                        导出成片 ({p.delivered_count})
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<BarChart3 size={13} />}
+                      onClick={() => setAuditProjectId(p.project_id)}
+                      title="查看该项目模型指纹与 Token 消耗账单"
+                    >
+                      模型/Token
+                    </Button>
                     <div style={{ flex: 1 }} />
                     <Button
                       size="sm"
@@ -739,6 +763,22 @@ export function ProjectsView({
           </div>
         )}
       </Modal>
+
+      {auditProjectId && (
+        <ProjectAuditModal
+          open={Boolean(auditProjectId)}
+          onClose={() => setAuditProjectId(null)}
+          projectId={auditProjectId}
+        />
+      )}
+
+      {exportProjectId && (
+        <ProjectExportModal
+          open={Boolean(exportProjectId)}
+          onClose={() => setExportProjectId(null)}
+          projectId={exportProjectId}
+        />
+      )}
     </>
   );
 }
