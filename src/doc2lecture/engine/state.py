@@ -42,6 +42,21 @@ def compute_inputs_hash(
     return h.hexdigest()
 
 
+class StepFingerprint(BaseModel):
+    """Model/engine execution fingerprint & token consumption summary for a pipeline step."""
+
+    engines: list[str] = Field(default_factory=list)  # e.g. ["MiniMax-M3.1-Flash"] or ["local:pymupdf"]
+    roles: list[str] = Field(default_factory=list)
+    base_urls: list[str] = Field(default_factory=list)
+    llm_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    latency_ms: int = 0
+    note: str = ""
+
+
 class StepRecord(BaseModel):
     task_id: str
     status: TaskStatus = TaskStatus.PENDING
@@ -52,6 +67,7 @@ class StepRecord(BaseModel):
     end_time: str | None = None
     retry_count: int = 0
     error_message: str = ""
+    fingerprint: StepFingerprint | None = None
 
     def can_skip(self, current_input_hash: str) -> bool:
         if self.status != TaskStatus.SUCCESS:
@@ -148,9 +164,12 @@ def mark_step_finished(
     status: TaskStatus,
     output_files: list[Path] | None = None,
     error_message: str = "",
+    fingerprint: StepFingerprint | None = None,
 ) -> None:
     rec.status = status
     rec.end_time = utc_now_iso()
     if output_files is not None:
         rec.output_files = [str(p) for p in output_files]
     rec.error_message = error_message
+    if fingerprint is not None:
+        rec.fingerprint = fingerprint
