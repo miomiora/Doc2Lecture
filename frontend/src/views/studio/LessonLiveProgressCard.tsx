@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Loader2,
   Square,
   Terminal,
@@ -34,9 +36,14 @@ export function LessonLiveProgressCard({
   onCancelJob,
 }: LessonLiveProgressCardProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [heartbeatAgeSec, setHeartbeatAgeSec] = useState<number | null>(null);
 
+  const isWaitingQuota = Boolean(liveJob && liveJob.status === 'WAITING_QUOTA');
   const isRunning = Boolean(
-    liveJob && (liveJob.status === 'RUNNING' || liveJob.status === 'PENDING'),
+    liveJob &&
+      (liveJob.status === 'RUNNING' ||
+        liveJob.status === 'PENDING' ||
+        liveJob.status === 'WAITING_QUOTA'),
   );
   const isFailed = Boolean(liveJob && liveJob.status === 'FAILED');
   const isCancelled = Boolean(liveJob && liveJob.status === 'CANCELLED');
@@ -44,14 +51,22 @@ export function LessonLiveProgressCard({
   useEffect(() => {
     if (!isRunning || !liveJob?.created_at) {
       setElapsedSec(0);
+      setHeartbeatAgeSec(null);
       return;
     }
     const startMs = Date.parse(liveJob.created_at) || Date.now();
-    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    const hbMs = liveJob.heartbeat_at ? Date.parse(liveJob.heartbeat_at) : Date.parse(liveJob.updated_at || liveJob.created_at);
+    const tick = () => {
+      const now = Date.now();
+      setElapsedSec(Math.max(0, Math.floor((now - startMs) / 1000)));
+      if (!Number.isNaN(hbMs)) {
+        setHeartbeatAgeSec(Math.max(0, Math.floor((now - hbMs) / 1000)));
+      }
+    };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [isRunning, liveJob?.created_at]);
+  }, [isRunning, liveJob?.created_at, liveJob?.heartbeat_at, liveJob?.updated_at]);
 
   if (!liveJob || (!isRunning && !isFailed && !isCancelled)) return null;
 
@@ -231,11 +246,14 @@ export function LessonLiveProgressCard({
     );
   }
 
+  const activeOps = liveJob.active_ops || [];
+  const quotaWait = liveJob.quota_wait || null;
+
   return (
     <Card
       style={{
         marginBottom: 18,
-        borderColor: isFailed ? '#FCA5A5' : 'var(--accent-blue)',
+        borderColor: isFailed ? '#FCA5A5' : isWaitingQuota ? '#F59E0B' : 'var(--accent-blue)',
         borderWidth: 1.5,
       }}
     >
@@ -251,18 +269,29 @@ export function LessonLiveProgressCard({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          {isRunning ? (
+          {isWaitingQuota ? (
+            <Clock size={17} color="#D97706" />
+          ) : isRunning ? (
             <Loader2 size={17} className="spin" color="#2563EB" />
           ) : (
             <AlertTriangle size={17} color="#DC2626" />
           )}
           <div>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>
-              {isRunning
-                ? `正在执行 ${liveJob.title}（${computedPct}% · 已耗时 ${elapsedSec}s）`
-                : isFailed
-                  ? `执行失败：${liveJob.title}`
-                  : `已取消：${liveJob.title}`}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 700, fontSize: 14 }}>
+                {isWaitingQuota
+                  ? `额度冷却等待中：${liveJob.title}（已耗时 ${elapsedSec}s）`
+                  : isRunning
+                    ? `正在执行 ${liveJob.title}（${computedPct}% · 已耗时 ${elapsedSec}s）`
+                    : isFailed
+                      ? `执行失败：${liveJob.title}`
+                      : `已取消：${liveJob.title}`}
+              </span>
+              {isRunning && heartbeatAgeSec !== null && (
+                <Badge tone={heartbeatAgeSec < 30 ? 'green' : 'amber'}>
+                  <Activity size={11} /> 后端存活 · 心跳 {heartbeatAgeSec}s 前
+                </Badge>
+              )}
             </div>
             <div className="mono card-sub">
               {liveJob.error || liveJob.logs[liveJob.logs.length - 1] || '每 4 秒自动刷新中间产物与步骤状态…'}
@@ -281,6 +310,47 @@ export function LessonLiveProgressCard({
           </Button>
         )}
       </div>
+
+      {/* Quota Cooldown Banner */}
+      {isWaitingQuota && quotaWait && (
+        <div
+          className="para-card"
+          style={{
+            marginBottom: 12,
+            padding: '10px 12px',
+            background: '#FFFBEB',
+            borderColor: '#FCD34D',
+          }}
+        >
+          <div style={{ fontWeight: 700, fontSize: 13, color: '#92400E', marginBottom: 4 }}>
+            ⏸ 模型额度/限流冷却挂机中（窗口恢复后将自动从断点续跑，无需重启）
+          </div>
+          <div className="mono" style={{ fontSize: 12, color: '#78350F' }}>
+            模型：{quotaWait.model || '-'} · 第 {quotaWait.attempt} 次等待（本轮间隔 {quotaWait.wait_seconds}s，下次探活 {quotaWait.next_probe_at}）
+          </div>
+          <div className="card-sub" style={{ marginTop: 2 }}>
+            触发原因：{quotaWait.reason}
+          </div>
+        </div>
+      )}
+
+      {/* Live In-Flight Operations Strip (Proof of Life during long LLM/Chrome/Remotion calls) */}
+      {isRunning && activeOps.length > 0 && (
+        <div className="para-card" style={{ marginBottom: 12, padding: '8px 12px' }}>
+          <div className="field-label" style={{ marginBottom: 6 }}>
+            实时在途操作（{activeOps.length} 路进行中，超时会自动单镜隔离重试）
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {activeOps.map((op) => (
+              <Badge key={op.op_id} tone={op.kind === 'llm' ? 'blue' : op.kind === 'quota_wait' ? 'amber' : 'green'}>
+                <Loader2 size={10} className="spin" />
+                {op.label}
+                {op.model ? ` · ${op.model}` : ''} · {op.elapsed_seconds}s
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Progress Bar */}
       <div style={{ marginBottom: 14 }}>
@@ -375,9 +445,16 @@ export function LessonLiveProgressCard({
       <div>
         <div
           className="field-label"
-          style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}
         >
-          <Terminal size={13} /> 实时执行日志（{liveJob.logs.length} 条）
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Terminal size={13} /> 实时执行日志（{liveJob.logs.length} 条）
+          </span>
+          {liveJob.log_file && (
+            <span className="mono" style={{ fontSize: 11, color: '#64748B' }}>
+              落盘路径：{liveJob.log_file}
+            </span>
+          )}
         </div>
         <div
           className="mono"

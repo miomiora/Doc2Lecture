@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Loader2,
   PauseCircle,
   Square,
@@ -23,26 +25,56 @@ export function JobBanner({ job, onDismiss, onCancel }: JobBannerProps) {
 
   if (!job) return null;
 
-  const isRunning = job.status === 'RUNNING' || job.status === 'PENDING';
+  const isWaitingQuota = job.status === 'WAITING_QUOTA';
+  const isRunning = job.status === 'RUNNING' || job.status === 'PENDING' || isWaitingQuota;
   const isPaused = job.status === 'PAUSED_FOR_REVIEW';
   const isFailed = job.status === 'FAILED' || job.status === 'CANCELLED';
-  const cls = isPaused ? 'paused' : isFailed ? 'failed' : job.status === 'SUCCESS' ? 'success' : '';
+  const cls =
+    isPaused || isWaitingQuota
+      ? 'paused'
+      : isFailed
+        ? 'failed'
+        : job.status === 'SUCCESS'
+          ? 'success'
+          : '';
   const latestLog = job.logs.length > 0 ? job.logs[job.logs.length - 1] : '';
-  const summaryMsg =
-    (job.result && typeof job.result.message === 'string' && job.result.message) ||
-    job.error ||
-    latestLog ||
-    '正在处理任务…';
+  const activeOps = job.active_ops || [];
+  const summaryMsg = isWaitingQuota && job.quota_wait
+    ? `额度冷却等待中（第 ${job.quota_wait.attempt} 次探活 · 预计 ${job.quota_wait.next_probe_at.slice(11, 19)} UTC 探测恢复）`
+    : (job.result && typeof job.result.message === 'string' && job.result.message) ||
+      job.error ||
+      latestLog ||
+      '正在处理任务…';
 
   return (
     <div>
       <div className={`job-banner ${cls}`.trim()}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-          {isRunning && <Loader2 size={16} className="spin" style={{ flexShrink: 0 }} />}
+          {isWaitingQuota && <Clock size={16} style={{ flexShrink: 0 }} />}
+          {isRunning && !isWaitingQuota && <Loader2 size={16} className="spin" style={{ flexShrink: 0 }} />}
           {isPaused && <PauseCircle size={16} style={{ flexShrink: 0 }} />}
           {isFailed && <AlertTriangle size={16} style={{ flexShrink: 0 }} />}
           {job.status === 'SUCCESS' && <CheckCircle2 size={16} style={{ flexShrink: 0 }} />}
           <strong style={{ whiteSpace: 'nowrap' }}>{job.title}</strong>
+          {isRunning && activeOps.length > 0 && (
+            <span
+              className="mono"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 11,
+                padding: '2px 7px',
+                borderRadius: 999,
+                background: 'rgba(255,255,255,0.2)',
+                whiteSpace: 'nowrap',
+              }}
+              title={activeOps.map((o) => `${o.label} (${o.model || o.kind} · ${o.elapsed_seconds}s)`).join('\n')}
+            >
+              <Activity size={11} />
+              {activeOps.length} 路在途 ({activeOps[0].label} · {activeOps[0].elapsed_seconds}s)
+            </span>
+          )}
           <span
             className="mono"
             style={{
@@ -95,11 +127,16 @@ export function JobBanner({ job, onDismiss, onCancel }: JobBannerProps) {
             padding: '10px 32px',
             fontSize: 12,
             lineHeight: 1.6,
-            maxHeight: 200,
+            maxHeight: 220,
             overflowY: 'auto',
             borderBottom: '1px solid #334155',
           }}
         >
+          {job.log_file && (
+            <div style={{ color: '#94A3B8', fontSize: 11, marginBottom: 6 }}>
+              持久化日志文件：{job.log_file}
+            </div>
+          )}
           {job.logs.map((line, idx) => (
             <div key={idx}>{line}</div>
           ))}

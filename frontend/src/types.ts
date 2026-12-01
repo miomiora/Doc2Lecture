@@ -5,10 +5,90 @@ export type AssetType = 'svg' | 'html_anim' | 'remotion_motion';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'
+  | 'WAITING_QUOTA'
   | 'PAUSED_FOR_REVIEW'
   | 'SUCCESS'
   | 'FAILED'
   | 'CANCELLED';
+
+export interface InFlightOp {
+  op_id: string;
+  kind: 'llm' | 'render' | 'audio' | 'compose' | 'quota_wait' | string;
+  label: string;
+  scope_key?: string;
+  model?: string;
+  started_at?: string;
+  elapsed_seconds: number;
+}
+
+export interface QuotaWaitInfo {
+  reason: string;
+  model?: string;
+  base_url?: string;
+  attempt: number;
+  wait_seconds: number;
+  since: string;
+  next_probe_at: string;
+}
+
+export interface StepFingerprint {
+  engines: string[];
+  roles?: string[];
+  base_urls?: string[];
+  llm_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens?: number;
+  latency_ms?: number;
+  note?: string;
+}
+
+export interface AuditBucket {
+  calls: number;
+  success_calls: number;
+  failed_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  latency_ms: number;
+  models: string[];
+}
+
+export interface ProjectAuditSummary {
+  project_id: string;
+  ledger_path: string;
+  totals: AuditBucket;
+  by_stage: Record<string, AuditBucket>;
+  by_model: Record<string, AuditBucket>;
+  by_lesson: Record<string, AuditBucket & { by_step?: Record<string, AuditBucket> }>;
+  recent_calls?: Array<Record<string, unknown>>;
+}
+
+export interface BatchLessonFailure {
+  lesson_id: string;
+  attempts: number;
+  last_error: string;
+  last_attempt_at: string;
+}
+
+export interface BatchQueueState {
+  queue_id: string;
+  project_id: string;
+  status: string;
+  storyboard_mode?: string | null;
+  force: boolean;
+  lesson_ids: string[];
+  completed_lessons: string[];
+  skipped_lessons: string[];
+  failed_lessons: Record<string, BatchLessonFailure>;
+  current_lesson_id?: string | null;
+  auto_resume: boolean;
+  halt_reason?: string;
+  crash_restart_count?: number;
+  updated_at?: string;
+}
 
 export interface EnvComponent {
   id: string;
@@ -31,8 +111,14 @@ export interface JobRecord {
   progress?: number | null;
   message?: string;
   created_at?: string;
+  updated_at?: string;
+  heartbeat_at?: string;
   started_at?: string;
   ended_at?: string;
+  finished_at?: string | null;
+  log_file?: string | null;
+  quota_wait?: QuotaWaitInfo | null;
+  active_ops?: InFlightOp[];
   logs: string[];
   result?: Record<string, unknown> | null;
   error?: string | null;
@@ -76,6 +162,7 @@ export interface ProjectSummary {
   lessons: ProjectLessonSummary[];
   active_job?: JobRecord | null;
   latest_job?: JobRecord | null;
+  lesson_audit?: (AuditBucket & { by_step?: Record<string, AuditBucket> }) | null;
 }
 
 export interface CurriculumLesson {
@@ -174,6 +261,7 @@ export interface StepRecordSummary {
   end_time?: string | null;
   error_message?: string;
   retry_count?: number;
+  fingerprint?: StepFingerprint | null;
 }
 
 export interface BookStructureSummary {
@@ -204,6 +292,8 @@ export interface ProjectDetail extends ProjectSummary {
   book_structure?: BookStructureSummary | null;
   chapter_progress?: ChapterProgressItem[];
   latest_job?: JobRecord | null;
+  batch_queue?: BatchQueueState | null;
+  audit_summary?: ProjectAuditSummary | null;
   toc: Array<Record<string, unknown>>;
   curriculum_plan: CurriculumPlan | null;
   coverage_report: CoverageReport | null;
@@ -441,6 +531,7 @@ export interface LessonDetail {
   };
   active_job?: JobRecord | null;
   latest_job?: JobRecord | null;
+  lesson_audit?: (AuditBucket & { by_step?: Record<string, AuditBucket> }) | null;
 }
 
 export interface ThemePreset {

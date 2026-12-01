@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen, Pause, Play, Square, Zap } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
+  Badge,
   Button,
   Card,
   SegmentedControl,
@@ -97,7 +98,7 @@ export function StudioView({
         const aj = lessonDetail.active_job;
         if (
           aj &&
-          (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
+          (aj.status === 'RUNNING' || aj.status === 'PENDING' || aj.status === 'WAITING_QUOTA') &&
           attachedJobIdRef.current !== aj.job_id &&
           activeGlobalJobIdRef.current !== aj.job_id
         ) {
@@ -134,7 +135,10 @@ export function StudioView({
     detail?.latest_job ||
     null;
   const isLessonRunning = Boolean(
-    lessonLiveJob && (lessonLiveJob.status === 'RUNNING' || lessonLiveJob.status === 'PENDING'),
+    lessonLiveJob &&
+      (lessonLiveJob.status === 'RUNNING' ||
+        lessonLiveJob.status === 'PENDING' ||
+        lessonLiveJob.status === 'WAITING_QUOTA'),
   );
 
   useEffect(() => {
@@ -569,6 +573,57 @@ export function StudioView({
               liveJob={lessonLiveJob}
               onCancelJob={onCancelJob}
             />
+
+            {/* Per-Lesson Model Fingerprint & Token Audit Bar */}
+            {(() => {
+              const stepEntries = Object.values(detail.live_artifacts?.steps || {}).filter(
+                (st) => st.fingerprint && (st.fingerprint.engines.length > 0 || st.fingerprint.total_tokens > 0),
+              );
+              const la = detail.lesson_audit;
+              if (stepEntries.length === 0 && (!la || la.calls === 0)) return null;
+              return (
+                <Card style={{ marginBottom: 14, padding: '10px 14px' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      marginBottom: stepEntries.length > 0 ? 8 : 0,
+                    }}
+                  >
+                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>
+                      🔍 本课步骤模型指纹与 Token 消耗审计
+                    </span>
+                    {la && la.calls > 0 && (
+                      <span className="mono" style={{ fontSize: 12, color: '#475569' }}>
+                        累计 {la.calls} 次调用 · 总 Token {la.total_tokens.toLocaleString()}（输入{' '}
+                        {la.prompt_tokens.toLocaleString()} / 输出 {la.completion_tokens.toLocaleString()}）
+                      </span>
+                    )}
+                  </div>
+                  {stepEntries.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {stepEntries.map((st) => {
+                        const fp = st.fingerprint!;
+                        const eng = fp.engines.join(' + ') || '-';
+                        const tok =
+                          fp.total_tokens > 0
+                            ? ` · ${fp.total_tokens.toLocaleString()} tok (${fp.llm_calls}次)`
+                            : '';
+                        return (
+                          <Badge key={st.task_id} tone={fp.llm_calls > 0 ? 'blue' : 'gray'}>
+                            {st.task_id}: {eng}
+                            {tok}
+                          </Badge>
+                        );
+                      })}
+                    </div>
+                  )}
+                </Card>
+              );
+            })()}
 
             {activeTab === 'stage2' && (
               <Stage2ScriptPanel

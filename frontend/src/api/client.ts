@@ -52,12 +52,14 @@ export function pollJob(
 ): () => void {
   let stopped = false;
   let timer: number | undefined;
+  let consecutiveErrors = 0;
 
   async function tick() {
     if (stopped) return;
     try {
       const job = await apiRequest<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}`);
       if (stopped) return;
+      consecutiveErrors = 0;
       callbacks.onUpdate?.(job);
       if (
         job.status === 'SUCCESS' ||
@@ -70,6 +72,13 @@ export function pollJob(
         return;
       }
     } catch (err) {
+      if (stopped) return;
+      consecutiveErrors += 1;
+      // Tolerate up to 12 transient polling errors (e.g. server briefly busy during FFmpeg/Playwright or watchdog restart)
+      if (consecutiveErrors < 12) {
+        timer = window.setTimeout(tick, Math.min(8000, 2500 + consecutiveErrors * 500));
+        return;
+      }
       stopped = true;
       callbacks.onDone?.({
         job_id: jobId,
@@ -77,7 +86,7 @@ export function pollJob(
         title: jobId,
         status: 'FAILED',
         logs: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: `轮询后端连续 ${consecutiveErrors} 次失联（若启用了 d2l watch 将自动重启续跑）：${err instanceof Error ? err.message : String(err)}`,
       });
       return;
     }

@@ -133,7 +133,7 @@ export function CurriculumView({
         const aj = d.active_job;
         if (
           aj &&
-          (aj.status === 'RUNNING' || aj.status === 'PENDING') &&
+          (aj.status === 'RUNNING' || aj.status === 'PENDING' || aj.status === 'WAITING_QUOTA') &&
           attachedJobIdRef.current !== aj.job_id &&
           activeGlobalJobIdRef.current !== aj.job_id
         ) {
@@ -175,7 +175,10 @@ export function CurriculumView({
     null;
 
   const isStage1Running = Boolean(
-    projectLiveJob && (projectLiveJob.status === 'RUNNING' || projectLiveJob.status === 'PENDING'),
+    projectLiveJob &&
+      (projectLiveJob.status === 'RUNNING' ||
+        projectLiveJob.status === 'PENDING' ||
+        projectLiveJob.status === 'WAITING_QUOTA'),
   );
 
   // Gentle 5-second background polling ONLY while Stage 1 is running
@@ -613,6 +616,108 @@ export function CurriculumView({
                   </>
                 }
               />
+            )}
+
+            {/* Persistent Batch Queue & Project LLM Token Audit Bar */}
+            {(detail.batch_queue || (detail.audit_summary && detail.audit_summary.totals.calls > 0)) && (
+              <Card style={{ marginBottom: 14, padding: '12px 14px' }}>
+                {detail.batch_queue && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      marginBottom:
+                        detail.audit_summary && detail.audit_summary.totals.calls > 0 ? 10 : 0,
+                      paddingBottom:
+                        detail.audit_summary && detail.audit_summary.totals.calls > 0 ? 10 : 0,
+                      borderBottom:
+                        detail.audit_summary && detail.audit_summary.totals.calls > 0
+                          ? '1px solid var(--border-subtle)'
+                          : undefined,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>
+                        📦 持久化批量生产队列（状态：{detail.batch_queue.status}）
+                      </div>
+                      <div className="mono card-sub" style={{ marginTop: 2 }}>
+                        总计 {detail.batch_queue.lesson_ids.length} 课 · 已交付{' '}
+                        {detail.batch_queue.completed_lessons.length} · 已跳过{' '}
+                        {detail.batch_queue.skipped_lessons.length} · 失败隔离{' '}
+                        {Object.keys(detail.batch_queue.failed_lessons || {}).length}
+                        {detail.batch_queue.current_lesson_id
+                          ? ` · 当前：${detail.batch_queue.current_lesson_id}`
+                          : ''}
+                      </div>
+                      {detail.batch_queue.halt_reason && (
+                        <div style={{ color: '#DC2626', fontSize: 12, marginTop: 3 }}>
+                          熔断/暂停原因：{detail.batch_queue.halt_reason}
+                        </div>
+                      )}
+                    </div>
+                    {!isStage1Running &&
+                      detail.batch_queue.status !== 'COMPLETED' && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Play size={13} />}
+                          onClick={async () => {
+                            try {
+                              const job = await apiRequest<JobRecord>(
+                                `/api/projects/${encodeURIComponent(detail.project_id)}/batch-queue/resume?retry_failed=true`,
+                                { method: 'POST' },
+                              );
+                              toast('已启动断点续跑批量队列（含失败课时重试）', 'info');
+                              attachedJobIdRef.current = job.job_id;
+                              onTrackJob(job, () => void loadDetail(true));
+                            } catch (err) {
+                              toast(err instanceof Error ? err.message : String(err), 'error');
+                            }
+                          }}
+                        >
+                          断点续跑 / 重试失败课
+                        </Button>
+                      )}
+                  </div>
+                )}
+
+                {detail.audit_summary && detail.audit_summary.totals.calls > 0 && (
+                  <div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        marginBottom: 6,
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, fontSize: 13 }}>
+                        📊 项目 LLM 模型指纹与 Token 审计
+                      </span>
+                      <span className="mono" style={{ fontSize: 12, color: '#475569' }}>
+                        总调用 {detail.audit_summary.totals.calls} 次（成功{' '}
+                        {detail.audit_summary.totals.success_calls} / 失败{' '}
+                        {detail.audit_summary.totals.failed_calls}）· 总计{' '}
+                        {detail.audit_summary.totals.total_tokens.toLocaleString()} tokens（输入{' '}
+                        {detail.audit_summary.totals.prompt_tokens.toLocaleString()} / 输出{' '}
+                        {detail.audit_summary.totals.completion_tokens.toLocaleString()}）
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {Object.entries(detail.audit_summary.by_stage).map(([stKey, b]) => (
+                        <Badge key={stKey} tone="blue">
+                          {stKey}: {b.models.join('/') || '-'} · {b.total_tokens.toLocaleString()} tok ({b.calls}次)
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Card>
             )}
 
             {/* A0 Artifact Panel */}
