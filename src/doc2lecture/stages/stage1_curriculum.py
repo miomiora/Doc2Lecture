@@ -16,6 +16,7 @@ from doc2lecture.engine.gates import (
     validate_book_structure,
     validate_chapter_knowledge,
 )
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
 from doc2lecture.engine.state import (
     ProjectStatus,
     TaskStatus,
@@ -205,7 +206,15 @@ async def run_stage1_curriculum(
         status.save(project_dir)
         parsed_book = parse_source_documents(source_paths)
         parsed_json_path.write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
-        mark_step_finished(rec, TaskStatus.SUCCESS, [parsed_json_path])
+        mark_step_finished(
+            rec,
+            TaskStatus.SUCCESS,
+            [parsed_json_path],
+            fingerprint=local_engine_fingerprint(
+                "local:pymupdf+text_parser",
+                note=f"docs={len(source_paths)} | pages={parsed_book.total_pages}",
+            ),
+        )
         status.save(project_dir)
         _emit(f"[A0] 文档解析完成：共 {parsed_book.total_pages} 页")
 
@@ -243,21 +252,23 @@ async def run_stage1_curriculum(
             f"内嵌书签目录（TOC）：\n{toc_text}\n\n"
             f"前部页面原文：\n{front_pages}{heading_samples}"
         )
-        book_structure = await llm.complete_structured(
-            role="book_analyst",
-            system_prompt=BOOK_STRUCTURE_SYSTEM,
-            user_prompt=prompt,
-            response_model=BookStructure,
-        )
+        with audit_context(project_dir=project_dir, stage="stage1", step_id="A1_book_structure") as a1_audit:
+            book_structure = await llm.complete_structured(
+                role="book_analyst",
+                system_prompt=BOOK_STRUCTURE_SYSTEM,
+                user_prompt=prompt,
+                response_model=BookStructure,
+            )
+            a1_fp = a1_audit.to_fingerprint(note=f"chapters={len(book_structure.chapters)}")
         book_structure.total_pages = parsed_book.total_pages
         errs = validate_book_structure(book_structure, parsed_book.total_pages)
         if errs:
-            mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
+            mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs), fingerprint=a1_fp)
             status.save(project_dir)
             raise GateError("A1_book_structure", errs)
 
         structure_path.write_text(book_structure.model_dump_json(indent=2), encoding="utf-8")
-        mark_step_finished(rec, TaskStatus.SUCCESS, [structure_path])
+        mark_step_finished(rec, TaskStatus.SUCCESS, [structure_path], fingerprint=a1_fp)
         status.save(project_dir)
         _emit(f"[A1] 全书结构识别完成：《{book_structure.book_title}》，共 {len(book_structure.chapters)} 章")
 
@@ -304,43 +315,51 @@ async def run_stage1_curriculum(
                 f"{extra_hint}\n\n"
                 f"章节完整原文：\n{pages_text}"
             )
-            ck = await llm.complete_structured(
-                role="book_analyst",
-                system_prompt=CHAPTER_KP_SYSTEM,
-                user_prompt=u_prompt,
-                response_model=ChapterKnowledge,
-            )
-            ck.chapter_id = ch.chapter_id
-            ck.start_pdf_page = ch.start_pdf_page
-            ck.end_pdf_page = ch.end_pdf_page
-            dropped_dups, renamed_cnt = _normalize_chapter_knowledge(ck, ch)
-            if dropped_dups or renamed_cnt:
-                _emit(
-                    f"[A2] {ch.chapter_id} 自动规整：去重 {dropped_dups} 项，顺延重排重复/越界编号 {renamed_cnt} 项"
-                )
-
-            errs = validate_chapter_knowledge(ck)
-            if errs:
-                # One automatic targeted retry if extraction still failed gate (e.g., empty chapter)
-                _emit(f"[A2] {ch.chapter_id} 首次校验未通过（{errs[0]}），自动重试 1 次...")
+            with audit_context(project_dir=project_dir, stage="stage1", step_id=task_key) as ch_audit:
                 ck = await llm.complete_structured(
                     role="book_analyst",
                     system_prompt=CHAPTER_KP_SYSTEM,
-                    user_prompt=f"{u_prompt}\n\n【上一次输出校验失败，请务必修正】\n" + "\n".join(errs),
+                    user_prompt=u_prompt,
                     response_model=ChapterKnowledge,
                 )
                 ck.chapter_id = ch.chapter_id
                 ck.start_pdf_page = ch.start_pdf_page
                 ck.end_pdf_page = ch.end_pdf_page
-                _normalize_chapter_knowledge(ck, ch)
+                dropped_dups, renamed_cnt = _normalize_chapter_knowledge(ck, ch)
+                if dropped_dups or renamed_cnt:
+                    _emit(
+                        f"[A2] {ch.chapter_id} 自动规整：去重 {dropped_dups} 项，顺延重排重复/越界编号 {renamed_cnt} 项"
+                    )
+
                 errs = validate_chapter_knowledge(ck)
                 if errs:
-                    mark_step_finished(rec, TaskStatus.FAILED, error_message="; ".join(errs))
-                    status.save(project_dir)
-                    raise GateError(task_key, errs)
+                    # One automatic targeted retry if extraction still failed gate (e.g., empty chapter)
+                    _emit(f"[A2] {ch.chapter_id} 首次校验未通过（{errs[0]}），自动重试 1 次...")
+                    ck = await llm.complete_structured(
+                        role="book_analyst",
+                        system_prompt=CHAPTER_KP_SYSTEM,
+                        user_prompt=f"{u_prompt}\n\n【上一次输出校验失败，请务必修正】\n" + "\n".join(errs),
+                        response_model=ChapterKnowledge,
+                    )
+                    ck.chapter_id = ch.chapter_id
+                    ck.start_pdf_page = ch.start_pdf_page
+                    ck.end_pdf_page = ch.end_pdf_page
+                    _normalize_chapter_knowledge(ck, ch)
+                    errs = validate_chapter_knowledge(ck)
+                    if errs:
+                        mark_step_finished(
+                            rec,
+                            TaskStatus.FAILED,
+                            error_message="; ".join(errs),
+                            fingerprint=ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id}"),
+                        )
+                        status.save(project_dir)
+                        raise GateError(task_key, errs)
+
+                ch_fp = ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id} | kps={len(ck.knowledge_points)}")
 
             ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
-            mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file])
+            mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file], fingerprint=ch_fp)
             status.save(project_dir)
             if not extra_hint:
                 done_ch_count += 1
@@ -380,125 +399,134 @@ async def run_stage1_curriculum(
     last_coverage: CoverageReport | None = None
     last_audit: AuditReport | None = None
 
-    for round_idx in range(1, max_rounds + 1):
-        # Assemble KnowledgeMaster deterministically from extracted chapter KPs
-        all_kps: list[KnowledgePoint] = []
-        seen_kp_ids: set[str] = set()
-        for ck in chapter_kps:
-            errs = validate_chapter_knowledge(ck, seen_kp_ids)
-            if errs:
-                raise GateError("A3_knowledge_merge", errs)
-            for kp in ck.knowledge_points:
-                seen_kp_ids.add(kp.knowledge_id)
-                all_kps.append(kp)
+    with audit_context(project_dir=project_dir, stage="stage1", step_id="A3_curriculum_and_audit") as a3_audit:
+        for round_idx in range(1, max_rounds + 1):
+            # Assemble KnowledgeMaster deterministically from extracted chapter KPs
+            all_kps: list[KnowledgePoint] = []
+            seen_kp_ids: set[str] = set()
+            for ck in chapter_kps:
+                errs = validate_chapter_knowledge(ck, seen_kp_ids)
+                if errs:
+                    raise GateError("A3_knowledge_merge", errs)
+                for kp in ck.knowledge_points:
+                    seen_kp_ids.add(kp.knowledge_id)
+                    all_kps.append(kp)
 
-        master = KnowledgeMaster(
-            project_id=status.project_id,
-            total_count=len(all_kps),
-            knowledge_points=all_kps,
-        )
-        master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
-        _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
-
-        kp_payload_text = (
-            _format_compact_kp_digest(master)
-            if master.total_count > 30
-            else master.model_dump_json(indent=2)
-        )
-        arch_prompt = (
-            f"书籍名称：{book_structure.book_title}\n"
-            f"核心主线：{book_structure.core_thread}\n"
-            f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 重要度 | 难度 | 时长 | 名称 | 前置 | 页码 | 简述）：\n"
-            f"{kp_payload_text}\n\n"
-            "提示：每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码以节省输出长度。"
-        )
-        if repair_feedback:
-            arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
-
-        bundle = await llm.complete_structured(
-            role="curriculum_architect",
-            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-            user_prompt=arch_prompt,
-            response_model=_ArchitectBundle,
-        )
-        dep_graph = bundle.dependency_graph
-        plan = bundle.curriculum_plan
-        _backfill_plan_source_mapping(plan, master)
-        coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)
-
-        dep_path.write_text(dep_graph.model_dump_json(indent=2), encoding="utf-8")
-        plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
-        coverage_path.write_text(coverage.model_dump_json(indent=2), encoding="utf-8")
-        outline_path.write_text(render_curriculum_outline_md(plan, coverage), encoding="utf-8")
-
-        last_plan, last_coverage = plan, coverage
-
-        if gate_errors:
-            _emit(f"[A3] 第 {round_idx} 轮硬闸门未通过（{len(gate_errors)} 项），准备自动修复...")
-            repair_feedback = "程序硬闸门未通过：\n- " + "\n- ".join(gate_errors)
-            if round_idx == max_rounds:
-                mark_step_finished(rec_a3, TaskStatus.NEEDS_REVIEW, error_message=repair_feedback)
-                status.unresolved_issues = gate_errors
-                status.current_stage = "stage1_needs_review"
-                status.save(project_dir)
-                raise GateError("A3_curriculum_gate", gate_errors)
-            continue
-
-        # Independent semantic audit (A4)
-        _emit(f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(plan.iter_lessons())} 节课），正在执行独立教学审计...")
-        audit_prompt = (
-            f"当前轮次：第 {round_idx} 轮\n"
-            f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
-            f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
-            f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
-        )
-        audit = await llm.complete_structured(
-            role="curriculum_auditor",
-            system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-            user_prompt=audit_prompt,
-            response_model=AuditReport,
-        )
-        audit.stage = "stage1_curriculum"
-        audit.target_id = status.project_id
-        audit.round_index = round_idx
-        audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
-        last_audit = audit
-
-        if audit.is_passed:
-            _emit(f"[A4] 课程大纲通过独立审计（共 {len(plan.iter_lessons())} 节课），等待人工确认放行！")
-            mark_step_finished(
-                rec_a3,
-                TaskStatus.SUCCESS,
-                [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
+            master = KnowledgeMaster(
+                project_id=status.project_id,
+                total_count=len(all_kps),
+                knowledge_points=all_kps,
             )
-            status.unresolved_issues = []
-            status.current_stage = "stage1_completed_awaiting_approval"
-            status.save(project_dir)
-            return plan, coverage, audit
+            master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
+            _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
 
-        # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
-        blocking = audit.blocking_issues
-        _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发自动修订...")
-        flagged_chapters = {
-            tid for issue in blocking
-            if issue.issue_type in ("missing_knowledge", "source_error")
-            for tid in issue.target_ids if tid.startswith("CH-")
-        }
-        if flagged_chapters and round_idx < max_rounds:
-            hint_msg = "\n".join(f"- {i.issue_id}: {i.description} ({i.recommended_action})" for i in blocking)
-            updated_list: list[ChapterKnowledge] = []
-            for ch, old_ck in zip(target_chapters, chapter_kps, strict=True):
-                if ch.chapter_id in flagged_chapters:
-                    new_ck = await _extract_one_chapter(ch, extra_hint=f"【审核补提要求】\n{hint_msg}")
-                    updated_list.append(new_ck)
-                else:
-                    updated_list.append(old_ck)
-            chapter_kps = updated_list
+            kp_payload_text = (
+                _format_compact_kp_digest(master)
+                if master.total_count > 30
+                else master.model_dump_json(indent=2)
+            )
+            arch_prompt = (
+                f"书籍名称：{book_structure.book_title}\n"
+                f"核心主线：{book_structure.core_thread}\n"
+                f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 重要度 | 难度 | 时长 | 名称 | 前置 | 页码 | 简述）：\n"
+                f"{kp_payload_text}\n\n"
+                "提示：每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码以节省输出长度。"
+            )
+            if repair_feedback:
+                arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
 
-        repair_feedback = "\n".join(
-            f"- [{i.severity}] {i.issue_type} (targets={i.target_ids}): {i.description} -> 建议：{i.recommended_action}"
-            for i in blocking
-        )
+            bundle = await llm.complete_structured(
+                role="curriculum_architect",
+                system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                user_prompt=arch_prompt,
+                response_model=_ArchitectBundle,
+            )
+            dep_graph = bundle.dependency_graph
+            plan = bundle.curriculum_plan
+            _backfill_plan_source_mapping(plan, master)
+            coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)
+
+            dep_path.write_text(dep_graph.model_dump_json(indent=2), encoding="utf-8")
+            plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+            coverage_path.write_text(coverage.model_dump_json(indent=2), encoding="utf-8")
+            outline_path.write_text(render_curriculum_outline_md(plan, coverage), encoding="utf-8")
+
+            last_plan, last_coverage = plan, coverage
+
+            if gate_errors:
+                _emit(f"[A3] 第 {round_idx} 轮硬闸门未通过（{len(gate_errors)} 项），准备自动修复...")
+                repair_feedback = "程序硬闸门未通过：\n- " + "\n- ".join(gate_errors)
+                if round_idx == max_rounds:
+                    mark_step_finished(
+                        rec_a3,
+                        TaskStatus.NEEDS_REVIEW,
+                        error_message=repair_feedback,
+                        fingerprint=a3_audit.to_fingerprint(note=f"rounds={round_idx}"),
+                    )
+                    status.unresolved_issues = gate_errors
+                    status.current_stage = "stage1_needs_review"
+                    status.save(project_dir)
+                    raise GateError("A3_curriculum_gate", gate_errors)
+                continue
+
+            # Independent semantic audit (A4)
+            _emit(f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(plan.iter_lessons())} 节课），正在执行独立教学审计...")
+            audit_prompt = (
+                f"当前轮次：第 {round_idx} 轮\n"
+                f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
+                f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
+                f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+            )
+            audit = await llm.complete_structured(
+                role="curriculum_auditor",
+                system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                user_prompt=audit_prompt,
+                response_model=AuditReport,
+            )
+            audit.stage = "stage1_curriculum"
+            audit.target_id = status.project_id
+            audit.round_index = round_idx
+            audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+            last_audit = audit
+
+            if audit.is_passed:
+                _emit(f"[A4] 课程大纲通过独立审计（共 {len(plan.iter_lessons())} 节课），等待人工确认放行！")
+                mark_step_finished(
+                    rec_a3,
+                    TaskStatus.SUCCESS,
+                    [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
+                    fingerprint=a3_audit.to_fingerprint(note=f"rounds={round_idx} | lessons={len(plan.iter_lessons())}"),
+                )
+                status.unresolved_issues = []
+                status.current_stage = "stage1_completed_awaiting_approval"
+                status.save(project_dir)
+                return plan, coverage, audit
+
+            # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
+            blocking = audit.blocking_issues
+            _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发自动修订...")
+            flagged_chapters = {
+                tid for issue in blocking
+                if issue.issue_type in ("missing_knowledge", "source_error")
+                for tid in issue.target_ids if tid.startswith("CH-")
+            }
+            if flagged_chapters and round_idx < max_rounds:
+                hint_msg = "\n".join(f"- {i.issue_id}: {i.description} ({i.recommended_action})" for i in blocking)
+                updated_list: list[ChapterKnowledge] = []
+                for ch, old_ck in zip(target_chapters, chapter_kps, strict=True):
+                    if ch.chapter_id in flagged_chapters:
+                        new_ck = await _extract_one_chapter(ch, extra_hint=f"【审核补提要求】\n{hint_msg}")
+                        updated_list.append(new_ck)
+                    else:
+                        updated_list.append(old_ck)
+                chapter_kps = updated_list
+
+            repair_feedback = "\n".join(
+                f"- [{i.severity}] {i.issue_type} (targets={i.target_ids}): {i.description} -> 建议：{i.recommended_action}"
+                for i in blocking
+            )
+
+        a3_fp = a3_audit.to_fingerprint(note=f"rounds={max_rounds} | needs_review")
 
     # Max repair rounds reached with open blocking issues -> pause for human review
     unresolved = [f"{i.issue_id} ({i.severity}): {i.description}" for i in (last_audit.blocking_issues if last_audit else [])]
@@ -507,6 +535,7 @@ async def run_stage1_curriculum(
         TaskStatus.NEEDS_REVIEW,
         [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
         error_message=f"Reached max repair rounds ({max_rounds}) with {len(unresolved)} open blocking issue(s).",
+        fingerprint=a3_fp,
     )
     status.unresolved_issues = unresolved
     status.current_stage = "stage1_needs_review"

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import GateError, validate_storyboard_and_assets
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
 from doc2lecture.engine.state import (
     LessonStatus,
     TaskStatus,
@@ -614,7 +615,16 @@ async def run_stage3_audio_and_storyboard(
                 60,
             )
 
-        mark_step_finished(rec_c1, TaskStatus.SUCCESS, [audio_manifest_path, verify_path])
+        mark_step_finished(
+            rec_c1,
+            TaskStatus.SUCCESS,
+            [audio_manifest_path, verify_path],
+            fingerprint=local_engine_fingerprint(
+                "local:qwen3-tts-1.7b",
+                extra_engines=["local:qwen3-asr-0.6b", "local:qwen3-aligner-0.6b"],
+                note=f"voice={config.tts.voice_id} | duration={audio_manifest.total_duration_ms / 1000:.1f}s",
+            ),
+        )
         l_status.save(lesson_dir)
 
     # -------------------------------------------------------------------------
@@ -653,20 +663,27 @@ async def run_stage3_audio_and_storyboard(
     _emit(f"[C2] 正在基于真实语速节拍设计 {mode.upper()} 视觉分镜与资产规格...", 68)
 
     strategy = get_storyboard_strategy(mode)
-    storyboard, manifest = await strategy.generate(
+    with audit_context(
+        project_dir=project_dir,
+        stage="stage3",
+        step_id="C2_storyboard_and_timeline",
         lesson_id=lesson_id,
-        script=script,
-        related_kp=related_kp,
-        audio_manifest=audio_manifest,
-        alignments=alignments,
-        style_guide=style_guide,
-        config=config,
-        llm=llm,
-    )
+    ) as c2_audit:
+        storyboard, manifest = await strategy.generate(
+            lesson_id=lesson_id,
+            script=script,
+            related_kp=related_kp,
+            audio_manifest=audio_manifest,
+            alignments=alignments,
+            style_guide=style_guide,
+            config=config,
+            llm=llm,
+        )
+        c2_fp = c2_audit.to_fingerprint(note=f"mode={mode} | scenes={len(storyboard.scenes)} | assets={len(manifest.assets)}")
 
     sb_errs = validate_storyboard_and_assets(script, storyboard, manifest)
     if sb_errs:
-        mark_step_finished(rec_c2, TaskStatus.FAILED, error_message="; ".join(sb_errs))
+        mark_step_finished(rec_c2, TaskStatus.FAILED, error_message="; ".join(sb_errs), fingerprint=c2_fp)
         l_status.save(lesson_dir)
         raise GateError("C2_storyboard_gate", sb_errs)
 
@@ -683,7 +700,7 @@ async def run_stage3_audio_and_storyboard(
         max_subtitle_chars=config.video.max_subtitle_chars_per_line,
     )
     if not tl_val.is_valid:
-        mark_step_finished(rec_c2, TaskStatus.FAILED, error_message="; ".join(tl_val.errors))
+        mark_step_finished(rec_c2, TaskStatus.FAILED, error_message="; ".join(tl_val.errors), fingerprint=c2_fp)
         l_status.save(lesson_dir)
         raise GateError("C3_timeline_compiler_gate", tl_val.errors)
 
@@ -698,6 +715,7 @@ async def run_stage3_audio_and_storyboard(
         rec_c2,
         TaskStatus.SUCCESS,
         [sb_json_path, sb_md_path, asset_manifest_path, timeline_path, srt_path, tl_val_path],
+        fingerprint=c2_fp,
     )
     l_status.unresolved_issues = []
     l_status.current_stage = "stage3_completed"

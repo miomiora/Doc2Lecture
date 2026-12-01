@@ -13,6 +13,7 @@ from doc2lecture.compilers.material_builder import (
 )
 from doc2lecture.config import AppConfig
 from doc2lecture.engine.gates import GateError, validate_lesson_script
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
 from doc2lecture.engine.state import (
     LessonStatus,
     ProjectStatus,
@@ -145,7 +146,15 @@ async def run_stage2_script(
         spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
         rel_kp_path.write_text(related.model_dump_json(indent=2), encoding="utf-8")
         mat_path.write_text(material.model_dump_json(indent=2), encoding="utf-8")
-        mark_step_finished(rec_b1, TaskStatus.SUCCESS, [spec_path, rel_kp_path, mat_path])
+        mark_step_finished(
+            rec_b1,
+            TaskStatus.SUCCESS,
+            [spec_path, rel_kp_path, mat_path],
+            fingerprint=local_engine_fingerprint(
+                "local:material_builder",
+                note=f"kps={len(material.target_knowledge)} | pages={len(material.source_page_excerpts)}",
+            ),
+        )
         l_status.save(lesson_dir)
         _emit(f"[B1] 资料包拼装完成（{len(material.target_knowledge)} 个目标知识点，{len(material.source_page_excerpts)} 页原书摘录）", 20)
 
@@ -170,125 +179,139 @@ async def run_stage2_script(
         f"当前课程规格（lesson_spec）：\n{spec.model_dump_json(indent=2)}\n\n"
         f"完整教学资料包（含知识点要求与原书页原文）：\n{material.model_dump_json(indent=2)}"
     )
-    script = await llm.complete_structured(
-        role="script_writer",
-        system_prompt=SCRIPT_WRITER_SYSTEM,
-        user_prompt=write_prompt,
-        response_model=LessonScript,
-    )
-    script.lesson_id = lesson_id
-    script.version = 1
-    for i, p in enumerate(script.paragraphs, start=1):
-        p.paragraph_id = f"P-{i:03d}"
-
-    rev_log = RevisionLog(lesson_id=lesson_id)
-    max_rounds = max(1, config.pipeline.max_stage2_repair_rounds)
-    last_audit: AuditReport | None = None
-
-    for round_idx in range(1, max_rounds + 1):
-        draft_path = s2_dir / f"script_draft_v{round_idx}.json"
-        draft_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
-
-        # Hard programmatic gate before spending audit tokens
-        gate_errs = validate_lesson_script(spec, script)
-        if gate_errs:
-            if round_idx == max_rounds:
-                mark_step_finished(rec_b2, TaskStatus.FAILED, error_message="; ".join(gate_errs))
-                l_status.save(lesson_dir)
-                raise GateError("B2_script_gate", gate_errs)
-            rev_prompt = (
-                f"当前讲稿 JSON：\n{script.model_dump_json(indent=2)}\n\n"
-                f"课程规格：\n{spec.model_dump_json(indent=2)}\n\n"
-                "程序闸门检测到结构/覆盖率问题，请立即修复：\n- " + "\n- ".join(gate_errs)
-            )
-            script = await llm.complete_structured(
-                role="script_writer",
-                system_prompt=SCRIPT_REVISER_SYSTEM,
-                user_prompt=rev_prompt,
-                response_model=LessonScript,
-            )
-            script.lesson_id = lesson_id
-            script.version = round_idx + 1
-            for i, p in enumerate(script.paragraphs, start=1):
-                p.paragraph_id = f"P-{i:03d}"
-            continue
-
-        # Parallel Technical Audit || Pedagogical Review (B3)
-        _emit(
-            f"[B3] 第 {round_idx}/{max_rounds} 轮：正在并行执行技术审核与教学评审（v{script.version}，共 {len(script.paragraphs)} 段）...",
-            min(85, 50 + round_idx * 12),
+    with audit_context(
+        project_dir=project_dir,
+        stage="stage2",
+        step_id="B2_script_and_audit",
+        lesson_id=lesson_id,
+    ) as b2_audit:
+        script = await llm.complete_structured(
+            role="script_writer",
+            system_prompt=SCRIPT_WRITER_SYSTEM,
+            user_prompt=write_prompt,
+            response_model=LessonScript,
         )
-        audit_input = (
-            f"课程规格（lesson_spec）：\n{spec.model_dump_json(indent=2)}\n\n"
-            f"教学资料包（material_pack）：\n{material.model_dump_json(indent=2)}\n\n"
-            f"待审核讲稿（v{script.version}）：\n{script.model_dump_json(indent=2)}"
-        )
-        tech_audit, ped_audit = await asyncio.gather(
-            llm.complete_structured(
-                role="script_auditor",
-                system_prompt=TECH_SCRIPT_AUDITOR_SYSTEM,
-                user_prompt=audit_input,
-                response_model=AuditReport,
-            ),
-            llm.complete_structured(
-                role="script_auditor",
-                system_prompt=PEDAGOGY_SCRIPT_AUDITOR_SYSTEM,
-                user_prompt=audit_input,
-                response_model=AuditReport,
-            ),
-        )
-        merged_audit = merge_dual_script_audits(lesson_id, round_idx, tech_audit, ped_audit)
-        round_audit_path = s2_dir / f"script_audit_round{round_idx}.json"
-        round_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")
-        last_audit = merged_audit
+        script.lesson_id = lesson_id
+        script.version = 1
+        for i, p in enumerate(script.paragraphs, start=1):
+            p.paragraph_id = f"P-{i:03d}"
 
-        if merged_audit.is_passed:
-            _emit(f"[B3] 讲稿 v{script.version} 通过技术与教学双审！", 98)
-            final_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
-            final_md_path.write_text(script.to_markdown(), encoding="utf-8")
-            latest_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")
-            rev_log_path.write_text(rev_log.model_dump_json(indent=2), encoding="utf-8")
-            mark_step_finished(
-                rec_b2,
-                TaskStatus.SUCCESS,
-                [final_json_path, final_md_path, latest_audit_path, rev_log_path],
-            )
-            l_status.unresolved_issues = []
-            l_status.current_stage = "stage2_completed"
-            l_status.save(lesson_dir)
-            return spec, script, merged_audit
+        rev_log = RevisionLog(lesson_id=lesson_id)
+        max_rounds = max(1, config.pipeline.max_stage2_repair_rounds)
+        last_audit: AuditReport | None = None
 
-        if round_idx < max_rounds:
-            blocking = merged_audit.blocking_issues
-            target_pids = sorted({tid for iss in blocking for tid in iss.target_ids if tid.startswith("P-")})
-            issues_txt = "\n".join(
-                f"- [{iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {iss.description} -> 修改要求：{iss.recommended_action}"
-                for iss in blocking
-            )
-            rev_prompt = (
-                f"课程规格：\n{spec.model_dump_json(indent=2)}\n\n"
-                f"教学资料包知识点：\n{material.model_dump(include={'target_knowledge', 'prerequisite_knowledge'})}\n\n"
-                f"当前讲稿（v{script.version}）：\n{script.model_dump_json(indent=2)}\n\n"
-                f"【双审阻断性问题清单（请重点局部修订问题段落）】\n{issues_txt}"
-            )
-            script = await llm.complete_structured(
-                role="script_writer",
-                system_prompt=SCRIPT_REVISER_SYSTEM,
-                user_prompt=rev_prompt,
-                response_model=LessonScript,
-            )
-            script.lesson_id = lesson_id
-            script.version = round_idx + 1
-            for i, p in enumerate(script.paragraphs, start=1):
-                p.paragraph_id = f"P-{i:03d}"
-            rev_log.records.append(
-                RevisionRecord(
-                    round_index=round_idx,
-                    modified_paragraph_ids=target_pids,
-                    addressed_issue_ids=[iss.issue_id for iss in blocking],
-                    summary=f"Addressed {len(blocking)} blocking issue(s) from round {round_idx}.",
+        for round_idx in range(1, max_rounds + 1):
+            draft_path = s2_dir / f"script_draft_v{round_idx}.json"
+            draft_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+
+            # Hard programmatic gate before spending audit tokens
+            gate_errs = validate_lesson_script(spec, script)
+            if gate_errs:
+                if round_idx == max_rounds:
+                    mark_step_finished(
+                        rec_b2,
+                        TaskStatus.FAILED,
+                        error_message="; ".join(gate_errs),
+                        fingerprint=b2_audit.to_fingerprint(note=f"rounds={round_idx}"),
+                    )
+                    l_status.save(lesson_dir)
+                    raise GateError("B2_script_gate", gate_errs)
+                rev_prompt = (
+                    f"当前讲稿 JSON：\n{script.model_dump_json(indent=2)}\n\n"
+                    f"课程规格：\n{spec.model_dump_json(indent=2)}\n\n"
+                    "程序闸门检测到结构/覆盖率问题，请立即修复：\n- " + "\n- ".join(gate_errs)
                 )
+                script = await llm.complete_structured(
+                    role="script_writer",
+                    system_prompt=SCRIPT_REVISER_SYSTEM,
+                    user_prompt=rev_prompt,
+                    response_model=LessonScript,
+                )
+                script.lesson_id = lesson_id
+                script.version = round_idx + 1
+                for i, p in enumerate(script.paragraphs, start=1):
+                    p.paragraph_id = f"P-{i:03d}"
+                continue
+
+            # Parallel Technical Audit || Pedagogical Review (B3)
+            _emit(
+                f"[B3] 第 {round_idx}/{max_rounds} 轮：正在并行执行技术审核与教学评审（v{script.version}，共 {len(script.paragraphs)} 段）...",
+                min(85, 50 + round_idx * 12),
             )
+            audit_input = (
+                f"课程规格（lesson_spec）：\n{spec.model_dump_json(indent=2)}\n\n"
+                f"教学资料包（material_pack）：\n{material.model_dump_json(indent=2)}\n\n"
+                f"待审核讲稿（v{script.version}）：\n{script.model_dump_json(indent=2)}"
+            )
+            tech_audit, ped_audit = await asyncio.gather(
+                llm.complete_structured(
+                    role="script_auditor",
+                    system_prompt=TECH_SCRIPT_AUDITOR_SYSTEM,
+                    user_prompt=audit_input,
+                    response_model=AuditReport,
+                ),
+                llm.complete_structured(
+                    role="script_auditor",
+                    system_prompt=PEDAGOGY_SCRIPT_AUDITOR_SYSTEM,
+                    user_prompt=audit_input,
+                    response_model=AuditReport,
+                ),
+            )
+            merged_audit = merge_dual_script_audits(lesson_id, round_idx, tech_audit, ped_audit)
+            round_audit_path = s2_dir / f"script_audit_round{round_idx}.json"
+            round_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")
+            last_audit = merged_audit
+
+            if merged_audit.is_passed:
+                _emit(f"[B3] 讲稿 v{script.version} 通过技术与教学双审！", 98)
+                final_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+                final_md_path.write_text(script.to_markdown(), encoding="utf-8")
+                latest_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")
+                rev_log_path.write_text(rev_log.model_dump_json(indent=2), encoding="utf-8")
+                mark_step_finished(
+                    rec_b2,
+                    TaskStatus.SUCCESS,
+                    [final_json_path, final_md_path, latest_audit_path, rev_log_path],
+                    fingerprint=b2_audit.to_fingerprint(note=f"v{script.version} | paragraphs={len(script.paragraphs)}"),
+                )
+                l_status.unresolved_issues = []
+                l_status.current_stage = "stage2_completed"
+                l_status.save(lesson_dir)
+                return spec, script, merged_audit
+
+            if round_idx < max_rounds:
+                blocking = merged_audit.blocking_issues
+                target_pids = sorted({tid for iss in blocking for tid in iss.target_ids if tid.startswith("P-")})
+                issues_txt = "\n".join(
+                    f"- [{iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {iss.description} -> 修改要求：{iss.recommended_action}"
+                    for iss in blocking
+                )
+                rev_prompt = (
+                    f"课程规格：\n{spec.model_dump_json(indent=2)}\n\n"
+                    f"教学资料包知识点：\n{material.model_dump(include={'target_knowledge', 'prerequisite_knowledge'})}\n\n"
+                    f"当前讲稿（v{script.version}）：\n{script.model_dump_json(indent=2)}\n\n"
+                    f"【双审阻断性问题清单（请重点局部修订问题段落）】\n{issues_txt}"
+                )
+                script = await llm.complete_structured(
+                    role="script_writer",
+                    system_prompt=SCRIPT_REVISER_SYSTEM,
+                    user_prompt=rev_prompt,
+                    response_model=LessonScript,
+                )
+                script.lesson_id = lesson_id
+                script.version = round_idx + 1
+                for i, p in enumerate(script.paragraphs, start=1):
+                    p.paragraph_id = f"P-{i:03d}"
+                rev_log.records.append(
+                    RevisionRecord(
+                        round_index=round_idx,
+                        modified_paragraph_ids=target_pids,
+                        addressed_issue_ids=[iss.issue_id for iss in blocking],
+                        summary=f"Addressed {len(blocking)} blocking issue(s) from round {round_idx}.",
+                    )
+                )
+
+        b2_fp = b2_audit.to_fingerprint(note=f"v{script.version} | needs_review")
 
     # Exceeded max revision rounds -> persist latest draft & halt in NEEDS_REVIEW
     assert last_audit is not None
@@ -303,6 +326,7 @@ async def run_stage2_script(
         TaskStatus.NEEDS_REVIEW,
         [final_json_path, final_md_path, latest_audit_path, rev_log_path],
         error_message=f"Script reached max revision rounds ({max_rounds}) with {len(unresolved)} open blocking issue(s).",
+        fingerprint=b2_fp,
     )
     l_status.unresolved_issues = unresolved
     l_status.current_stage = "stage2_needs_review"
