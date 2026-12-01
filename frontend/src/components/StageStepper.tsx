@@ -7,6 +7,7 @@ export interface StageStepItem {
   num: string;
   title: string;
   subtitle: string;
+  modelLabel?: string;
   status: 'done' | 'paused' | 'active' | 'pending';
 }
 
@@ -79,6 +80,22 @@ export function StageStepper({
               >
                 {st.subtitle}
               </div>
+              {st.modelLabel && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: 'var(--text-muted)',
+                    marginTop: 2,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={st.modelLabel}
+                >
+                  {st.modelLabel}
+                </div>
+              )}
             </div>
           </button>
         );

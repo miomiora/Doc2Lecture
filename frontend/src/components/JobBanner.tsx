@@ -39,6 +39,10 @@ export function JobBanner({ job, onDismiss, onCancel }: JobBannerProps) {
           : '';
   const latestLog = job.logs.length > 0 ? job.logs[job.logs.length - 1] : '';
   const activeOps = job.active_ops || [];
+  const activeLlmOp = activeOps.find((o) => o.kind === 'llm' && o.model);
+  const liveModelName = activeLlmOp?.model || job.current_model || activeOps[0]?.model || '';
+  const liveModelPrefix =
+    liveModelName.startsWith('local:') ? '⚙ 本地' : liveModelName ? '🤖 LLM' : '';
   const summaryMsg = isWaitingQuota && job.quota_wait
     ? `额度冷却等待中（第 ${job.quota_wait.attempt} 次探活 · 预计 ${job.quota_wait.next_probe_at.slice(11, 19)} UTC 探测恢复）`
     : (job.result && typeof job.result.message === 'string' && job.result.message) ||
@@ -56,6 +60,25 @@ export function JobBanner({ job, onDismiss, onCancel }: JobBannerProps) {
           {isFailed && <AlertTriangle size={16} style={{ flexShrink: 0 }} />}
           {job.status === 'SUCCESS' && <CheckCircle2 size={16} style={{ flexShrink: 0 }} />}
           <strong style={{ whiteSpace: 'nowrap' }}>{job.title}</strong>
+          {isRunning && liveModelName && (
+            <span
+              className="mono"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 11,
+                fontWeight: 600,
+                padding: '2px 8px',
+                borderRadius: 999,
+                background: 'rgba(255,255,255,0.24)',
+                whiteSpace: 'nowrap',
+              }}
+              title={`当前操作模型：${liveModelName}${job.current_role ? ` (${job.current_role})` : ''}`}
+            >
+              {liveModelPrefix}: {liveModelName}
+            </span>
+          )}
           {isRunning && activeOps.length > 0 && (
             <span
               className="mono"

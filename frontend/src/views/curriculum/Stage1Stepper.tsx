@@ -24,7 +24,10 @@ export interface Stage1StepperProps {
 
 export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord | null) {
   const isRunning = Boolean(
-    liveJob && (liveJob.status === 'RUNNING' || liveJob.status === 'PENDING'),
+    liveJob &&
+      (liveJob.status === 'RUNNING' ||
+        liveJob.status === 'PENDING' ||
+        liveJob.status === 'WAITING_QUOTA'),
   );
   const steps = detail.steps || {};
   const chapters = detail.chapter_progress || [];
@@ -136,11 +139,39 @@ export function Stage1Stepper({
     return () => window.clearInterval(t);
   }, [st.isRunning, liveJob?.created_at]);
 
+  const sm = detail.step_models;
+  const stepsRec = detail.steps || {};
+  const a2Engines = Array.from(
+    new Set(
+      Object.entries(stepsRec)
+        .filter(([k]) => k.startsWith('A2_extract_'))
+        .flatMap(([, v]) => v.fingerprint?.engines || []),
+    ),
+  );
+  const resolveModelTag = (stepKey: string | null, cfgKey: string, overrideEngines?: string[]) => {
+    const engines = overrideEngines?.length
+      ? overrideEngines
+      : stepKey
+        ? stepsRec[stepKey]?.fingerprint?.engines || []
+        : [];
+    if (engines.length > 0) {
+      const localOnly = engines.every((e) => e.startsWith('local:'));
+      return `${localOnly ? '⚙' : '🤖'} ${engines.join(' + ')}`;
+    }
+    const cfg = sm?.[cfgKey];
+    if (!cfg) return '';
+    return `${cfg.kind === 'local' ? '⚙' : '🤖'} ${cfg.model}`;
+  };
+
+  const activeLlmOp = (liveJob?.active_ops || []).find((o) => o.kind === 'llm' && o.model);
+  const liveOperatingModel = activeLlmOp?.model || liveJob?.current_model || '';
+
   const cards: Array<{
     key: Stage1TabKey;
     code: string;
     title: string;
     desc: string;
+    modelTag: string;
     status: string;
   }> = [
     {
@@ -148,6 +179,7 @@ export function Stage1Stepper({
       code: 'A0',
       title: '文档解析',
       desc: `${detail.source_files.length} 份资料 · ${detail.total_pages} 页`,
+      modelTag: resolveModelTag('A0_parse_pdf', 'A0'),
       status: st.a0Status,
     },
     {
@@ -155,6 +187,7 @@ export function Stage1Stepper({
       code: 'A1',
       title: '全书结构',
       desc: detail.book_structure ? `已识别 ${st.totalChapters} 章` : '待识别目录结构',
+      modelTag: resolveModelTag('A1_book_structure', 'A1'),
       status: st.a1Status,
     },
     {
@@ -165,6 +198,7 @@ export function Stage1Stepper({
         st.totalChapters > 0
           ? `${st.doneChapters}/${st.totalChapters} 章 · ${st.totalKps} 项`
           : '待提取知识点',
+      modelTag: resolveModelTag(null, 'A2', a2Engines),
       status: st.a2Status,
     },
     {
@@ -176,6 +210,7 @@ export function Stage1Stepper({
         : st.a3Status === 'RUNNING'
           ? '规划大纲与依赖图中…'
           : '待规划课程',
+      modelTag: resolveModelTag('A3_curriculum_and_audit', 'A3'),
       status: st.a3Status,
     },
     {
@@ -185,6 +220,7 @@ export function Stage1Stepper({
       desc: detail.curriculum_audit
         ? `${detail.curriculum_audit.verdict} · ${(detail.curriculum_audit.issues || []).length} 条意见`
         : '待独立教学审计',
+      modelTag: resolveModelTag(null, 'A4'),
       status: st.a4Status,
     },
   ];
@@ -214,14 +250,22 @@ export function Stage1Stepper({
               <AlertTriangle size={16} color="#DC2626" style={{ flexShrink: 0 }} />
             )}
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 700 }}>
-                {st.isRunning
-                  ? isSubJob
-                    ? `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
-                    : `Stage 1 正在后台执行（${displayPct}% · 已耗时 ${elapsedSec}s）· 点击下方任意阶段卡片可随时查看对应产物`
-                  : isFailed
-                    ? '任务执行中断（已完成步骤已缓存，可直接断点续跑）'
-                    : '任务已手动取消（已完成步骤已缓存）'}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 13, fontWeight: 700 }}>
+                  {st.isRunning
+                    ? isSubJob
+                      ? `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
+                      : `Stage 1 正在后台执行（${displayPct}% · 已耗时 ${elapsedSec}s）· 点击下方任意阶段卡片可随时查看对应产物`
+                    : isFailed
+                      ? '任务执行中断（已完成步骤已缓存，可直接断点续跑）'
+                      : '任务已手动取消（已完成步骤已缓存）'}
+                </span>
+                {st.isRunning && liveOperatingModel && (
+                  <Badge tone="blue">
+                    🤖 当前 LLM：{liveOperatingModel}
+                    {liveJob.current_role ? ` (${liveJob.current_role})` : ''}
+                  </Badge>
+                )}
               </div>
               <div
                 className="mono card-sub"
@@ -306,6 +350,21 @@ export function Stage1Stepper({
               >
                 {c.desc}
               </div>
+              {c.modelTag && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: '#2563EB',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={c.modelTag}
+                >
+                  {c.modelTag}
+                </div>
+              )}
             </button>
           );
         })}

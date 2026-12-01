@@ -473,6 +473,11 @@ class OpenAICompatClient:
         scope = get_current_audit_scope()
         job = get_active_job()
         scope_key = getattr(job, "scope_key", "") if job is not None else ""
+        if job is not None and hasattr(job, "set_current_model"):
+            try:
+                job.set_current_model(model, role)
+            except Exception:
+                pass
         label_target = (scope.asset_id or scope.lesson_id or scope.step_id) if scope is not None else role
         label_target = label_target or role
         max_transient = max(0, int(self.config.transient_max_retries))
@@ -493,6 +498,11 @@ class OpenAICompatClient:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 pt, ct, tt, cached_t = _extract_usage_tokens(resp)
                 actual_model = str(getattr(resp, "model", "") or model)
+                if job is not None and hasattr(job, "set_current_model"):
+                    try:
+                        job.set_current_model(actual_model, role)
+                    except Exception:
+                        pass
                 append_llm_audit(
                     role=role,
                     base_url=base_url,

@@ -31,6 +31,14 @@ export interface QuotaWaitInfo {
   next_probe_at: string;
 }
 
+export interface StepModelBinding {
+  kind: 'llm' | 'local' | string;
+  role: string;
+  model: string;
+  base_url?: string;
+  concurrency?: string;
+}
+
 export interface StepFingerprint {
   engines: string[];
   roles?: string[];
@@ -118,6 +126,8 @@ export interface JobRecord {
   finished_at?: string | null;
   log_file?: string | null;
   quota_wait?: QuotaWaitInfo | null;
+  current_model?: string;
+  current_role?: string;
   active_ops?: InFlightOp[];
   logs: string[];
   result?: Record<string, unknown> | null;
@@ -162,7 +172,6 @@ export interface ProjectSummary {
   lessons: ProjectLessonSummary[];
   active_job?: JobRecord | null;
   latest_job?: JobRecord | null;
-  lesson_audit?: (AuditBucket & { by_step?: Record<string, AuditBucket> }) | null;
 }
 
 export interface CurriculumLesson {
@@ -288,6 +297,7 @@ export interface ChapterProgressItem {
 
 export interface ProjectDetail extends ProjectSummary {
   steps?: Record<string, StepRecordSummary>;
+  step_models?: Record<string, StepModelBinding>;
   unresolved_issues?: string[];
   book_structure?: BookStructureSummary | null;
   chapter_progress?: ChapterProgressItem[];
@@ -532,6 +542,7 @@ export interface LessonDetail {
   active_job?: JobRecord | null;
   latest_job?: JobRecord | null;
   lesson_audit?: (AuditBucket & { by_step?: Record<string, AuditBucket> }) | null;
+  step_models?: Record<string, StepModelBinding>;
 }
 
 export interface ThemePreset {

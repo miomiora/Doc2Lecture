@@ -319,6 +319,23 @@ export function StudioView({
 
   const primaryRunBtn = getPrimaryRunButtonConfig();
 
+  const sm = detail?.step_models;
+  const stepRecs = detail?.live_artifacts?.steps;
+  const fmtModel = (
+    stepKey: string,
+    cfgKey: string,
+    prefixFallback: 'llm' | 'local' = 'llm',
+  ): string | undefined => {
+    const fpEngines = stepRecs?.[stepKey]?.fingerprint?.engines || [];
+    if (fpEngines.length > 0) {
+      const hasLocalOnly = fpEngines.every((e) => e.startsWith('local:'));
+      return `${hasLocalOnly ? '⚙' : '🤖'} ${fpEngines.join(' + ')}`;
+    }
+    const cfg = sm?.[cfgKey];
+    if (!cfg) return undefined;
+    return `${cfg.kind === 'llm' || prefixFallback === 'llm' ? (cfg.kind === 'local' ? '⚙' : '🤖') : '⚙'} ${cfg.model}`;
+  };
+
   const steps: StageStepItem[] = [
     {
       key: 'stage2',
@@ -331,6 +348,7 @@ export function StudioView({
             ? '⏸ 待审核放行'
             : '已生成'
           : '未执行',
+      modelLabel: fmtModel('B2_script_and_audit', 'B2_write', 'llm'),
       status: s2EffectivelyDone
         ? 'done'
         : flags?.stage2_done
@@ -352,6 +370,7 @@ export function StudioView({
           : flags?.stage3a_done
             ? '⏸ 待试听确认'
             : '未执行',
+      modelLabel: fmtModel('C1_audio_pipeline', 'C1', 'local'),
       status: s3EffectivelyDone
         ? 'done'
         : flags?.stage3_done || flags?.stage3a_done
@@ -371,6 +390,7 @@ export function StudioView({
             ? '⏸ 待核对分镜'
             : '已规划'
           : '未执行',
+      modelLabel: fmtModel('C2_storyboard_and_timeline', 'C2', 'llm'),
       status: s3EffectivelyDone
         ? 'done'
         : flags?.stage3_done
@@ -384,6 +404,7 @@ export function StudioView({
       num: '4',
       title: 'Stage 4 · 渲染与成片',
       subtitle: flags?.stage4_done ? '✓ 已交付 MP4' : '未渲染',
+      modelLabel: fmtModel('D1_render_assets', 'D1', 'llm'),
       status: flags?.stage4_done ? 'done' : 'pending',
     },
   ];

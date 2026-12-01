@@ -27,7 +27,7 @@ from doc2lecture.compilers.pdf_parser import (
     slice_pdf_book,
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
-from doc2lecture.config import LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
+from doc2lecture.config import AppConfig, LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
 from doc2lecture.engine.batch_queue import BatchQueueState, check_min_disk_space_gb
 from doc2lecture.engine.gates import (
     GateError,
@@ -385,6 +385,54 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    def _build_resolved_step_models(cfg: AppConfig) -> dict[str, dict[str, Any]]:
+        def _llm_info(role: str) -> dict[str, Any]:
+            return {
+                "kind": "llm",
+                "role": role,
+                "model": cfg.llm.model_for_role(role),
+                "base_url": cfg.llm.resolve_base_url_for_role(role),
+            }
+
+        eff_llm_conc = max(1, min(cfg.pipeline.asset_concurrency, cfg.pipeline.stage4_llm_concurrency))
+        return {
+            "A0": {"kind": "local", "role": "parser", "model": "本地 PyMuPDF / 文本解析", "base_url": "local"},
+            "A1": _llm_info("book_analyst"),
+            "A2": {
+                **_llm_info("book_analyst"),
+                "concurrency": f"最多 {max(1, cfg.pipeline.chapter_concurrency)} 章并行",
+            },
+            "A3": _llm_info("curriculum_architect"),
+            "A4": _llm_info("curriculum_auditor"),
+            "B1": {"kind": "local", "role": "compiler", "model": "本地资料拼装引擎", "base_url": "local"},
+            "B2_write": _llm_info("script_writer"),
+            "B2_audit": _llm_info("script_auditor"),
+            "C1": {
+                "kind": "local",
+                "role": "audio",
+                "model": f"本地 Qwen3-TTS ({cfg.tts.voice_id}) + ASR/Aligner",
+                "base_url": "local",
+            },
+            "C2": _llm_info("storyboard_designer"),
+            "C3": {"kind": "local", "role": "compiler", "model": "本地时间轴与字幕编译器", "base_url": "local"},
+            "D1": {
+                **_llm_info("visual_coder"),
+                "concurrency": f"并行（LLM {eff_llm_conc}路 / Chrome渲染 {max(1, cfg.pipeline.asset_concurrency)}路 · Remotion 串行）",
+            },
+            "D1_vqa": _llm_info("visual_qa"),
+            "D2": {"kind": "local", "role": "ffmpeg", "model": f"本地 FFmpeg ({cfg.video.profile})", "base_url": "local"},
+            "D3": {
+                "kind": "llm" if cfg.pipeline.enable_vision_qa else "local",
+                "role": "visual_qa" if cfg.pipeline.enable_vision_qa else "ffprobe",
+                "model": (
+                    f"本地 FFprobe + {cfg.llm.model_for_role('visual_qa')}"
+                    if cfg.pipeline.enable_vision_qa
+                    else "本地 FFprobe 音画质检"
+                ),
+                "base_url": cfg.llm.resolve_base_url_for_role("visual_qa") if cfg.pipeline.enable_vision_qa else "local",
+            },
+        }
 
     def _project_dir(project_id: str) -> Path:
         if not _PROJECT_ID_RE.match(project_id):
@@ -969,9 +1017,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         latest = jobs.latest_job_for(f"project:{project_id}")
         bq = BatchQueueState.load(pdir)
         audit_summary = summarize_project_audit(pdir, recent_limit=20)
+        step_models = _build_resolved_step_models(load_app_config(project_dir=pdir))
         return {
             **summary,
             "steps": {k: v.model_dump() for k, v in st.steps.items()},
+            "step_models": step_models,
             "unresolved_issues": st.unresolved_issues,
             "book_structure": book_structure,
             "chapter_progress": chapter_progress,
@@ -2149,6 +2199,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             ),
             "latest_job": latest_lesson_job.to_dict() if latest_lesson_job else None,
             "lesson_audit": summarize_project_audit(pdir, recent_limit=1)["by_lesson"].get(lesson_id),
+            "step_models": _build_resolved_step_models(load_app_config(project_dir=pdir)),
         }
 
     @app.post("/api/projects/{project_id}/lessons/{lesson_id}/mode")

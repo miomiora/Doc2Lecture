@@ -77,7 +77,21 @@ export function LessonLiveProgressCard({
   const isS4 = curStage.includes('stage4');
 
   // Compute stage-specific sub-steps & real intermediate artifact progress
-  type SubStep = { code: string; title: string; detail: string; status: 'done' | 'running' | 'failed' | 'pending' };
+  type SubStep = {
+    code: string;
+    title: string;
+    detail: string;
+    engineTag?: string;
+    status: 'done' | 'running' | 'failed' | 'pending';
+  };
+  const sm = detail.step_models;
+  const tagOf = (cfgKey: string, fallback: string, includeConcurrency = false) => {
+    const info = sm?.[cfgKey];
+    if (!info) return fallback;
+    const icon = info.kind === 'local' ? '⚙' : '🤖';
+    const base = `${icon} ${info.model}${info.kind === 'llm' && info.role ? ` (${info.role})` : ''}`;
+    return includeConcurrency && info.concurrency ? `${base} · ${info.concurrency}` : base;
+  };
   const subSteps: SubStep[] = [];
   let computedPct = typeof liveJob.progress === 'number' ? liveJob.progress : 15;
 
@@ -91,6 +105,7 @@ export function LessonLiveProgressCard({
         code: '2-1',
         title: '教学资料包拼装',
         detail: b1Done ? 'lesson_spec + material_pack 已生成' : '正在抽取知识点与原书页…',
+        engineTag: tagOf('B1', '⚙ 本地资料拼装引擎'),
         status: b1Done ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
@@ -103,6 +118,7 @@ export function LessonLiveProgressCard({
             : b1Done
               ? '大模型撰写讲稿中…'
               : '等待资料包',
+        engineTag: tagOf('B2_write', '🤖 写稿 LLM'),
         status: b2Done || b2Drafts > 0 ? 'done' : b1Done && isRunning ? 'running' : 'pending',
       },
       {
@@ -113,6 +129,7 @@ export function LessonLiveProgressCard({
           : b2Drafts > 0
             ? '并行技术审核 & 教学评审中…'
             : '等待讲稿初稿',
+        engineTag: tagOf('B2_audit', '🤖 审稿 LLM'),
         status: s2?.has_audit ? 'done' : b2Drafts > 0 && isRunning ? 'running' : 'pending',
       },
     );
@@ -146,6 +163,7 @@ export function LessonLiveProgressCard({
           : rawCnt > 0
             ? `已生成 ${rawCnt} / ${totalP} 段 WAV`
             : '正在加载 Qwen3-TTS 批量合成语音…',
+        engineTag: tagOf('C1', '⚙ 本地 Qwen3-TTS'),
         status: hasAudio || (!c1Running && totalP > 0 && rawCnt >= totalP) ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
@@ -158,6 +176,7 @@ export function LessonLiveProgressCard({
             : alignCnt > 0
               ? `已对齐 ${alignCnt} / ${totalP} 段`
               : '等待逐段配音完成',
+        engineTag: '⚙ 本地 Qwen3-ASR + ForcedAligner',
         status: hasAudio
           ? 'done'
           : (c1Running && totalP > 0 && rawCnt >= totalP) || (alignCnt > 0 && isRunning)
@@ -172,12 +191,14 @@ export function LessonLiveProgressCard({
           : hasAudio
             ? `大模型正在规划 ${detail.lesson_status.storyboard_mode.toUpperCase()} 视觉分镜…`
             : '等待 Stage 3A 完成',
+        engineTag: tagOf('C2', '🤖 分镜设计 LLM'),
         status: hasSb ? 'done' : hasAudio && isRunning ? 'running' : 'pending',
       },
       {
         code: '3B-2',
         title: '时间轴 & 字幕编译',
         detail: hasTl ? 'timeline.json + lesson.srt 已编译' : hasSb ? '编译时间轴中…' : '等待分镜完成',
+        engineTag: tagOf('C3', '⚙ 本地时间轴与字幕编译器'),
         status: hasTl ? 'done' : hasSb && isRunning ? 'running' : 'pending',
       },
     );
@@ -221,6 +242,7 @@ export function LessonLiveProgressCard({
               ? `全部 ${totalA} 个镜头已渲染完成`
               : `已完成 ${doneA} / ${totalA} 镜${codingA > 0 ? ` · ${codingA} 镜渲染中` : ''}（含防穿模质检）`
             : '准备并发生成与渲染镜头资产…',
+        engineTag: tagOf('D1', '🤖 视觉代码 LLM', true),
         status: allAssetsDone ? 'done' : isRunning ? 'running' : 'pending',
       },
       {
@@ -231,6 +253,7 @@ export function LessonLiveProgressCard({
           : d2Running
             ? '正在烧录无底框自适应字幕并压制 1080p MP4…'
             : '等待 4-1 全部镜头渲染完成',
+        engineTag: tagOf('D2', '⚙ 本地 FFmpeg'),
         status: s4Mp4FreshDone ? 'done' : d2Running && isRunning ? 'running' : 'pending',
       },
       {
@@ -241,6 +264,7 @@ export function LessonLiveProgressCard({
           : d3Started
             ? '正在执行音画同步质检与关键帧抽帧…'
             : '等待 4-2 MP4 合成完成',
+        engineTag: tagOf('D3', '⚙ 本地 FFprobe 音画质检'),
         status: s4QaFreshDone ? 'done' : d3Started && isRunning ? 'running' : 'pending',
       },
     );
@@ -248,6 +272,13 @@ export function LessonLiveProgressCard({
 
   const activeOps = liveJob.active_ops || [];
   const quotaWait = liveJob.quota_wait || null;
+  const activeLlmOp = activeOps.find((o) => o.kind === 'llm' && o.model);
+  const runningSubStep = subSteps.find((s) => s.status === 'running');
+  const liveModelBadge = activeLlmOp?.model
+    ? `🤖 当前 LLM：${activeLlmOp.model}`
+    : liveJob.current_model && (isS2 || isS4 || (isS3 && runningSubStep?.code === '3B-1'))
+      ? `🤖 当前 LLM：${liveJob.current_model}${liveJob.current_role ? ` (${liveJob.current_role})` : ''}`
+      : runningSubStep?.engineTag || '';
 
   return (
     <Card
@@ -287,6 +318,11 @@ export function LessonLiveProgressCard({
                       ? `执行失败：${liveJob.title}`
                       : `已取消：${liveJob.title}`}
               </span>
+              {isRunning && liveModelBadge && (
+                <Badge tone={liveModelBadge.startsWith('🤖') ? 'blue' : 'gray'}>
+                  {liveModelBadge}
+                </Badge>
+              )}
               {isRunning && heartbeatAgeSec !== null && (
                 <Badge tone={heartbeatAgeSec < 30 ? 'green' : 'amber'}>
                   <Activity size={11} /> 后端存活 · 心跳 {heartbeatAgeSec}s 前
@@ -392,6 +428,19 @@ export function LessonLiveProgressCard({
                 <StepBadge status={st.status} />
               </div>
               <div className="card-sub">{st.detail}</div>
+              {st.engineTag && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    color: st.engineTag.startsWith('🤖') ? '#2563EB' : '#64748B',
+                    marginTop: 5,
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {st.engineTag}
+                </div>
+              )}
             </div>
           ))}
         </div>

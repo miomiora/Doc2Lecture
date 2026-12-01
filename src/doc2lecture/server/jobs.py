@@ -50,8 +50,15 @@ class JobRecord:
     finished_at: str | None = None
     log_file: str | None = None
     quota_wait: dict[str, Any] | None = None
+    current_model: str = ""
+    current_role: str = ""
 
     def touch_heartbeat(self) -> None:
+        self.heartbeat_at = utc_now_iso()
+
+    def set_current_model(self, model: str, role: str = "") -> None:
+        self.current_model = model
+        self.current_role = role
         self.heartbeat_at = utc_now_iso()
 
     def set_quota_wait(self, info: dict[str, Any] | None) -> None:
@@ -113,6 +120,8 @@ class JobRecord:
             "finished_at": self.finished_at,
             "log_file": self.log_file,
             "quota_wait": self.quota_wait,
+            "current_model": self.current_model,
+            "current_role": self.current_role,
             "active_ops": active_ops,
         }
 
