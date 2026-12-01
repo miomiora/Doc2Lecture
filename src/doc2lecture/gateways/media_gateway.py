@@ -14,11 +14,18 @@ import asyncio
 import json
 import os
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
 from audio_processing.app import run_local_audio_pipeline
 from doc2lecture.config import MediaServicesConfig, get_repo_root
+from doc2lecture.engine.observability import (
+    get_active_job,
+    get_current_audit_scope,
+    record_incident,
+    runtime_heartbeat,
+)
 from doc2lecture.schemas.stage2 import ScriptParagraph
 from doc2lecture.schemas.stage3 import (
     AudioManifest,
@@ -156,16 +163,25 @@ class LocalMediaRuntime:
     ) -> tuple[AudioManifest, TranscriptVerifyReport, dict[str, ParagraphAlignment]]:
         archive_dir.mkdir(parents=True, exist_ok=True)
         script_items = [(p.paragraph_id, p.narration) for p in paragraphs]
+        job = get_active_job()
+        scope_key = getattr(job, "scope_key", "") if job is not None else ""
 
-        raw_manifest, raw_verify, raw_alignments = await run_local_audio_pipeline(
-            lesson_id=lesson_id,
-            script_items=script_items,
-            work_dir=archive_dir,
-            voice_id=voice_id,
-            gap_ms=gap_ms,
-            reuse_raw=reuse_raw,
-            unload_after=True,
-        )
+        with runtime_heartbeat.track_inflight(
+            f"audio-{uuid.uuid4().hex[:8]}",
+            "audio",
+            f"TTS/ASR · {lesson_id} ({len(paragraphs)}段)",
+            scope_key=scope_key,
+            model="local:qwen3-tts+asr",
+        ):
+            raw_manifest, raw_verify, raw_alignments = await run_local_audio_pipeline(
+                lesson_id=lesson_id,
+                script_items=script_items,
+                work_dir=archive_dir,
+                voice_id=voice_id,
+                gap_ms=gap_ms,
+                reuse_raw=reuse_raw,
+                unload_after=True,
+            )
 
         norm_paras = [
             AudioParagraphItem(
@@ -225,6 +241,22 @@ class LocalMediaRuntime:
         (archive_dir / "transcript_verify.json").write_text(verify_report.model_dump_json(indent=2), encoding="utf-8")
         return audio_manifest, verify_report, alignments
 
+    @staticmethod
+    def _is_browser_crash_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "target page, context or browser has been closed",
+                "browser has been closed",
+                "connection closed",
+                "crash",
+                "epipe",
+                "protocol error",
+                "browser disconnected",
+            )
+        )
+
     # -------------------------------------------------------------------------
     # 2. Local Visual Rendering (In-process Playwright Chrome + DOM Layout Audit)
     # -------------------------------------------------------------------------
@@ -239,12 +271,39 @@ class LocalMediaRuntime:
         svg_file = project_assets_dir / f"{asset_id}.svg"
         svg_file.write_text(svg_code, encoding="utf-8")
         out_png = project_assets_dir / f"{asset_id}.png"
+        job = get_active_job()
+        scope_key = getattr(job, "scope_key", "") if job is not None else ""
 
-        await render_svg_to_png(
-            svg_path=svg_file,
-            output_path=out_png,
-            check_layout=True,
-        )
+        for attempt in range(2):
+            try:
+                with runtime_heartbeat.track_inflight(
+                    f"svg-{uuid.uuid4().hex[:8]}",
+                    "render",
+                    f"Chrome SVG · {asset_id}",
+                    scope_key=scope_key,
+                    model="local:playwright",
+                ):
+                    await render_svg_to_png(
+                        svg_path=svg_file,
+                        output_path=out_png,
+                        check_layout=True,
+                    )
+                break
+            except Exception as exc:
+                if attempt == 0 and self._is_browser_crash_error(exc):
+                    scope = get_current_audit_scope()
+                    record_incident(
+                        "browser_recovery",
+                        f"Playwright 渲染 {asset_id} 时发生浏览器断开/崩溃，自动重建浏览器池并重试：{exc}",
+                        severity="warning",
+                        project_id=scope.project_id if scope else "",
+                        lesson_id=lesson_id,
+                        step_id="D1_render_assets",
+                    )
+                    await shutdown_browser_pool()
+                    continue
+                raise
+
         if not out_png.exists():
             raise RuntimeError(f"Visual renderer completed but PNG missing at {out_png}")
         return out_png, f"assets/{asset_id}.png"
@@ -274,15 +333,45 @@ class LocalMediaRuntime:
             shutil.rmtree(frames_dir, ignore_errors=True)
         frames_dir.mkdir(parents=True, exist_ok=True)
 
-        data = await render_html_to_frames(
-            html_path=html_file,
-            output_dir=frames_dir,
-            duration_ms=duration_ms,
-            fps=fps,
-            width=width,
-            height=height,
-            check_layout=True,
-        )
+        job = get_active_job()
+        scope_key = getattr(job, "scope_key", "") if job is not None else ""
+        data: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                with runtime_heartbeat.track_inflight(
+                    f"html-{uuid.uuid4().hex[:8]}",
+                    "render",
+                    f"Chrome 帧序列 · {asset_id}",
+                    scope_key=scope_key,
+                    model="local:playwright",
+                ):
+                    data = await render_html_to_frames(
+                        html_path=html_file,
+                        output_dir=frames_dir,
+                        duration_ms=duration_ms,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        check_layout=True,
+                    )
+                break
+            except Exception as exc:
+                if attempt == 0 and self._is_browser_crash_error(exc):
+                    scope = get_current_audit_scope()
+                    record_incident(
+                        "browser_recovery",
+                        f"Playwright 渲染 {asset_id} 帧序列时发生浏览器断开/崩溃，自动重建浏览器池并重试：{exc}",
+                        severity="warning",
+                        project_id=scope.project_id if scope else "",
+                        lesson_id=lesson_id,
+                        step_id="D1_render_assets",
+                    )
+                    await shutdown_browser_pool()
+                    if frames_dir.exists():
+                        shutil.rmtree(frames_dir, ignore_errors=True)
+                    frames_dir.mkdir(parents=True, exist_ok=True)
+                    continue
+                raise
 
         frame_count = int(data.get("frame_count", 0))
         first_frame = frames_dir / "frame_00001.png"
@@ -359,73 +448,82 @@ class LocalMediaRuntime:
         proj_dir = projects_root / f"{lesson_id}_{scene_id}"
         proj_dir.parent.mkdir(parents=True, exist_ok=True)
 
+        job = get_active_job()
+        scope_key = getattr(job, "scope_key", "") if job is not None else ""
         async with self._motion_lock:
-            create_args = [
-                "create",
-                "--dir",
-                str(proj_dir),
-                "--spec",
-                f"{width}x{height}@{fps}",
-                "--duration",
-                str(duration_seconds),
-                "--segments",
-                "1",
-                "--prompt",
-                prompt,
-                "--force",
-                "--json",
-            ]
-            if style:
-                create_args.extend(["--style", style])
-            code, out, err = await self._run_wb_cli(create_args, timeout_s=120.0)
-            if code != 0:
-                raise RuntimeError(f"wb create failed (exit={code}): {(err or out)[-600:]}")
-
-            target_rel = "scene-0.tsx"
-            tl_path = proj_dir / "timeline.json"
-            if tl_path.exists():
-                tl_info = json.loads(tl_path.read_text(encoding="utf-8"))
-                shots = tl_info.get("shots") or []
-                if shots and isinstance(shots[0], dict) and shots[0].get("file"):
-                    target_rel = str(shots[0]["file"])
-            target_tsx = proj_dir / target_rel
-            target_tsx.parent.mkdir(parents=True, exist_ok=True)
-            target_tsx.write_text(tsx_code, encoding="utf-8")
-
-            r_code, r_out, r_err = await self._run_wb_cli(
-                ["render", "--dir", str(proj_dir), "--wait", "--json"],
-                timeout_s=600.0,
-            )
-            if r_code != 0:
-                raise RuntimeError(f"wb render failed (exit={r_code}): {(r_err or r_out)[-800:]}")
-            r_parsed = _try_parse_json(r_out) or {}
-
-            q_code, q_out, q_err = await self._run_wb_cli(
-                ["qa", "--dir", str(proj_dir), "--json"],
-                timeout_s=300.0,
-            )
-            q_parsed = _try_parse_json(q_out)
-            if q_code != 0 and not q_parsed:
-                raise RuntimeError(f"wb qa failed (exit={q_code}): {(q_err or q_out)[-600:]}")
-            verdict = str((q_parsed or {}).get("verdict") or (q_parsed or {}).get("status") or ("pass" if q_code == 0 else "fail")).lower()
-            if verdict == "fail":
-                checks = (q_parsed or {}).get("checks") or []
-                failed_checks = [
-                    f"{c.get('id')}: {c.get('message')}"
-                    for c in checks
-                    if str(c.get("level", "")).lower() == "fail"
+            with runtime_heartbeat.track_inflight(
+                f"remotion-{uuid.uuid4().hex[:8]}",
+                "render",
+                f"Remotion 动效 · {scene_id}",
+                scope_key=scope_key,
+                model="local:remotion",
+            ):
+                create_args = [
+                    "create",
+                    "--dir",
+                    str(proj_dir),
+                    "--spec",
+                    f"{width}x{height}@{fps}",
+                    "--duration",
+                    str(duration_seconds),
+                    "--segments",
+                    "1",
+                    "--prompt",
+                    prompt,
+                    "--force",
+                    "--json",
                 ]
-                detail = "; ".join(failed_checks) if failed_checks else str(q_parsed)[:600]
-                raise RuntimeError(f"Remotion motion QA failed: {detail}")
+                if style:
+                    create_args.extend(["--style", style])
+                code, out, err = await self._run_wb_cli(create_args, timeout_s=120.0)
+                if code != 0:
+                    raise RuntimeError(f"wb create failed (exit={code}): {(err or out)[-600:]}")
 
-            video_out = Path(r_parsed.get("output") or r_parsed.get("video") or (proj_dir / ".out" / "film.mp4"))
-            if not video_out.exists():
-                raise RuntimeError(f"Remotion render succeeded but film.mp4 missing at {video_out}")
+                target_rel = "scene-0.tsx"
+                tl_path = proj_dir / "timeline.json"
+                if tl_path.exists():
+                    tl_info = json.loads(tl_path.read_text(encoding="utf-8"))
+                    shots = tl_info.get("shots") or []
+                    if shots and isinstance(shots[0], dict) and shots[0].get("file"):
+                        target_rel = str(shots[0]["file"])
+                target_tsx = proj_dir / target_rel
+                target_tsx.parent.mkdir(parents=True, exist_ok=True)
+                target_tsx.write_text(tsx_code, encoding="utf-8")
 
-            project_assets_dir.mkdir(parents=True, exist_ok=True)
-            archived_mp4 = project_assets_dir / f"{scene_id}.mp4"
-            shutil.copy2(video_out, archived_mp4)
-            return archived_mp4, f"assets/{scene_id}.mp4", duration_seconds * 1000
+                r_code, r_out, r_err = await self._run_wb_cli(
+                    ["render", "--dir", str(proj_dir), "--wait", "--json"],
+                    timeout_s=600.0,
+                )
+                if r_code != 0:
+                    raise RuntimeError(f"wb render failed (exit={r_code}): {(r_err or r_out)[-800:]}")
+                r_parsed = _try_parse_json(r_out) or {}
+
+                q_code, q_out, q_err = await self._run_wb_cli(
+                    ["qa", "--dir", str(proj_dir), "--json"],
+                    timeout_s=300.0,
+                )
+                q_parsed = _try_parse_json(q_out)
+                if q_code != 0 and not q_parsed:
+                    raise RuntimeError(f"wb qa failed (exit={q_code}): {(q_err or q_out)[-600:]}")
+                verdict = str((q_parsed or {}).get("verdict") or (q_parsed or {}).get("status") or ("pass" if q_code == 0 else "fail")).lower()
+                if verdict == "fail":
+                    checks = (q_parsed or {}).get("checks") or []
+                    failed_checks = [
+                        f"{c.get('id')}: {c.get('message')}"
+                        for c in checks
+                        if str(c.get("level", "")).lower() == "fail"
+                    ]
+                    detail = "; ".join(failed_checks) if failed_checks else str(q_parsed)[:600]
+                    raise RuntimeError(f"Remotion motion QA failed: {detail}")
+
+                video_out = Path(r_parsed.get("output") or r_parsed.get("video") or (proj_dir / ".out" / "film.mp4"))
+                if not video_out.exists():
+                    raise RuntimeError(f"Remotion render succeeded but film.mp4 missing at {video_out}")
+
+                project_assets_dir.mkdir(parents=True, exist_ok=True)
+                archived_mp4 = project_assets_dir / f"{scene_id}.mp4"
+                shutil.copy2(video_out, archived_mp4)
+                return archived_mp4, f"assets/{scene_id}.mp4", duration_seconds * 1000
 
     # -------------------------------------------------------------------------
     # 4. Local Video Composition (Direct in-process FFmpeg)
@@ -457,15 +555,24 @@ class LocalMediaRuntime:
 
         tl_doc = TimelineDoc.model_validate(tl_payload)
         delivered_mp4 = delivery_dir / "lesson.mp4"
+        job = get_active_job()
+        scope_key = getattr(job, "scope_key", "") if job is not None else ""
 
-        report = await asyncio.to_thread(
-            compose_video_sync,
-            s4_dir,
-            tl_doc,
-            delivered_mp4,
-            timeline.profile,
-            delivery_dir / "_work",
-        )
+        with runtime_heartbeat.track_inflight(
+            f"compose-{uuid.uuid4().hex[:8]}",
+            "compose",
+            f"FFmpeg 合成 · {lesson_id}",
+            scope_key=scope_key,
+            model="local:ffmpeg",
+        ):
+            report = await asyncio.to_thread(
+                compose_video_sync,
+                s4_dir,
+                tl_doc,
+                delivered_mp4,
+                timeline.profile,
+                delivery_dir / "_work",
+            )
         return delivered_mp4, report
 
     # -------------------------------------------------------------------------

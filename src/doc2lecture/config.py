@@ -140,6 +140,10 @@ class LLMConfig(BaseModel):
     max_tokens: int = 8192
     timeout_seconds: float = 240.0
     max_retries: int = 2
+    transient_max_retries: int = 4
+    quota_cooldown_initial_seconds: float = 60.0
+    quota_cooldown_max_seconds: float = 900.0
+    quota_max_wait_seconds: float = 28800.0
     structured_mode: Literal["auto", "json_object", "prompt_only"] = "auto"
 
     @staticmethod
@@ -205,6 +209,7 @@ class LLMConfig(BaseModel):
 class PipelineConfig(BaseModel):
     chapter_concurrency: int = 3
     asset_concurrency: int = 6
+    stage4_llm_concurrency: int = 3
     max_stage1_repair_rounds: int = 3
     max_stage2_repair_rounds: int = 3
     max_stage4_asset_repair_rounds: int = 2

@@ -17,6 +17,7 @@ from doc2lecture.engine.gates import (
     validate_remotion_tsx_code,
     validate_svg_code,
 )
+from doc2lecture.engine.observability import audit_context, local_engine_fingerprint
 from doc2lecture.engine.state import (
     LessonStatus,
     TaskStatus,
@@ -25,7 +26,7 @@ from doc2lecture.engine.state import (
     mark_step_running,
     sha256_file,
 )
-from doc2lecture.gateways.llm_client import LLMGatewayProtocol
+from doc2lecture.gateways.llm_client import FatalLLMAuthError, LLMGatewayProtocol
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
 from doc2lecture.prompts import (
     HTML_ANIM_CODER_SYSTEM,
@@ -184,12 +185,37 @@ async def _produce_single_asset(
     media: MediaServiceGateway,
     force: bool = False,
     enable_vision_qa: bool = False,
+    llm_sem: asyncio.Semaphore | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> ProducedAsset:
     """Isolated single-asset context: generate code -> static safety gate -> 8023/8024 render -> Vision QA -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
     related_kps = [kp_lookup[kid] for kid in asset.knowledge_ids if kid in kp_lookup]
     narration_block = f"对应镜头口播原文：\n{scene.narration}\n" if scene else ""
     cues_block = f"口播关键时间锚点（相对本镜头起点秒数）：\n{timing_cues}\n" if timing_cues else ""
+
+    def _say(msg: str) -> None:
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    async def _call_code_llm(system_prompt: str, user_prompt: str, expected_tag: str) -> str:
+        if llm_sem is not None:
+            async with llm_sem:
+                return await llm.complete_code(
+                    role="visual_coder",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    expected_tag=expected_tag,
+                )
+        return await llm.complete_code(
+            role="visual_coder",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            expected_tag=expected_tag,
+        )
 
     # -------------------------------------------------------------------------
     # Branch A: Static SVG -> 8023 /render/svg -> PNG
@@ -233,18 +259,22 @@ async def _produce_single_asset(
             if error_feedback:
                 prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
 
-            svg_code = await llm.complete_code(
-                role="visual_coder",
-                system_prompt=SVG_VISUAL_CODER_SYSTEM,
-                user_prompt=prompt,
-                expected_tag="svg",
-            )
+            _say(f"[D1] {asset.asset_id} (svg): 调用视觉大模型生成代码中（第 {attempt + 1} 次）...")
+            try:
+                svg_code = await _call_code_llm(SVG_VISUAL_CODER_SYSTEM, prompt, "svg")
+            except (asyncio.CancelledError, FatalLLMAuthError):
+                raise
+            except Exception as exc:
+                error_feedback = f"视觉大模型生成 SVG 异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                continue
             static_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
             if static_errs:
                 error_feedback = "静态 SVG 校验未通过：\n- " + "\n- ".join(static_errs)
                 continue
 
             svg_file.write_text(svg_code, encoding="utf-8")
+            _say(f"[D1] {asset.asset_id} (svg): 代码就绪，正在 Chrome 渲染与排版质检...")
             try:
                 rendered_png, timeline_rel = await media.render_svg(
                     lesson_id=lesson_id,
@@ -331,18 +361,22 @@ async def _produce_single_asset(
             if error_feedback:
                 prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
 
-            html_code = await llm.complete_code(
-                role="visual_coder",
-                system_prompt=HTML_ANIM_CODER_SYSTEM,
-                user_prompt=prompt,
-                expected_tag="html",
-            )
+            _say(f"[D1] {asset.asset_id} (html_anim): 调用视觉大模型生成动效代码中（第 {attempt + 1} 次）...")
+            try:
+                html_code = await _call_code_llm(HTML_ANIM_CODER_SYSTEM, prompt, "html")
+            except (asyncio.CancelledError, FatalLLMAuthError):
+                raise
+            except Exception as exc:
+                error_feedback = f"视觉大模型生成 HTML 动效异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                continue
             static_errs = validate_html_anim_code(html_code)
             if static_errs:
                 error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
                 continue
 
             html_file.write_text(html_code, encoding="utf-8")
+            _say(f"[D1] {asset.asset_id} (html_anim): 代码就绪，正在 Chrome 渲染 {dur_s:.1f}s 帧序列...")
             try:
                 frames_dir, frame_pattern = await media.render_html_frames(
                     lesson_id=lesson_id,
@@ -431,18 +465,22 @@ async def _produce_single_asset(
             if error_feedback:
                 prompt += f"\n\n【上一次 Remotion 编译/渲染/质检报错（必须修复）】\n{error_feedback}"
 
-            tsx_code = await llm.complete_code(
-                role="visual_coder",
-                system_prompt=REMOTION_TSX_CODER_SYSTEM,
-                user_prompt=prompt,
-                expected_tag="tsx",
-            )
+            _say(f"[D1] {asset.asset_id} (remotion): 调用视觉大模型生成 TSX 代码中（第 {attempt + 1} 次）...")
+            try:
+                tsx_code = await _call_code_llm(REMOTION_TSX_CODER_SYSTEM, prompt, "tsx")
+            except (asyncio.CancelledError, FatalLLMAuthError):
+                raise
+            except Exception as exc:
+                error_feedback = f"视觉大模型生成 Remotion TSX 异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                continue
             static_errs = validate_remotion_tsx_code(tsx_code)
             if static_errs:
                 error_feedback = "静态 Remotion TSX 校验未通过：\n- " + "\n- ".join(static_errs)
                 continue
 
             tsx_file.write_text(tsx_code, encoding="utf-8")
+            _say(f"[D1] {asset.asset_id} (remotion): TSX 就绪，正在 Remotion 编译渲染 {duration_seconds}s 视频...")
             try:
                 archived_mp4, video_rel, actual_dur_ms = await media.render_remotion_motion(
                     lesson_id=lesson_id,
@@ -554,53 +592,72 @@ async def run_stage4_production(
 
     scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
     sem = asyncio.Semaphore(max(1, config.pipeline.asset_concurrency))
+    llm_conc = max(1, min(config.pipeline.asset_concurrency, config.pipeline.stage4_llm_concurrency))
+    llm_sem = asyncio.Semaphore(llm_conc)
     total_assets = max(1, len(asset_manifest.assets))
     done_assets = 0
-    _emit(f"[D1] 开始并发渲染 {len(asset_manifest.assets)} 项视觉资产（并发数 {max(1, config.pipeline.asset_concurrency)}）...", 8)
-
-    async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
-        nonlocal done_assets
-        sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
-        cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
-        async with sem:
-            _emit(f"[D1] 正在生成并渲染 {a.asset_id} ({a.asset_type}) · {a.title[:28]}...")
-            res = await _produce_single_asset(
-                lesson_id=lesson_id,
-                asset=a,
-                scene=sc,
-                timing_cues=cues,
-                kp_lookup=kp_lookup,
-                style_guide=style_guide,
-                project_assets_dir=assets_dir,
-                max_repair_rounds=config.pipeline.max_stage4_asset_repair_rounds,
-                fps=config.video.fps,
-                llm=llm,
-                media=media,
-                force=force,
-                enable_vision_qa=config.pipeline.enable_vision_qa,
-            )
-            done_assets += 1
-            pct = 10 + int((done_assets / total_assets) * 66)
-            _emit(
-                f"[D1] ({done_assets}/{total_assets}) {a.asset_id} ({a.asset_type}) -> {res.render_status}",
-                pct,
-            )
-            return res
-
-    produced_list: list[ProducedAsset] = list(
-        await asyncio.gather(*[_bounded_produce(a) for a in asset_manifest.assets])
+    _emit(
+        f"[D1] 开始并发渲染 {len(asset_manifest.assets)} 项视觉资产（总并发 {max(1, config.pipeline.asset_concurrency)}，LLM 并发上限 {llm_conc}）...",
+        8,
     )
+
+    with audit_context(
+        project_dir=project_dir,
+        stage="stage4",
+        step_id="D1_render_assets",
+        lesson_id=lesson_id,
+    ) as d1_audit:
+
+        async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
+            nonlocal done_assets
+            sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
+            cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
+            async with sem:
+                with audit_context(asset_id=a.asset_id):
+                    _emit(f"[D1] 正在生成并渲染 {a.asset_id} ({a.asset_type}) · {a.title[:28]}...")
+                    res = await _produce_single_asset(
+                        lesson_id=lesson_id,
+                        asset=a,
+                        scene=sc,
+                        timing_cues=cues,
+                        kp_lookup=kp_lookup,
+                        style_guide=style_guide,
+                        project_assets_dir=assets_dir,
+                        max_repair_rounds=config.pipeline.max_stage4_asset_repair_rounds,
+                        fps=config.video.fps,
+                        llm=llm,
+                        media=media,
+                        force=force,
+                        enable_vision_qa=config.pipeline.enable_vision_qa,
+                        llm_sem=llm_sem,
+                        on_status=lambda m: _emit(m),
+                    )
+                    done_assets += 1
+                    pct = 10 + int((done_assets / total_assets) * 66)
+                    _emit(
+                        f"[D1] ({done_assets}/{total_assets}) {a.asset_id} ({a.asset_type}) -> {res.render_status}",
+                        pct,
+                    )
+                    return res
+
+        produced_list: list[ProducedAsset] = list(
+            await asyncio.gather(*[_bounded_produce(a) for a in asset_manifest.assets])
+        )
+        d1_fp = d1_audit.to_fingerprint(note=f"assets={len(produced_list)} | llm_concurrency={llm_conc}")
+        if not d1_fp.engines:
+            d1_fp = local_engine_fingerprint("local:playwright+remotion", note=f"assets={len(produced_list)} (cached)")
+
     prod_manifest = ProductionAssetsManifest(lesson_id=lesson_id, assets=produced_list)
     prod_assets_path.write_text(prod_manifest.model_dump_json(indent=2), encoding="utf-8")
 
     failed_assets = [a for a in produced_list if a.render_status != "SUCCESS"]
     if failed_assets:
         errs = [f"{a.asset_id}: {a.error_message}" for a in failed_assets]
-        mark_step_finished(d1_rec, TaskStatus.FAILED, [prod_assets_path], error_message="; ".join(errs))
+        mark_step_finished(d1_rec, TaskStatus.FAILED, [prod_assets_path], error_message="; ".join(errs), fingerprint=d1_fp)
         l_status.save(lesson_dir)
         raise GateError("D1_render_assets", errs)
 
-    mark_step_finished(d1_rec, TaskStatus.SUCCESS, [prod_assets_path])
+    mark_step_finished(d1_rec, TaskStatus.SUCCESS, [prod_assets_path], fingerprint=d1_fp)
     l_status.save(lesson_dir)
 
     # -------------------------------------------------------------------------
@@ -660,19 +717,28 @@ async def run_stage4_production(
 
     # Optional Multimodal Vision QA on extracted frames
     vision_warnings: list[str] = []
-    if config.pipeline.enable_vision_qa and frames_manifest.frames:
-        img_paths = [Path(f.frame_path) for f in frames_manifest.frames if f.frame_path and Path(f.frame_path).exists()]
-        if img_paths:
-            v_audit = await llm.complete_vision_structured(
-                role="visual_qa",
-                system_prompt=VISION_QA_SYSTEM,
-                user_prompt=f"请审查课程 {lesson_id} 的抽帧截图与分镜描述：\n{storyboard.to_markdown()[:4000]}",
-                image_paths=img_paths[:8],
-                response_model=AuditReport,
-            )
-            (delivery_dir / "vision_audit_report.json").write_text(v_audit.model_dump_json(indent=2), encoding="utf-8")
-            if not v_audit.is_passed:
-                vision_warnings = [f"{i.issue_id}: {i.description}" for i in v_audit.blocking_issues]
+    with audit_context(
+        project_dir=project_dir,
+        stage="stage4",
+        step_id="D2_compose_and_qa",
+        lesson_id=lesson_id,
+    ) as d2_audit:
+        if config.pipeline.enable_vision_qa and frames_manifest.frames:
+            img_paths = [Path(f.frame_path) for f in frames_manifest.frames if f.frame_path and Path(f.frame_path).exists()]
+            if img_paths:
+                v_audit = await llm.complete_vision_structured(
+                    role="visual_qa",
+                    system_prompt=VISION_QA_SYSTEM,
+                    user_prompt=f"请审查课程 {lesson_id} 的抽帧截图与分镜描述：\n{storyboard.to_markdown()[:4000]}",
+                    image_paths=img_paths[:8],
+                    response_model=AuditReport,
+                )
+                (delivery_dir / "vision_audit_report.json").write_text(v_audit.model_dump_json(indent=2), encoding="utf-8")
+                if not v_audit.is_passed:
+                    vision_warnings = [f"{i.issue_id}: {i.description}" for i in v_audit.blocking_issues]
+        d2_fp = d2_audit.to_fingerprint(note=f"profile={config.video.profile} | qa={qa_report.overall_status}")
+        if "local:ffmpeg+ffprobe" not in d2_fp.engines:
+            d2_fp.engines.insert(0, "local:ffmpeg+ffprobe")
 
     all_warnings = list(qa_report.warning_assessment) + vision_warnings
     final_manifest = ProductionManifest(
@@ -715,6 +781,7 @@ async def run_stage4_production(
         d2_rec,
         TaskStatus.SUCCESS,
         [delivered_mp4, delivery_dir / "lesson.srt", manifest_out, report_out],
+        fingerprint=d2_fp,
     )
     l_status.current_stage = "delivered"
     l_status.unresolved_issues = []
