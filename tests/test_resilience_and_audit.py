@@ -221,3 +221,106 @@ async def test_stage4_single_asset_isolates_llm_timeout_and_recovers(tmp_path: P
     assert produced.render_status == "SUCCESS"
     assert llm.calls == 2
     assert produced.repair_attempts == 1
+
+
+def test_batch_queue_persistence_and_crash_circuit_breaker(tmp_path: Path) -> None:
+    from doc2lecture.engine.batch_queue import BatchQueueState
+
+    bq = BatchQueueState(project_id="demo", lesson_ids=["L001", "L002", "L003"])
+    bq.mark_lesson_started("L001")
+    bq.mark_lesson_completed("L001")
+    bq.mark_lesson_started("L002")
+    bq.save(tmp_path)
+
+    loaded = BatchQueueState.load(tmp_path)
+    assert loaded is not None
+    assert loaded.remaining_lessons() == ["L002", "L003"]
+
+    # Simulate 3 crashes on L002 -> 3rd crash should isolate L002 and continue to L003!
+    ok1, _ = loaded.register_crash_recovery(max_crashes_same_lesson=3)
+    assert ok1 is True and "L002" in loaded.remaining_lessons()
+    ok2, _ = loaded.register_crash_recovery(max_crashes_same_lesson=3)
+    assert ok2 is True and "L002" in loaded.remaining_lessons()
+    ok3, note3 = loaded.register_crash_recovery(max_crashes_same_lesson=3)
+    assert ok3 is True
+    assert "L002" in loaded.failed_lessons
+    assert loaded.remaining_lessons() == ["L003"]
+    assert "L002" in note3
+
+
+def test_watchdog_heartbeat_health_respects_waiting_quota() -> None:
+    from datetime import UTC, datetime, timedelta
+    from doc2lecture.engine.watchdog import evaluate_heartbeat_health
+
+    now = datetime.now(UTC)
+    now_ts = now.timestamp()
+    fresh_hb = (now - timedelta(seconds=10)).isoformat(timespec="seconds")
+    stale_hb = (now - timedelta(seconds=700)).isoformat(timespec="seconds")
+    old_prog = (now - timedelta(seconds=2000)).isoformat(timespec="seconds")
+
+    # 1. WAITING_QUOTA with old last_progress_at but fresh heartbeat -> HEALTHY (never false-kill!)
+    ok, cat, _ = evaluate_heartbeat_health(
+        {
+            "updated_at": fresh_hb,
+            "last_progress_at": old_prog,
+            "active_jobs": [{"job_id": "J1", "status": "WAITING_QUOTA"}],
+            "quota_wait": {"attempt": 4},
+        },
+        now_ts=now_ts,
+        process_uptime_seconds=300,
+    )
+    assert ok is True and cat == "ok"
+
+    # 2. Active RUNNING job with stale event loop heartbeat -> UNHEALTHY
+    ok, cat, _ = evaluate_heartbeat_health(
+        {
+            "updated_at": stale_hb,
+            "last_progress_at": fresh_hb,
+            "active_jobs": [{"job_id": "J1", "status": "RUNNING"}],
+        },
+        now_ts=now_ts,
+        process_uptime_seconds=900,
+    )
+    assert ok is False and cat == "heartbeat_stall"
+
+    # 3. Active RUNNING job with fresh heartbeat but zero progress for >1800s -> UNHEALTHY
+    ok, cat, _ = evaluate_heartbeat_health(
+        {
+            "updated_at": fresh_hb,
+            "last_progress_at": old_prog,
+            "active_jobs": [{"job_id": "J1", "status": "RUNNING"}],
+        },
+        now_ts=now_ts,
+        process_uptime_seconds=2500,
+    )
+    assert ok is False and cat == "progress_stall"
+
+
+def test_web_api_health_logs_audit_and_batch_queue_endpoints(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from doc2lecture.engine.state import ProjectStatus
+    from doc2lecture.server.app import create_web_app
+
+    pdir = tmp_path / "proj_audit"
+    pdir.mkdir(parents=True)
+    ProjectStatus(project_id="proj_audit").save(pdir)
+
+    app = create_web_app(projects_root=tmp_path)
+    with TestClient(app) as client:
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+        assert "heartbeat" in r_health.json()
+
+        r_logs = client.get("/api/logs/recent")
+        assert r_logs.status_code == 200
+        assert "server_log_path" in r_logs.json()
+
+        r_audit = client.get("/api/projects/proj_audit/audit")
+        assert r_audit.status_code == 200
+        assert r_audit.json()["totals"]["calls"] == 0
+
+        r_bq = client.get("/api/projects/proj_audit/batch-queue")
+        assert r_bq.status_code == 200
+        assert r_bq.json()["batch_queue"] is None
+

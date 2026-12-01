@@ -28,6 +28,7 @@ from doc2lecture.compilers.pdf_parser import (
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
 from doc2lecture.config import LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
+from doc2lecture.engine.batch_queue import BatchQueueState, check_min_disk_space_gb
 from doc2lecture.engine.gates import (
     GateError,
     compute_and_validate_curriculum,
@@ -37,6 +38,15 @@ from doc2lecture.engine.gates import (
     validate_storyboard_and_assets,
     validate_svg_code,
 )
+from doc2lecture.engine.observability import (
+    audit_context,
+    configure_runtime_logging,
+    get_logs_dir,
+    read_recent_incidents,
+    record_incident,
+    summarize_project_audit,
+    tail_file_lines,
+)
 from doc2lecture.engine.state import (
     LessonStatus,
     ProjectStatus,
@@ -45,7 +55,11 @@ from doc2lecture.engine.state import (
     compute_inputs_hash,
     utc_now_iso,
 )
-from doc2lecture.gateways.llm_client import OpenAICompatClient
+from doc2lecture.gateways.llm_client import (
+    FatalLLMAuthError,
+    OpenAICompatClient,
+    QuotaWaitExhaustedError,
+)
 from doc2lecture.gateways.media_gateway import LocalMediaRuntime
 from doc2lecture.prompts import (
     CURRICULUM_AUDITOR_SYSTEM,
@@ -302,12 +316,70 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     repo_root = get_repo_root()
     proj_root = (projects_root or (repo_root / "projects")).resolve()
     proj_root.mkdir(parents=True, exist_ok=True)
-    jobs = JobManager()
+    configure_runtime_logging()
+    jobs = JobManager(projects_root=proj_root)
+
+    def _auto_resume_interrupted_batches() -> None:
+        if os.environ.get("D2L_DISABLE_AUTO_RESUME", "").strip() in ("1", "true", "yes"):
+            return
+        if not proj_root.exists():
+            return
+        for pdir in sorted(proj_root.iterdir()):
+            if not pdir.is_dir() or not (pdir / "project_status.json").exists():
+                continue
+            bq = BatchQueueState.load(pdir)
+            if not bq or not bq.auto_resume or bq.status not in ("RUNNING", "WAITING_QUOTA"):
+                continue
+            should_resume, note = bq.register_crash_recovery(max_crashes_same_lesson=3)
+            bq.save(pdir)
+            if not should_resume:
+                record_incident(
+                    "batch_recovery_halted",
+                    note,
+                    severity="warning",
+                    project_id=bq.project_id,
+                )
+                continue
+            rem = bq.remaining_lessons(include_failed=False)
+            if not rem:
+                continue
+            record_incident(
+                "batch_auto_resume",
+                note,
+                severity="info",
+                project_id=bq.project_id,
+                details={"remaining_count": len(rem), "next_lesson": rem[0]},
+            )
+            pid = bq.project_id
+
+            async def _resume_worker(job: JobRecord, _pid: str = pid, _pdir: Path = pdir, _rem: list[str] = rem, _bq: BatchQueueState = bq, _note: str = note) -> dict[str, Any]:
+                job.log(f"🔄 {_note}", stage="project_auto", progress=5)
+                return await _run_project_lessons_auto(
+                    project_id=_pid,
+                    pdir=_pdir,
+                    lesson_ids=_rem,
+                    force=_bq.force,
+                    storyboard_mode_override=_bq.storyboard_mode,
+                    job=job,
+                    progress_start=8,
+                    existing_queue=_bq,
+                )
+
+            try:
+                jobs.submit(f"project:{pid}", f"{pid} · 断点自动续跑 ({len(rem)} 课)", _resume_worker)
+            except RuntimeError:
+                pass
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         _install_win_proactor_disconnect_filter()
-        yield
+        jobs.start_heartbeat_loop(interval_seconds=10.0)
+        jobs.flush_heartbeat()
+        _auto_resume_interrupted_batches()
+        try:
+            yield
+        finally:
+            await jobs.stop_heartbeat_loop()
 
     app = FastAPI(title="Doc2Lecture Local Web Studio", version="1.0.0", lifespan=_lifespan)
 
@@ -621,6 +693,32 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         return await get_settings()
 
     # -------------------------------------------------------------------------
+    # Runtime Health, Persistent Logs & Incidents
+    # -------------------------------------------------------------------------
+    @app.get("/api/health")
+    async def get_runtime_health() -> dict[str, Any]:
+        snap = jobs.flush_heartbeat()
+        incidents = read_recent_incidents(limit=10)
+        return {
+            "status": "ok",
+            "heartbeat": snap,
+            "recent_incidents_count": len(incidents),
+            "server_log_path": str(get_logs_dir() / "server.log"),
+            "incidents_log_path": str(get_logs_dir() / "incidents.jsonl"),
+        }
+
+    @app.get("/api/logs/recent")
+    async def get_recent_logs(lines: int = 120, incidents_limit: int = 30) -> dict[str, Any]:
+        logs_dir = get_logs_dir()
+        server_log = logs_dir / "server.log"
+        return {
+            "server_log_path": str(server_log),
+            "incidents_log_path": str(logs_dir / "incidents.jsonl"),
+            "server_lines": tail_file_lines(server_log, max_lines=max(10, min(500, lines))),
+            "incidents": read_recent_incidents(limit=max(1, min(100, incidents_limit))),
+        }
+
+    # -------------------------------------------------------------------------
     # Jobs
     # -------------------------------------------------------------------------
     @app.get("/api/jobs")
@@ -869,6 +967,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 )
 
         latest = jobs.latest_job_for(f"project:{project_id}")
+        bq = BatchQueueState.load(pdir)
+        audit_summary = summarize_project_audit(pdir, recent_limit=20)
         return {
             **summary,
             "steps": {k: v.model_dump() for k, v in st.steps.items()},
@@ -876,6 +976,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "book_structure": book_structure,
             "chapter_progress": chapter_progress,
             "latest_job": latest.to_dict() if latest else None,
+            "batch_queue": bq.model_dump() if bq else None,
+            "audit_summary": audit_summary,
             "toc": parsed.get("toc", []),
             "curriculum_plan": _read_json_if_exists(s1_dir / "curriculum_plan.json"),
             "coverage_report": _read_json_if_exists(s1_dir / "coverage_report.json"),
@@ -883,6 +985,63 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "knowledge_master": _read_json_if_exists(s1_dir / "knowledge_master.json"),
             "dependency_graph": _read_json_if_exists(s1_dir / "knowledge_dependency.json"),
         }
+
+    @app.get("/api/projects/{project_id}/audit")
+    async def get_project_audit(project_id: str, recent_limit: int = 50) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        return summarize_project_audit(pdir, recent_limit=max(1, min(200, recent_limit)))
+
+    @app.get("/api/projects/{project_id}/batch-queue")
+    async def get_project_batch_queue(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        bq = BatchQueueState.load(pdir)
+        return {"project_id": project_id, "batch_queue": bq.model_dump() if bq else None}
+
+    @app.post("/api/projects/{project_id}/batch-queue/resume")
+    async def resume_project_batch_queue(project_id: str, retry_failed: bool = True) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        bq = BatchQueueState.load(pdir)
+        if not bq:
+            raise HTTPException(status_code=404, detail="该项目暂无持久化的批量生产队列。")
+        rem = bq.remaining_lessons(include_failed=retry_failed)
+        if not rem:
+            raise HTTPException(status_code=400, detail="队列中已无待继续或失败待重试的课时。")
+        bq.status = "RUNNING"
+        bq.auto_resume = True
+        bq.halt_reason = ""
+        bq.crash_restart_count = 0
+        bq.save(pdir)
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            job.log(
+                f"▶ 恢复批量生产队列：剩余 {len(rem)} 节课（{'含失败重试' if retry_failed else '跳过失败课'}）",
+                stage="project_auto",
+                progress=5,
+            )
+            return await _run_project_lessons_auto(
+                project_id=project_id,
+                pdir=pdir,
+                lesson_ids=rem,
+                force=bq.force,
+                storyboard_mode_override=bq.storyboard_mode,
+                job=job,
+                progress_start=8,
+                existing_queue=bq,
+            )
+
+        try:
+            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 恢复批量出片 ({len(rem)} 课)", _worker)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.post("/api/projects/{project_id}/batch-queue/clear")
+    async def clear_project_batch_queue(project_id: str) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        qpath = BatchQueueState.path_for(pdir)
+        if qpath.exists():
+            qpath.unlink(missing_ok=True)
+        return {"status": "ok", "project_id": project_id}
 
     @app.get("/api/projects/{project_id}/pages")
     async def get_project_page(project_id: str, page: int = 1) -> dict[str, Any]:
@@ -959,16 +1118,31 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         storyboard_mode_override: str | None,
         job: JobRecord,
         progress_start: int = 10,
+        existing_queue: BatchQueueState | None = None,
     ) -> dict[str, Any]:
-        """Sequentially run Stage 2 -> 3 -> 4 for target lessons, honoring live mode switches at every stage boundary."""
+        """Sequentially run Stage 2 -> 3 -> 4 for target lessons with persistent queue & per-lesson failure isolation."""
         cfg = load_app_config(project_dir=pdir)
         llm = OpenAICompatClient(cfg.llm)
         media = LocalMediaRuntime(cfg.media_services)
         sb_mode = storyboard_mode_override or cfg.pipeline.storyboard_mode
         delivered: list[str] = []
         skipped_delivered: list[str] = []
+        failed_map: dict[str, str] = {}
         total = max(1, len(lesson_ids))
         span = max(1, 100 - progress_start)
+
+        bq = existing_queue or BatchQueueState(
+            project_id=project_id,
+            status="RUNNING",
+            storyboard_mode=sb_mode,
+            force=force,
+            lesson_ids=list(lesson_ids),
+            auto_resume=True,
+        )
+        bq.status = "RUNNING"
+        bq.auto_resume = True
+        bq.halt_reason = ""
+        bq.save(pdir)
 
         try:
             for idx, lid in enumerate(lesson_ids, start=1):
@@ -977,8 +1151,24 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 base_p = progress_start + int(((idx - 1) / total) * span)
                 per_lesson = max(1, int(span / total))
 
+                # L3 Pre-check: ensure local disk has >= 2.0 GB free before producing a new lesson
+                disk_ok, free_gb = check_min_disk_space_gb(pdir, min_free_gb=2.0)
+                if not disk_ok:
+                    reason = f"本地磁盘剩余空间不足（仅剩 {free_gb:.2f} GB < 2.0 GB），已自动熔断暂停批量队列。"
+                    bq.status = "HALTED"
+                    bq.auto_resume = False
+                    bq.halt_reason = reason
+                    bq.save(pdir)
+                    record_incident("disk_space_low", reason, severity="critical", project_id=project_id, lesson_id=lid)
+                    job.log(f"⛔ {reason}", stage="project_auto", progress=base_p)
+                    raise RuntimeError(reason)
+
                 # Check if user switched project back to semi_auto before starting next lesson
                 if ProjectStatus.load(pdir).execution_mode == "semi_auto":
+                    bq.status = "PAUSED"
+                    bq.auto_resume = False
+                    bq.current_lesson_id = None
+                    bq.save(pdir)
                     job.log(
                         f"⏸ 已切换为半自动步进，在 {lid} 开始前暂停（已完成 {len(delivered)} 节新出片）",
                         stage="project_auto",
@@ -988,6 +1178,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         "paused_for_review": True,
                         "delivered_lessons": delivered,
                         "skipped_lessons": skipped_delivered,
+                        "failed_lessons": failed_map,
                         "stopped_before": lid,
                         "message": f"已按切换后的半自动模式暂停（已完成 {len(delivered)} 节新出片，待续课时：{lid}）。",
                     }
@@ -995,97 +1186,164 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 video_file = ldir / "stage4_production" / "delivery" / "lesson.mp4"
                 if not force and video_file.exists():
                     skipped_delivered.append(lid)
+                    bq.mark_lesson_skipped(lid)
+                    bq.save(pdir)
                     job.log(f"[{idx}/{total}] {lid} 已有成片，自动跳过", stage="project_auto", progress=min(99, base_p + per_lesson))
                     continue
+
+                bq.mark_lesson_started(lid)
+                bq.save(pdir)
 
                 ls = LessonStatus.load_or_create(project_id, lid, ldir)
                 ls.execution_mode = "auto"
                 ls.storyboard_mode = sb_mode
                 ls.save(ldir)
 
-                # Stage 2
-                has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
-                if force or not has_s2:
-                    job.log(f"[{idx}/{total}] {lid} · Stage 2 讲稿与双审...", stage="stage2", progress=base_p)
-                    await run_stage2_script(
+                try:
+                    # Stage 2
+                    has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
+                    if force or not has_s2:
+                        job.log(f"[{idx}/{total}] {lid} · Stage 2 讲稿与双审...", stage="stage2", progress=base_p)
+                        await run_stage2_script(
+                            pdir,
+                            lid,
+                            cfg,
+                            llm,
+                            force=force,
+                            on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage2"),
+                        )
+                    ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                    if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
+                        bq.status = "PAUSED"
+                        bq.auto_resume = False
+                        bq.current_lesson_id = None
+                        bq.save(pdir)
+                        job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 2 完成后暂停等待审校", stage="stage2")
+                        return {
+                            "paused_for_review": True,
+                            "delivered_lessons": delivered,
+                            "failed_lessons": failed_map,
+                            "paused_lesson": lid,
+                            "paused_stage": "stage2",
+                            "message": f"已切换为半自动模式：{lid} Stage 2 讲稿完成，暂停等待审校。",
+                        }
+                    if "stage2" not in ls.approved_stages:
+                        ls.approved_stages.append("stage2")
+                        ls.save(ldir)
+
+                    # Stage 3 (Full-auto passes accept_audio_review=True so minor English ASR mismatches never halt)
+                    job.log(
+                        f"[{idx}/{total}] {lid} · Stage 3 配音对齐与 {sb_mode.upper()} 分镜...",
+                        stage="stage3",
+                        progress=min(99, base_p + int(per_lesson * 0.35)),
+                    )
+                    await run_stage3_audio_and_storyboard(
                         pdir,
                         lid,
                         cfg,
                         llm,
+                        media,
+                        mode_override=sb_mode,
+                        accept_audio_review=True,
                         force=force,
-                        on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage2"),
+                        on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage3"),
                     )
-                ls = LessonStatus.load_or_create(project_id, lid, ldir)
-                if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
-                    job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 2 完成后暂停等待审校", stage="stage2")
-                    return {
-                        "paused_for_review": True,
-                        "delivered_lessons": delivered,
-                        "paused_lesson": lid,
-                        "paused_stage": "stage2",
-                        "message": f"已切换为半自动模式：{lid} Stage 2 讲稿完成，暂停等待审校。",
-                    }
-                if "stage2" not in ls.approved_stages:
-                    ls.approved_stages.append("stage2")
-                    ls.save(ldir)
+                    ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                    if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
+                        bq.status = "PAUSED"
+                        bq.auto_resume = False
+                        bq.current_lesson_id = None
+                        bq.save(pdir)
+                        job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 3 完成后暂停等待审校", stage="stage3")
+                        return {
+                            "paused_for_review": True,
+                            "delivered_lessons": delivered,
+                            "failed_lessons": failed_map,
+                            "paused_lesson": lid,
+                            "paused_stage": "stage3",
+                            "message": f"已切换为半自动模式：{lid} Stage 3 配音与分镜完成，暂停等待审校。",
+                        }
+                    if "stage3" not in ls.approved_stages:
+                        ls.approved_stages.append("stage3")
+                        ls.save(ldir)
 
-                # Stage 3 (Full-auto passes accept_audio_review=True so minor English ASR mismatches never halt)
-                job.log(
-                    f"[{idx}/{total}] {lid} · Stage 3 配音对齐与 {sb_mode.upper()} 分镜...",
-                    stage="stage3",
-                    progress=min(99, base_p + int(per_lesson * 0.35)),
-                )
-                await run_stage3_audio_and_storyboard(
-                    pdir,
-                    lid,
-                    cfg,
-                    llm,
-                    media,
-                    mode_override=sb_mode,
-                    accept_audio_review=True,
-                    force=force,
-                    on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage3"),
-                )
-                ls = LessonStatus.load_or_create(project_id, lid, ldir)
-                if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
-                    job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 3 完成后暂停等待审校", stage="stage3")
-                    return {
-                        "paused_for_review": True,
-                        "delivered_lessons": delivered,
-                        "paused_lesson": lid,
-                        "paused_stage": "stage3",
-                        "message": f"已切换为半自动模式：{lid} Stage 3 配音与分镜完成，暂停等待审校。",
-                    }
-                if "stage3" not in ls.approved_stages:
-                    ls.approved_stages.append("stage3")
-                    ls.save(ldir)
-
-                # Stage 4
-                job.log(
-                    f"[{idx}/{total}] {lid} · Stage 4 渲染资产与合成 MP4...",
-                    stage="stage4",
-                    progress=min(99, base_p + int(per_lesson * 0.70)),
-                )
-                await run_stage4_production(
-                    pdir,
-                    lid,
-                    cfg,
-                    llm,
-                    media,
-                    force=force,
-                    on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage4"),
-                )
-                delivered.append(lid)
-                job.log(
-                    f"✓ [{idx}/{total}] {lid} 全自动出片完成！",
-                    stage="stage4",
-                    progress=min(99, base_p + per_lesson),
-                )
+                    # Stage 4
+                    job.log(
+                        f"[{idx}/{total}] {lid} · Stage 4 渲染资产与合成 MP4...",
+                        stage="stage4",
+                        progress=min(99, base_p + int(per_lesson * 0.70)),
+                    )
+                    await run_stage4_production(
+                        pdir,
+                        lid,
+                        cfg,
+                        llm,
+                        media,
+                        force=force,
+                        on_progress=lambda msg, pct=None, _lid=lid, _i=idx: job.log(f"[{_i}/{total}] {_lid} {msg}", stage="stage4"),
+                    )
+                    delivered.append(lid)
+                    bq.mark_lesson_completed(lid)
+                    bq.save(pdir)
+                    job.log(
+                        f"✓ [{idx}/{total}] {lid} 全自动出片完成！",
+                        stage="stage4",
+                        progress=min(99, base_p + per_lesson),
+                    )
+                except asyncio.CancelledError:
+                    bq.status = "PAUSED"
+                    bq.auto_resume = False
+                    bq.current_lesson_id = None
+                    bq.save(pdir)
+                    raise
+                except FatalLLMAuthError as auth_exc:
+                    bq.status = "HALTED"
+                    bq.auto_resume = False
+                    bq.halt_reason = str(auth_exc)
+                    bq.save(pdir)
+                    raise
+                except QuotaWaitExhaustedError as q_exc:
+                    bq.status = "PAUSED"
+                    bq.auto_resume = True
+                    bq.halt_reason = str(q_exc)
+                    bq.save(pdir)
+                    raise
+                except Exception as lesson_exc:
+                    # L1 Per-lesson failure isolation: record failure & keep producing remaining lessons!
+                    err_txt = f"{type(lesson_exc).__name__}: {lesson_exc}"
+                    failed_map[lid] = err_txt
+                    bq.mark_lesson_failed(lid, err_txt)
+                    bq.save(pdir)
+                    record_incident(
+                        "lesson_failed",
+                        f"批量生产课时 {lid} 失败（已隔离并继续下一课）：{err_txt}",
+                        severity="error",
+                        project_id=project_id,
+                        lesson_id=lid,
+                    )
+                    job.log(
+                        f"⚠ [{idx}/{total}] {lid} 生产失败（已记录失败原因并自动跳过继续下一课）：{err_txt[:160]}",
+                        stage="project_auto",
+                        progress=min(99, base_p + per_lesson),
+                    )
+                    # For single-lesson batch, surface the failure directly so caller sees it immediately
+                    if len(lesson_ids) == 1:
+                        bq.status = "COMPLETED_WITH_ERRORS"
+                        bq.auto_resume = False
+                        bq.save(pdir)
+                        raise
+                    continue
         finally:
             await media.close()
 
+        bq.status = "COMPLETED_WITH_ERRORS" if (failed_map or bq.failed_lessons) else "COMPLETED"
+        bq.auto_resume = False
+        bq.current_lesson_id = None
+        bq.save(pdir)
+
+        fail_note = f"，失败隔离 {len(failed_map)} 节（可一键重试）" if failed_map else ""
         job.log(
-            f"✓ 项目全自动批量出片完成：新交付 {len(delivered)} 节，跳过已有成片 {len(skipped_delivered)} 节",
+            f"✓ 项目全自动批量出片完成：新交付 {len(delivered)} 节，跳过已有成片 {len(skipped_delivered)} 节{fail_note}",
             stage="project_auto",
             progress=100,
         )
@@ -1093,7 +1351,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "paused_for_review": False,
             "delivered_lessons": delivered,
             "skipped_lessons": skipped_delivered,
-            "message": f"全自动出片完成！共新交付 {len(delivered)} 节课（跳过已有成片 {len(skipped_delivered)} 节）。",
+            "failed_lessons": failed_map,
+            "message": f"全自动出片完成！共新交付 {len(delivered)} 节课（跳过已有成片 {len(skipped_delivered)} 节{fail_note}）。",
         }
 
     @app.post("/api/projects/{project_id}/stage1/run")
@@ -1362,12 +1621,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             f"涉及知识点完整详情：\n{json.dumps(kp_details, ensure_ascii=False, indent=2)}"
         )
 
-        patch = await llm.complete_structured(
-            role="curriculum_architect",
-            system_prompt=CURRICULUM_SURGICAL_REVISER_SYSTEM,
-            user_prompt=user_prompt,
-            response_model=_SurgicalLessonPatch,
-        )
+        with audit_context(project_dir=pdir, stage="stage1_revise", step_id="A4_surgical_revise"):
+            patch = await llm.complete_structured(
+                role="curriculum_architect",
+                system_prompt=CURRICULUM_SURGICAL_REVISER_SYSTEM,
+                user_prompt=user_prompt,
+                response_model=_SurgicalLessonPatch,
+            )
 
         job.log(
             f"{step_prefix}已生成 {issue_id} 修订方案，正在校验核心知识点零丢失并重算覆盖率...",
@@ -1466,17 +1726,18 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             stage="a4_reaudit",
             progress=progress_start,
         )
-        new_audit = await llm.complete_structured(
-            role="curriculum_auditor",
-            system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-            user_prompt=(
-                f"当前轮次：第 {next_round} 轮（修订后独立复审）\n"
-                f"程序实算覆盖率报告：\n{cov.model_dump_json(indent=2)}\n\n"
-                f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
-                f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
-            ),
-            response_model=AuditReport,
-        )
+        with audit_context(project_dir=pdir, stage="stage1_reaudit", step_id="A4_reaudit"):
+            new_audit = await llm.complete_structured(
+                role="curriculum_auditor",
+                system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                user_prompt=(
+                    f"当前轮次：第 {next_round} 轮（修订后独立复审）\n"
+                    f"程序实算覆盖率报告：\n{cov.model_dump_json(indent=2)}\n\n"
+                    f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
+                    f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+                ),
+                response_model=AuditReport,
+            )
         new_audit.stage = "stage1_curriculum"
         new_audit.target_id = project_id
         new_audit.round_index = next_round
@@ -1887,6 +2148,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 else None
             ),
             "latest_job": latest_lesson_job.to_dict() if latest_lesson_job else None,
+            "lesson_audit": summarize_project_audit(pdir, recent_limit=1)["by_lesson"].get(lesson_id),
         }
 
     @app.post("/api/projects/{project_id}/lessons/{lesson_id}/mode")
@@ -2244,16 +2506,17 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             cur_script = LessonScript.model_validate_json(script_path.read_text(encoding="utf-8"))
             target_desc = ", ".join(req.target_paragraph_ids) if req.target_paragraph_ids else "按修改意见相关段落"
             job.log(f"正在调用讲稿修订专家按意见修改（范围：{target_desc}）...", stage="stage2")
-            revised = await llm.complete_structured(
-                role="script_writer",
-                system_prompt=SCRIPT_REVISER_SYSTEM,
-                user_prompt=(
-                    f"当前讲稿（LessonScript）：\n{cur_script.model_dump_json(indent=2)}\n\n"
-                    f"用户人工审校修改意见（范围：{target_desc}）：\n{req.feedback}\n\n"
-                    "请遵循最小改动原则完成局部修订并输出完整合法的 LessonScript。"
-                ),
-                response_model=LessonScript,
-            )
+            with audit_context(project_dir=pdir, stage="stage2_revise", step_id="B2_ai_revise", lesson_id=lesson_id):
+                revised = await llm.complete_structured(
+                    role="script_writer",
+                    system_prompt=SCRIPT_REVISER_SYSTEM,
+                    user_prompt=(
+                        f"当前讲稿（LessonScript）：\n{cur_script.model_dump_json(indent=2)}\n\n"
+                        f"用户人工审校修改意见（范围：{target_desc}）：\n{req.feedback}\n\n"
+                        "请遵循最小改动原则完成局部修订并输出完整合法的 LessonScript。"
+                    ),
+                    response_model=LessonScript,
+                )
             revised.lesson_id = lesson_id
             revised.version = cur_script.version + 1
             script_path.write_text(revised.model_dump_json(indent=2), encoding="utf-8")
@@ -2522,21 +2785,28 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 tweaked_spec = spec.model_copy(
                     update={"description": f"{spec.description}\n\n【用户人工修改要求（务必落实）】\n{req.feedback}"}
                 )
-                produced = await _produce_single_asset(
+                with audit_context(
+                    project_dir=pdir,
+                    stage="stage4_redraw",
+                    step_id="D1_single_redraw",
                     lesson_id=lesson_id,
-                    asset=tweaked_spec,
-                    scene=scene,
-                    timing_cues=cues,
-                    kp_lookup=kp_lookup,
-                    style_guide=style_guide,
-                    project_assets_dir=assets_dir,
-                    max_repair_rounds=cfg.pipeline.max_stage4_asset_repair_rounds,
-                    fps=cfg.video.fps,
-                    llm=llm,
-                    media=media,
-                    force=True,
-                    enable_vision_qa=cfg.pipeline.enable_vision_qa,
-                )
+                    asset_id=asset_id,
+                ):
+                    produced = await _produce_single_asset(
+                        lesson_id=lesson_id,
+                        asset=tweaked_spec,
+                        scene=scene,
+                        timing_cues=cues,
+                        kp_lookup=kp_lookup,
+                        style_guide=style_guide,
+                        project_assets_dir=assets_dir,
+                        max_repair_rounds=cfg.pipeline.max_stage4_asset_repair_rounds,
+                        fps=cfg.video.fps,
+                        llm=llm,
+                        media=media,
+                        force=True,
+                        enable_vision_qa=cfg.pipeline.enable_vision_qa,
+                    )
                 if produced.render_status != "SUCCESS":
                     raise RuntimeError(f"单镜重绘失败：{produced.error_message}")
 

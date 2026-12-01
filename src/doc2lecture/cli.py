@@ -516,5 +516,103 @@ def cmd_ui(
     uvicorn.run(web_app, host=host, port=port, log_level="info")
 
 
+@app.command("watch")
+def cmd_watch(
+    host: Annotated[str, typer.Option("--host", help="监听地址（仅建议本机回环地址）")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", "-p", help="本地 Web 界面端口")] = 8765,
+    projects_root: Annotated[Path, typer.Option("--projects-root", help="课程项目根目录")] = Path("projects"),
+    open_browser: Annotated[bool, typer.Option("--open/--no-open", help="首次启动时自动打开浏览器")] = True,
+    stall_seconds: Annotated[float, typer.Option("--stall-seconds", help="心跳停滞判定阈值（秒）")] = 600.0,
+    progress_stall_seconds: Annotated[float, typer.Option("--progress-stall-seconds", help="非冷却状态活跃任务无进展超时阈值（秒）")] = 1800.0,
+    max_restarts_per_hour: Annotated[int, typer.Option("--max-restarts-per-hour", help="1 小时内最大自动重启次数（超过熔断）")] = 5,
+) -> None:
+    """启动纯 Python 确定性守护进程（零 LLM 依赖）：崩溃/僵死自动重启 `d2l ui` 并断点续跑批量队列。"""
+    from doc2lecture.engine.observability import get_logs_dir
+    from doc2lecture.engine.watchdog import WatchdogConfig, run_watchdog_loop
+
+    logs_dir = get_logs_dir()
+    console.print(
+        Panel(
+            f"守护目标：[bold cyan]http://{host}:{port}[/bold cyan]\n"
+            f"项目目录：{projects_root.resolve()}\n"
+            f"持久化日志：{logs_dir / 'server.log'}\n"
+            f"事故账本：{logs_dir / 'incidents.jsonl'}\n"
+            f"心跳阈值：{int(stall_seconds)}s | 无进展阈值：{int(progress_stall_seconds)}s | 熔断上限：{max_restarts_per_hour} 次/小时\n"
+            "提示：触发 429 额度冷却等待（WAITING_QUOTA）时不会被误杀，窗口恢复后将自动续跑。",
+            title="Doc2Lecture 无人值守自愈守护 (Watchdog)",
+        )
+    )
+    cfg = WatchdogConfig(
+        host=host,
+        port=port,
+        projects_root=projects_root,
+        open_browser=open_browser,
+        heartbeat_stall_seconds=stall_seconds,
+        progress_stall_seconds=progress_stall_seconds,
+        max_restarts_per_hour=max_restarts_per_hour,
+    )
+    code = run_watchdog_loop(cfg, on_event=lambda msg: console.print(f"[cyan]{msg}[/cyan]"))
+    raise typer.Exit(code=code)
+
+
+@app.command("audit")
+def cmd_audit(
+    project_id: Annotated[str, typer.Argument(help="项目 ID")],
+    projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
+) -> None:
+    """审计项目的全链路 LLM 模型指纹与 Token 消耗（按阶段、模型与课时汇总）。"""
+    from doc2lecture.engine.observability import summarize_project_audit
+
+    pdir = _resolve_project_dir(project_id, projects_root)
+    summary = summarize_project_audit(pdir, recent_limit=20)
+    totals = summary["totals"]
+
+    console.print(
+        Panel(
+            f"账本文件：{summary['ledger_path']}\n"
+            f"总调用次数：{totals['calls']}（成功 {totals['success_calls']} / 失败 {totals['failed_calls']}）\n"
+            f"总 Token：{totals['total_tokens']:,}（输入 {totals['prompt_tokens']:,} / 输出 {totals['completion_tokens']:,} / 缓存命中 {totals['cached_tokens']:,}）\n"
+            f"使用模型：{', '.join(totals['models']) or '暂无记录'}",
+            title=f"LLM 消耗与模型指纹审计 · {project_id}",
+        )
+    )
+
+    if summary["by_stage"]:
+        st_table = Table(title="按阶段汇总 (By Stage)")
+        st_table.add_column("阶段", style="cyan")
+        st_table.add_column("模型指纹")
+        st_table.add_column("调用", justify="right")
+        st_table.add_column("输入 Token", justify="right")
+        st_table.add_column("输出 Token", justify="right")
+        st_table.add_column("总 Token", justify="right", style="bold")
+        for st_name, b in sorted(summary["by_stage"].items()):
+            st_table.add_row(
+                st_name,
+                ", ".join(b["models"]) or "-",
+                str(b["calls"]),
+                f"{b['prompt_tokens']:,}",
+                f"{b['completion_tokens']:,}",
+                f"{b['total_tokens']:,}",
+            )
+        console.print(st_table)
+
+    if summary["by_model"]:
+        m_table = Table(title="按模型汇总 (By Model)")
+        m_table.add_column("模型名称", style="green")
+        m_table.add_column("调用", justify="right")
+        m_table.add_column("输入 Token", justify="right")
+        m_table.add_column("输出 Token", justify="right")
+        m_table.add_column("总 Token", justify="right", style="bold")
+        for mod_name, b in sorted(summary["by_model"].items()):
+            m_table.add_row(
+                mod_name,
+                str(b["calls"]),
+                f"{b['prompt_tokens']:,}",
+                f"{b['completion_tokens']:,}",
+                f"{b['total_tokens']:,}",
+            )
+        console.print(m_table)
+
+
 if __name__ == "__main__":
     app()
