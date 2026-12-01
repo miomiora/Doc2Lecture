@@ -277,3 +277,50 @@ async def test_local_media_runtime_svg_compose_and_qa_end_to_end(tmp_path: Path)
     finally:
         await runtime.close()
 
+
+@pytest.mark.asyncio
+async def test_html_layout_audit_avoids_cjk_leading_false_positive_but_catches_real_overlap(tmp_path: Path) -> None:
+    """Tightly stacked Noto Sans SC flex lines (incl. inline <strong>) must pass, while real overlap must fail."""
+    from visual_render.app import render_html_to_png, shutdown_browser_pool
+
+    clean_html = tmp_path / "clean_cjk.html"
+    clean_html.write_text(
+        """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        html,body{margin:0;width:1920px;height:1080px;background:#FAF8F5;font-family:'Noto Sans SC',sans-serif;}
+        .tile{position:absolute;left:100px;top:240px;width:820px;height:88px;padding:18px 24px;
+              background:#FFF;border:1.5px solid #E2E8F0;border-radius:16px;
+              display:flex;flex-direction:column;justify-content:center;}
+        .tile-title{font-size:23px;line-height:26px;font-weight:700;color:#1E293B;}
+        .tile-desc{margin-top:0;font-size:19px;line-height:22px;color:#475569;}
+        </style></head><body>
+        <div class="tile">
+          <div class="tile-title">不稳规则先兜底</div>
+          <div class="tile-desc"><strong>暂时不稳</strong>的规则仍由 Harness 承担</div>
+        </div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    bad_html = tmp_path / "real_overlap.html"
+    bad_html.write_text(
+        """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        html,body{margin:0;width:1920px;height:1080px;background:#FAF8F5;font-family:'Noto Sans SC',sans-serif;}
+        .a{position:absolute;left:200px;top:240px;font-size:32px;line-height:38px;color:#1E293B;}
+        .b{position:absolute;left:210px;top:250px;font-size:32px;line-height:38px;color:#2563EB;}
+        </style></head><body>
+        <div class="a">真正重叠的第一行文字</div>
+        <div class="b">真正压在上面的第二行文字</div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    try:
+        res = await render_html_to_png(clean_html, tmp_path / "clean.png", check_layout=True)
+        assert res["status"] == "ok"
+
+        with pytest.raises(ValueError, match="Visible text collision"):
+            await render_html_to_png(bad_html, tmp_path / "bad.png", check_layout=True)
+    finally:
+        await shutdown_browser_pool()
+
+

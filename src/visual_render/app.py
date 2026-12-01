@@ -230,13 +230,63 @@ _LAYOUT_AUDIT_JS = """
       }
     }
 
-    textBoxes.push({ parent, txt: txt.slice(0, 24), r, area: r.width * r.height, op, isSvgText });
+    const stParent = window.getComputedStyle(parent);
+    const fontSize = parseFloat(stParent.fontSize) || 16;
+    const rawLh = parseFloat(stParent.lineHeight);
+    const lineHeight = Number.isFinite(rawLh) ? rawLh : fontSize * 1.25;
+    let blockEl = parent;
+    if (!isSvgText) {
+      while (blockEl && blockEl !== document.body && window.getComputedStyle(blockEl).display === 'inline') {
+        blockEl = blockEl.parentElement || blockEl;
+      }
+    }
+    const blockRect = blockEl.getBoundingClientRect();
+    const withinLeading =
+      !isSvgText &&
+      r.left >= blockRect.left - 4 &&
+      r.right <= blockRect.right + 4 &&
+      r.top >= blockRect.top - fontSize * 0.4 &&
+      r.bottom <= blockRect.bottom + fontSize * 0.4;
+    textBoxes.push({
+      parent,
+      blockEl,
+      blockRect,
+      withinLeading,
+      txt: txt.slice(0, 24),
+      r,
+      fontSize,
+      lineHeight,
+      area: r.width * r.height,
+      op,
+      isSvgText,
+    });
   }
 
   for (let i = 0; i < textBoxes.length; i++) {
     for (let j = i + 1; j < textBoxes.length; j++) {
       const a = textBoxes[i], b = textBoxes[j];
       if (a.parent === b.parent || a.parent.contains(b.parent) || b.parent.contains(a.parent)) continue;
+      // Noto Sans SC Range metrics (~1.45em ascent+descent) extend 3-4px outside a tight line-height box.
+      // When two HTML text nodes live in distinct, strictly non-overlapping block boxes, stay within normal
+      // font-leading bounds, and have healthy line-height >= 0.98em, their visible glyphs do not collide.
+      if (
+        !a.isSvgText &&
+        !b.isSvgText &&
+        a.withinLeading &&
+        b.withinLeading &&
+        a.blockEl !== b.blockEl &&
+        !a.blockEl.contains(b.blockEl) &&
+        !b.blockEl.contains(a.blockEl)
+      ) {
+        const boxesDisjoint =
+          a.blockRect.bottom <= b.blockRect.top + 1 ||
+          b.blockRect.bottom <= a.blockRect.top + 1 ||
+          a.blockRect.right <= b.blockRect.left + 1 ||
+          b.blockRect.right <= a.blockRect.left + 1;
+        const healthyLineHeights =
+          a.lineHeight >= a.fontSize * 0.98 && b.lineHeight >= b.fontSize * 0.98;
+        if (boxesDisjoint && healthyLineHeights) continue;
+      }
       const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
       const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
       if (ix <= 4 || iy <= 4) continue;
