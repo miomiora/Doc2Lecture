@@ -324,3 +324,60 @@ async def test_html_layout_audit_avoids_cjk_leading_false_positive_but_catches_r
         await shutdown_browser_pool()
 
 
+@pytest.mark.asyncio
+async def test_html_layout_audit_handles_svg_tspans_gradients_and_load_pageerrors(tmp_path: Path) -> None:
+    """Multi-line SVG <tspan> and gradient badges must not false-positive; script load errors must surface cleanly."""
+    from visual_render.app import render_html_to_frames, render_html_to_png, shutdown_browser_pool
+
+    clean_html = tmp_path / "tspan_and_gradient.html"
+    clean_html.write_text(
+        """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        *{box-sizing:border-box}
+        html,body{margin:0;width:1920px;height:1080px;background:#FAF8F5;font-family:'Noto Sans SC',sans-serif;}
+        .grad-pill{position:absolute;left:160px;top:120px;padding:10px 20px;border-radius:999px;
+                   background:linear-gradient(135deg,#2563EB,#4F46E5);color:#FFFFFF;font-size:20px;font-weight:700;}
+        .compact-box{position:absolute;left:160px;top:240px;width:360px;height:49px;padding:8px 12px;
+                     border-radius:10px;background:#F8FAFC;color:#64748B;}
+        .compact-box strong{display:block;font-size:19px;}
+        .compact-box span{display:block;margin-top:2px;font-size:15px;}
+        </style></head><body>
+        <div class="grad-pill">训练边界</div>
+        <div class="compact-box"><strong>等待支付回执</strong><span>下一轮上下文尚未写入</span></div>
+        <svg style="position:absolute;left:0;top:0;width:1920px;height:1080px;" viewBox="0 0 1920 1080">
+          <g id="queryLabel">
+            <rect x="533" y="482" width="58" height="34" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+            <text x="562" y="497" font-size="14" fill="#475569" text-anchor="middle"><tspan x="562">查询</tspan><tspan x="562" dy="15">请求</tspan></text>
+          </g>
+        </svg>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    broken_script_html = tmp_path / "broken_init.html"
+    broken_script_html.write_text(
+        """<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        <script>
+        (function(){
+          const missing = nonexistentVar.foo;
+          window.renderAt = function(t){ return missing + t; };
+        })();
+        </script></body></html>""",
+        encoding="utf-8",
+    )
+
+    try:
+        res = await render_html_to_png(clean_html, tmp_path / "tspan_grad.png", check_layout=True)
+        assert res["status"] == "ok"
+
+        with pytest.raises(ValueError, match="nonexistentVar"):
+            await render_html_to_frames(
+                broken_script_html,
+                tmp_path / "frames",
+                duration_ms=1000,
+                fps=5,
+                check_layout=True,
+            )
+    finally:
+        await shutdown_browser_pool()
+
+

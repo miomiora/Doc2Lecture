@@ -280,6 +280,10 @@ def test_pro_html_and_remotion_static_validators() -> None:
     assert any("renderAt" in e for e in h_errs)
     assert any("Math.random" in e for e in h_errs)
 
+    # Local function renderAt inside an IIFE does NOT expose window.renderAt -> must be caught statically
+    iife_only_html = "<!DOCTYPE html><html><body><script>(function(){ function renderAt(t){} })();</script></body></html>"
+    assert any("renderAt" in e for e in validate_html_anim_code(iife_only_html))
+
     good_tsx = (
         "import React from 'react';\n"
         "import { AbsoluteFill, useCurrentFrame } from 'remotion';\n"

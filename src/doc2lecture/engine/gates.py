@@ -261,7 +261,7 @@ def validate_storyboard_and_assets(
     for asset in manifest.assets:
         if asset.asset_type == "remotion_motion" and asset.duration_ms > 60_000:
             errors.append(
-                f"Asset {asset.asset_id} (remotion_motion) duration {asset.duration_ms}ms exceeds 8024 60s hard limit."
+                f"Asset {asset.asset_id} (remotion_motion) duration {asset.duration_ms}ms exceeds Remotion 60s hard limit."
             )
 
     return errors
@@ -286,7 +286,7 @@ def _check_proprietary_fonts(code_text: str) -> list[str]:
 
 
 def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height: int = 1080) -> list[str]:
-    """Static validation before sending SVG to 8023 /render/svg."""
+    """Static validation before sending SVG to local Playwright visual renderer."""
     errors: list[str] = []
     cleaned = svg_text.strip()
     if not cleaned:
@@ -317,7 +317,7 @@ def validate_svg_code(svg_text: str, expected_width: int = 1920, expected_height
 
 
 def validate_html_anim_code(html_text: str) -> list[str]:
-    """Static validation before sending deterministic HTML animation to 8023 /render/frames."""
+    """Static validation before sending deterministic HTML animation to local Playwright visual renderer."""
     errors: list[str] = []
     cleaned = html_text.strip()
     if not cleaned:
@@ -333,7 +333,10 @@ def validate_html_anim_code(html_text: str) -> list[str]:
     if "<html" not in lower or "<body" not in lower:
         errors.append("HTML animation must be a complete document containing <html> and <body>.")
 
-    if not re.search(r"window\.renderAt\s*=", cleaned) and not re.search(r"function\s+renderAt\s*\(", cleaned):
+    if not re.search(
+        r"(?:window|globalThis|self)\s*(?:\.\s*renderAt|\[\s*['\"]renderAt['\"]\s*\])\s*=|Object\.defineProperty\(\s*(?:window|globalThis)\s*,\s*['\"]renderAt['\"]",
+        cleaned,
+    ):
         errors.append("HTML animation must define deterministic `window.renderAt = function(seconds) { ... }`.")
 
     if "math.random(" in lower:
@@ -343,7 +346,7 @@ def validate_html_anim_code(html_text: str) -> list[str]:
 
 
 def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
-    """Static validation before staging a Remotion scene-0.tsx to 8024."""
+    """Static validation before staging a Remotion scene-0.tsx to local motion_render engine."""
     errors: list[str] = []
     cleaned = tsx_text.strip()
     if not cleaned:

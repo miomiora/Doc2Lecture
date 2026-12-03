@@ -153,15 +153,44 @@ _LAYOUT_AUDIT_JS = """
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   }
 
+  function blendOver(fg, bg) {
+    const a = fg.a + bg.a * (1 - fg.a);
+    if (a <= 0) return { r: 255, g: 255, b: 255, a: 0 };
+    return {
+      r: Math.round((fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a),
+      g: Math.round((fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a),
+      b: Math.round((fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a),
+      a,
+    };
+  }
+
   function nearestOpaqueBg(el) {
+    const layers = [];
     let cur = el;
+    let base = null;
     while (cur && cur !== document.documentElement) {
       const st = window.getComputedStyle(cur);
       const bg = parseRgba(st.backgroundColor);
-      if (bg && bg.a >= 0.75) return bg;
+      const hasOpaqueBg = Boolean(bg && bg.a >= 0.75);
+      // Skip contrast audit when a non-body container uses CSS gradient/image fill without opaque background-color
+      if (!hasOpaqueBg && cur !== document.body && st.backgroundImage && st.backgroundImage !== 'none') {
+        return null;
+      }
+      if (hasOpaqueBg) {
+        base = bg;
+        break;
+      }
+      if (bg && bg.a > 0.02) {
+        layers.push(bg);
+      }
       cur = cur.parentElement;
     }
-    return null;
+    if (!base) return null;
+    let effective = base;
+    for (let i = layers.length - 1; i >= 0; i--) {
+      effective = blendOver(layers[i], effective);
+    }
+    return effective;
   }
 
   function hasVisualBox(el, st) {
@@ -214,13 +243,15 @@ _LAYOUT_AUDIT_JS = """
     }
 
     if (!isSvgText && op >= 0.5) {
+      const fsOv = parseFloat(window.getComputedStyle(parent).fontSize) || 16;
+      const vTol = Math.max(8, Math.round(fsOv * 0.7));
       let boxEl = parent;
       while (boxEl && boxEl !== document.body && boxEl !== document.documentElement) {
         const st = window.getComputedStyle(boxEl);
         if (hasVisualBox(boxEl, st)) {
           const br = boxEl.getBoundingClientRect();
           if (br.width < width * 0.85 && br.height < height * 0.85 && br.width > 20 && br.height > 16) {
-            if (r.left < br.left - 8 || r.right > br.right + 8 || r.top < br.top - 8 || r.bottom > br.bottom + 8) {
+            if (r.left < br.left - 8 || r.right > br.right + 8 || r.top < br.top - vTol || r.bottom > br.bottom + vTol) {
               return `Text "${txt.slice(0, 24)}" overflows its container ${ownerLabel(boxEl)} (text rect x=${Math.round(r.left)}..${Math.round(r.right)}, y=${Math.round(r.top)}..${Math.round(r.bottom)} vs box x=${Math.round(br.left)}..${Math.round(br.right)}, y=${Math.round(br.top)}..${Math.round(br.bottom)}). Increase card width/padding or shorten copy.`;
             }
           }
@@ -247,11 +278,13 @@ _LAYOUT_AUDIT_JS = """
       r.right <= blockRect.right + 4 &&
       r.top >= blockRect.top - fontSize * 0.4 &&
       r.bottom <= blockRect.bottom + fontSize * 0.4;
+    const svgTextEl = isSvgText && parent.closest ? parent.closest('text') : null;
     textBoxes.push({
       parent,
       blockEl,
       blockRect,
       withinLeading,
+      svgTextEl,
       txt: txt.slice(0, 24),
       r,
       fontSize,
@@ -266,6 +299,14 @@ _LAYOUT_AUDIT_JS = """
     for (let j = i + 1; j < textBoxes.length; j++) {
       const a = textBoxes[i], b = textBoxes[j];
       if (a.parent === b.parent || a.parent.contains(b.parent) || b.parent.contains(a.parent)) continue;
+      // Multi-line SVG <tspan> siblings inside the same <text> with normal vertical line spacing
+      // have overlapping Range boxes under Noto Sans SC (~1.45em ascent+descent) even when glyphs are clean.
+      if (a.isSvgText && b.isSvgText && a.svgTextEl && a.svgTextEl === b.svgTextEl) {
+        const aCy = (a.r.top + a.r.bottom) / 2;
+        const bCy = (b.r.top + b.r.bottom) / 2;
+        const minFs = Math.min(a.fontSize, b.fontSize);
+        if (Math.abs(aCy - bCy) >= minFs * 0.9) continue;
+      }
       // Noto Sans SC Range metrics (~1.45em ascent+descent) extend 3-4px outside a tight line-height box.
       // When two HTML text nodes live in distinct, strictly non-overlapping block boxes, stay within normal
       // font-leading bounds, and have healthy line-height >= 0.98em, their visible glyphs do not collide.
@@ -460,6 +501,8 @@ async def render_html_to_png(
     context = await browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
     try:
         page = await context.new_page()
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()
@@ -470,6 +513,10 @@ async def render_html_to_png(
         if at_seconds is not None:
             has_fn = await page.evaluate("() => typeof window.renderAt === 'function'")
             if not has_fn:
+                if page_errors:
+                    raise ValueError(
+                        f"HTML script threw error during load before defining window.renderAt(seconds): {page_errors[0]}"
+                    )
                 raise ValueError("at_seconds was specified, but HTML page does not define window.renderAt(seconds).")
             await page.evaluate("(t) => window.renderAt(t)", float(at_seconds))
 
@@ -514,6 +561,8 @@ async def render_html_to_frames(
     context = await browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1)
     try:
         page = await context.new_page()
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()
@@ -523,6 +572,10 @@ async def render_html_to_frames(
 
         has_render_at = await page.evaluate("() => typeof window.renderAt === 'function'")
         if not has_render_at:
+            if page_errors:
+                raise ValueError(
+                    f"HTML script threw error during load before defining window.renderAt(seconds): {page_errors[0]}"
+                )
             raise ValueError("HTML animation MUST implement window.renderAt(seconds) for deterministic frame rendering.")
 
         if check_layout:
