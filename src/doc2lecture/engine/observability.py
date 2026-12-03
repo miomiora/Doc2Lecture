@@ -330,6 +330,7 @@ class LLMAuditScope:
     llm_calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
     total_tokens: int = 0
     cached_tokens: int = 0
     latency_ms: int = 0
@@ -345,6 +346,7 @@ class LLMAuditScope:
         total_tokens: int,
         cached_tokens: int,
         latency_ms: int,
+        reasoning_tokens: int = 0,
     ) -> None:
         with self._lock:
             if model and model not in self.engines:
@@ -356,6 +358,7 @@ class LLMAuditScope:
             self.llm_calls += 1
             self.prompt_tokens += max(0, prompt_tokens)
             self.completion_tokens += max(0, completion_tokens)
+            self.reasoning_tokens += max(0, reasoning_tokens)
             self.total_tokens += max(0, total_tokens)
             self.cached_tokens += max(0, cached_tokens)
             self.latency_ms += max(0, latency_ms)
@@ -366,6 +369,7 @@ class LLMAuditScope:
                 base_url=base_url,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
                 total_tokens=total_tokens,
                 cached_tokens=cached_tokens,
                 latency_ms=latency_ms,
@@ -380,6 +384,7 @@ class LLMAuditScope:
                 llm_calls=self.llm_calls,
                 prompt_tokens=self.prompt_tokens,
                 completion_tokens=self.completion_tokens,
+                reasoning_tokens=self.reasoning_tokens,
                 total_tokens=self.total_tokens,
                 cached_tokens=self.cached_tokens,
                 latency_ms=self.latency_ms,
@@ -444,6 +449,7 @@ def append_llm_audit(
     model_actual: str = "",
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
+    reasoning_tokens: int = 0,
     total_tokens: int = 0,
     cached_tokens: int = 0,
     latency_ms: int = 0,
@@ -462,6 +468,7 @@ def append_llm_audit(
             base_url=base_url,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
             total_tokens=eff_total,
             cached_tokens=cached_tokens,
             latency_ms=latency_ms,
@@ -480,6 +487,7 @@ def append_llm_audit(
         "model_actual": eff_model,
         "prompt_tokens": max(0, int(prompt_tokens)),
         "completion_tokens": max(0, int(completion_tokens)),
+        "reasoning_tokens": max(0, int(reasoning_tokens)),
         "total_tokens": max(0, int(eff_total)),
         "cached_tokens": max(0, int(cached_tokens)),
         "latency_ms": max(0, int(latency_ms)),
@@ -512,6 +520,35 @@ def append_llm_audit(
     return entry
 
 
+def estimate_usage_cost_rmb(
+    model: str,
+    prompt_tokens: int,
+    cached_tokens: int,
+    completion_tokens: int,
+) -> tuple[float, float] | None:
+    """Return (offpeak_rmb, peak_rmb) for models with known official RMB rate cards, else None."""
+    low = (model or "").strip().lower()
+    if not low:
+        return None
+    # Official DeepSeek RMB rates per 1M tokens: (hit_off, miss_off, out_off, hit_peak, miss_peak, out_peak)
+    if "deepseek" in low and "flash" in low:
+        rates = (0.02, 1.00, 4.00, 0.04, 2.00, 8.00)
+    elif "deepseek" in low and ("v4-pro" in low or "v4_pro" in low or "v4 pro" in low):
+        rates = (0.15, 4.50, 13.50, 0.30, 9.00, 27.00)
+    elif low in ("deepseek-chat", "deepseek-reasoner") or "deepseek-v3" in low:
+        rates = (0.20, 2.00, 3.00, 0.20, 2.00, 3.00)
+    else:
+        return None
+
+    pt = max(0, int(prompt_tokens))
+    hit = min(pt, max(0, int(cached_tokens)))
+    miss = max(0, pt - hit)
+    ct = max(0, int(completion_tokens))
+    off = (hit * rates[0] + miss * rates[1] + ct * rates[2]) / 1_000_000.0
+    peak = (hit * rates[3] + miss * rates[4] + ct * rates[5]) / 1_000_000.0
+    return off, peak
+
+
 def _empty_audit_bucket() -> dict[str, Any]:
     return {
         "calls": 0,
@@ -519,8 +556,13 @@ def _empty_audit_bucket() -> dict[str, Any]:
         "failed_calls": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "reasoning_tokens": 0,
         "total_tokens": 0,
         "cached_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "reasoning_ratio": 0.0,
+        "estimated_cost_rmb_offpeak": None,
+        "estimated_cost_rmb_peak": None,
         "latency_ms": 0,
         "models": [],
         "roles": [],
@@ -534,14 +576,34 @@ def _accumulate_audit_bucket(bucket: dict[str, Any], e: dict[str, Any]) -> None:
         bucket["success_calls"] += 1
     else:
         bucket["failed_calls"] += 1
-    bucket["prompt_tokens"] += int(e.get("prompt_tokens") or 0)
-    bucket["completion_tokens"] += int(e.get("completion_tokens") or 0)
-    bucket["total_tokens"] += int(e.get("total_tokens") or 0)
-    bucket["cached_tokens"] += int(e.get("cached_tokens") or 0)
+    pt = int(e.get("prompt_tokens") or 0)
+    ct = int(e.get("completion_tokens") or 0)
+    rt = int(e.get("reasoning_tokens") or 0)
+    tt = int(e.get("total_tokens") or 0)
+    cached = int(e.get("cached_tokens") or 0)
+    bucket["prompt_tokens"] += pt
+    bucket["completion_tokens"] += ct
+    bucket["reasoning_tokens"] += rt
+    bucket["total_tokens"] += tt
+    bucket["cached_tokens"] += cached
     bucket["latency_ms"] += int(e.get("latency_ms") or 0)
+    bucket["cache_hit_rate"] = (
+        round(bucket["cached_tokens"] / bucket["prompt_tokens"], 4) if bucket["prompt_tokens"] > 0 else 0.0
+    )
+    bucket["reasoning_ratio"] = (
+        round(bucket["reasoning_tokens"] / bucket["completion_tokens"], 4)
+        if bucket["completion_tokens"] > 0
+        else 0.0
+    )
     m = str(e.get("model_actual") or e.get("model_requested") or "").strip()
     if m and m not in bucket["models"]:
         bucket["models"].append(m)
+    cost = estimate_usage_cost_rmb(m, pt, cached, ct)
+    if cost is not None:
+        prev_off = float(bucket["estimated_cost_rmb_offpeak"] or 0.0)
+        prev_peak = float(bucket["estimated_cost_rmb_peak"] or 0.0)
+        bucket["estimated_cost_rmb_offpeak"] = round(prev_off + cost[0], 4)
+        bucket["estimated_cost_rmb_peak"] = round(prev_peak + cost[1], 4)
     role = str(e.get("role") or "").strip()
     if role and role not in bucket["roles"]:
         bucket["roles"].append(role)
@@ -664,8 +726,19 @@ def build_lesson_usage_report(project_dir: Path, lesson_id: str, *, include_call
                     step_entry["calls"] = int(fp.get("llm_calls") or 0)
                     step_entry["prompt_tokens"] = int(fp.get("prompt_tokens") or 0)
                     step_entry["completion_tokens"] = int(fp.get("completion_tokens") or 0)
+                    step_entry["reasoning_tokens"] = int(fp.get("reasoning_tokens") or 0)
                     step_entry["total_tokens"] = int(fp.get("total_tokens") or 0)
                     step_entry["cached_tokens"] = int(fp.get("cached_tokens") or 0)
+                    step_entry["cache_hit_rate"] = (
+                        round(step_entry["cached_tokens"] / step_entry["prompt_tokens"], 4)
+                        if step_entry["prompt_tokens"] > 0
+                        else 0.0
+                    )
+                    step_entry["reasoning_ratio"] = (
+                        round(step_entry["reasoning_tokens"] / step_entry["completion_tokens"], 4)
+                        if step_entry["completion_tokens"] > 0
+                        else 0.0
+                    )
                     step_entry["latency_ms"] = int(fp.get("latency_ms") or 0)
         except Exception:
             pass

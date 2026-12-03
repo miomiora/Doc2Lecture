@@ -185,10 +185,11 @@ def parse_retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
-def _extract_usage_tokens(resp: Any) -> tuple[int, int, int, int]:
+def _extract_usage_tokens(resp: Any) -> tuple[int, int, int, int, int]:
+    """Return (prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens)."""
     usage = getattr(resp, "usage", None)
     if usage is None:
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
     prompt_t = int(getattr(usage, "prompt_tokens", 0) or 0)
     comp_t = int(getattr(usage, "completion_tokens", 0) or 0)
     total_t = int(getattr(usage, "total_tokens", 0) or (prompt_t + comp_t))
@@ -198,7 +199,43 @@ def _extract_usage_tokens(resp: Any) -> tuple[int, int, int, int]:
         cached_t = int(getattr(details, "cached_tokens", 0) or 0)
     elif hasattr(usage, "prompt_cache_hit_tokens"):
         cached_t = int(getattr(usage, "prompt_cache_hit_tokens", 0) or 0)
-    return prompt_t, comp_t, total_t, cached_t
+    reasoning_t = 0
+    comp_details = getattr(usage, "completion_tokens_details", None)
+    if comp_details is not None:
+        reasoning_t = int(getattr(comp_details, "reasoning_tokens", 0) or 0)
+    elif hasattr(usage, "reasoning_tokens"):
+        reasoning_t = int(getattr(usage, "reasoning_tokens", 0) or 0)
+    return prompt_t, comp_t, total_t, cached_t, reasoning_t
+
+
+def _build_reasoning_kwargs(base_url: str, model: str, effort: str | None) -> dict[str, Any]:
+    """Build vendor-aware reasoning/thinking control kwargs for OpenAI-compatible Chat Completions."""
+    eff = (effort or "").strip().lower()
+    if not eff or eff == "auto":
+        return {}
+    url_low = (base_url or "").lower()
+    mod_low = (model or "").lower()
+
+    if "deepseek.com" in url_low or "deepseek" in mod_low:
+        if eff == "none":
+            return {
+                "reasoning_effort": "none",
+                "extra_body": {"thinking": {"type": "disabled"}},
+            }
+        # DeepSeek V4 supports low / high / max (medium maps to high upstream)
+        ds_eff = eff if eff in ("low", "high", "max") else "high"
+        return {
+            "reasoning_effort": ds_eff,
+            "extra_body": {"thinking": {"type": "enabled"}},
+        }
+
+    if "minimax" in url_low or "minimax" in mod_low:
+        # MiniMax-M3.1-Flash requires adaptive thinking and rejects "none"/disabled with HTTP 400;
+        # clamping "none" -> "low" keeps latency & thinking tokens minimal without 400 rejections.
+        mm_eff = "low" if eff == "none" else eff
+        return {"reasoning_effort": mm_eff}
+
+    return {"reasoning_effort": eff}
 
 
 def _log_to_active_job(msg: str) -> None:
@@ -287,6 +324,7 @@ class OpenAICompatClient:
                 max_retries=0,
             )
         self._json_object_supported: bool = config.structured_mode in ("auto", "json_object")
+        self._reasoning_param_supported: dict[str, bool] = {}
         self._quota_locks: dict[str, asyncio.Lock] = {}
         self._quota_recovered_at: dict[str, float] = {}
 
@@ -428,7 +466,7 @@ class OpenAICompatClient:
                                 max_tokens=1,
                                 temperature=0.0,
                             )
-                        pt, ct, tt, cached_t = _extract_usage_tokens(probe_resp)
+                        pt, ct, tt, cached_t, reasoning_t = _extract_usage_tokens(probe_resp)
                         append_llm_audit(
                             role=f"{role}:quota_probe",
                             base_url=base_url,
@@ -436,6 +474,7 @@ class OpenAICompatClient:
                             model_actual=str(getattr(probe_resp, "model", "") or model),
                             prompt_tokens=pt,
                             completion_tokens=ct,
+                            reasoning_tokens=reasoning_t,
                             total_tokens=tt,
                             cached_tokens=cached_t,
                             latency_ms=0,
@@ -496,7 +535,7 @@ class OpenAICompatClient:
                 ):
                     resp = await client.chat.completions.create(**kwargs)
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                pt, ct, tt, cached_t = _extract_usage_tokens(resp)
+                pt, ct, tt, cached_t, reasoning_t = _extract_usage_tokens(resp)
                 actual_model = str(getattr(resp, "model", "") or model)
                 if job is not None and hasattr(job, "set_current_model"):
                     try:
@@ -510,6 +549,7 @@ class OpenAICompatClient:
                     model_actual=actual_model,
                     prompt_tokens=pt,
                     completion_tokens=ct,
+                    reasoning_tokens=reasoning_t,
                     total_tokens=tt,
                     cached_tokens=cached_t,
                     latency_ms=latency_ms,
@@ -580,7 +620,8 @@ class OpenAICompatClient:
         response_model: type[TModel],
     ) -> TModel:
         model = self.config.model_for_role(role)
-        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, indent=2)
+        # Compact JSON Schema saves ~25-35% prompt tokens on every structured call without losing semantics
+        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         full_system = (
             f"{system_prompt.strip()}\n\n"
             "【输出格式硬约束】\n"
@@ -638,7 +679,8 @@ class OpenAICompatClient:
         response_model: type[TModel],
     ) -> TModel:
         model = self.config.model_for_role(role)
-        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, indent=2)
+        base_url = self.config.resolve_base_url_for_role(role)
+        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         content_parts: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
         for img_path in image_paths[:8]:
             if img_path.exists():
@@ -647,22 +689,32 @@ class OpenAICompatClient:
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
                 )
 
-        resp = await self._execute_completion(
-            role=role,
-            model=model,
-            kwargs={
-                "model": model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": f"{system_prompt.strip()}\n仅输出符合此 JSON Schema 的 JSON：\n{schema_json}",
-                    },
-                    {"role": "user", "content": content_parts},
-                ],
-                "temperature": self.config.temperature,
-                "max_tokens": self.config.max_tokens,
-            },
-        )
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f"{system_prompt.strip()}\n仅输出符合此 JSON Schema 的 JSON：\n{schema_json}",
+                },
+                {"role": "user", "content": content_parts},
+            ],
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens_for_role(role),
+        }
+        r_key = f"{base_url}|{model}"
+        effort = self.config.reasoning_effort_for_role(role)
+        if effort and self._reasoning_param_supported.get(r_key, True):
+            kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
+        try:
+            resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
+        except APIStatusError as exc:
+            if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
+                self._reasoning_param_supported[r_key] = False
+                kwargs.pop("reasoning_effort", None)
+                kwargs.pop("extra_body", None)
+                resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
+            else:
+                raise
         raw = resp.choices[0].message.content or "{}"
         return response_model.model_validate_json(extract_json_payload(raw))
 
@@ -672,35 +724,51 @@ class OpenAICompatClient:
         model: str,
         messages: list[dict[str, str]],
         want_json: bool,
+        *,
+        reasoning_override: str | None = None,
     ) -> str:
         use_json_fmt = want_json and self._json_object_supported and self.config.structured_mode != "prompt_only"
+        base_url = self.config.resolve_base_url_for_role(role)
+        r_key = f"{base_url}|{model}"
+        effort = reasoning_override if reasoning_override is not None else self.config.reasoning_effort_for_role(role)
+        apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
+        max_tok = self.config.max_tokens_for_role(role)
+
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": max_tok,
+        }
+        if use_json_fmt:
+            kwargs["response_format"] = {"type": "json_object"}
+        if apply_reasoning:
+            kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
+
         try:
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "temperature": self.config.temperature,
-                "max_tokens": self.config.max_tokens,
-            }
-            if use_json_fmt:
-                kwargs["response_format"] = {"type": "json_object"}
             resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
             return resp.choices[0].message.content or ""
         except APIStatusError as exc:
-            if exc.status_code in (400, 422) and self.config.max_tokens > 32768 and "max_tokens" in str(exc).lower():
+            err_low = str(exc).lower()
+            if exc.status_code in (400, 422) and max_tok > 32768 and "max_tokens" in err_low:
                 self.config.max_tokens = 32768
-                return await self._chat_call(role=role, model=model, messages=messages, want_json=want_json)
+                return await self._chat_call(
+                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=reasoning_override
+                )
+            # Graceful downgrade if a provider rejects disabling thinking ("none") or rejects reasoning_effort/thinking altogether
+            if apply_reasoning and exc.status_code in (400, 422) and "response_format" not in err_low and "json_object" not in err_low:
+                if effort == "none" and any(tok in err_low for tok in ("adaptive", "cannot disable", "thinking", "must be enabled")):
+                    return await self._chat_call(
+                        role=role, model=model, messages=messages, want_json=want_json, reasoning_override="low"
+                    )
+                self._reasoning_param_supported[r_key] = False
+                return await self._chat_call(
+                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=""
+                )
             # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
             if use_json_fmt and exc.status_code in (400, 422) and self.config.structured_mode == "auto":
                 self._json_object_supported = False
-                resp = await self._execute_completion(
-                    role=role,
-                    model=model,
-                    kwargs={
-                        "model": model,
-                        "messages": messages,
-                        "temperature": self.config.temperature,
-                        "max_tokens": self.config.max_tokens,
-                    },
+                return await self._chat_call(
+                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=reasoning_override
                 )
-                return resp.choices[0].message.content or ""
             raise

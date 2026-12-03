@@ -582,11 +582,21 @@ def cmd_audit(
     summary = summarize_project_audit(pdir, recent_limit=20)
     totals = summary["totals"]
 
+    hit_pct = float(totals.get("cache_hit_rate") or 0.0) * 100.0
+    reason_t = int(totals.get("reasoning_tokens") or 0)
+    cost_line = ""
+    if totals.get("estimated_cost_rmb_offpeak") is not None:
+        cost_line = (
+            f"\n估算费用（DeepSeek 官方价）：空闲 5 折约 ¥{totals['estimated_cost_rmb_offpeak']:.2f} "
+            f"/ 高峰约 ¥{totals['estimated_cost_rmb_peak']:.2f}"
+        )
+
     console.print(
         Panel(
             f"账本文件：{summary['ledger_path']}\n"
             f"总调用次数：{totals['calls']}（成功 {totals['success_calls']} / 失败 {totals['failed_calls']}）\n"
-            f"总 Token：{totals['total_tokens']:,}（输入 {totals['prompt_tokens']:,} / 输出 {totals['completion_tokens']:,} / 缓存命中 {totals['cached_tokens']:,}）\n"
+            f"总 Token：{totals['total_tokens']:,}（输入 {totals['prompt_tokens']:,} / 输出 {totals['completion_tokens']:,}"
+            f" / 思考 {reason_t:,} / 缓存命中 {totals['cached_tokens']:,} [{hit_pct:.1f}%]）{cost_line}\n"
             f"使用模型：{', '.join(totals['models']) or '暂无记录'}",
             title=f"LLM 消耗与模型指纹审计 · {project_id}",
         )

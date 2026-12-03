@@ -126,6 +126,30 @@ def upsert_dotenv_file(dotenv_path: Path, updates: dict[str, str | None]) -> Non
 
 VISUAL_LLM_ROLES = {"visual_coder", "visual_qa"}
 
+ReasoningEffort = Literal["auto", "none", "low", "medium", "high", "max"]
+
+_VALID_REASONING_EFFORTS: set[str] = {"auto", "none", "low", "medium", "high", "max"}
+
+DEFAULT_ROLE_MAX_TOKENS: dict[str, int] = {
+    "book_analyst": 16384,
+    "curriculum_architect": 32768,
+    "curriculum_auditor": 8192,
+    "script_writer": 16384,
+    "script_auditor": 4096,
+    "storyboard_designer": 16384,
+    "visual_coder": 16384,
+    "visual_qa": 4096,
+}
+
+
+def _normalize_reasoning_effort(raw: str | None) -> str | None:
+    val = (raw or "").strip().lower()
+    if not val or val == "auto":
+        return None
+    if val in _VALID_REASONING_EFFORTS:
+        return val
+    return None
+
 
 class LLMConfig(BaseModel):
     base_url: str = "https://api.deepseek.com"
@@ -137,8 +161,14 @@ class LLMConfig(BaseModel):
     visual_api_key_env: str = "D2L_VISUAL_LLM_API_KEY"
     visual_api_key: str | None = None
     role_models: dict[str, str | None] = Field(default_factory=dict)
+    # Per-role reasoning/thinking intensity ("auto" | "none" | "low" | "medium" | "high" | "max").
+    # Default "low" prevents DeepSeek-V4 (default high) and MiniMax-M3.1-Flash (default max) from
+    # burning 20k-40k hidden reasoning tokens on routine code/JSON generation.
+    reasoning_effort: ReasoningEffort = "low"
+    role_reasoning_effort: dict[str, ReasoningEffort | None] = Field(default_factory=dict)
+    role_max_tokens: dict[str, int | None] = Field(default_factory=dict)
     temperature: float = 0.2
-    max_tokens: int = 8192
+    max_tokens: int = 32768
     timeout_seconds: float = 240.0
     max_retries: int = 2
     transient_max_retries: int = 4
@@ -206,6 +236,39 @@ class LLMConfig(BaseModel):
                 return _normalize_model_id(vis_coder, b_url)
         return _normalize_model_id(self.default_model, b_url)
 
+    def reasoning_effort_for_role(self, role: str) -> str | None:
+        """Resolve effective reasoning_effort for a role (None means omit parameter / provider default)."""
+        explicit = self.role_reasoning_effort.get(role)
+        if explicit is not None:
+            return _normalize_reasoning_effort(explicit)
+        if role not in self.role_reasoning_effort:
+            env_role = os.environ.get(f"D2L_LLM_REASONING_EFFORT_{role.upper()}", "").strip()
+            if env_role:
+                return _normalize_reasoning_effort(env_role)
+        if role == "visual_qa":
+            vis_eff = self.role_reasoning_effort.get("visual_coder")
+            if vis_eff is not None:
+                return _normalize_reasoning_effort(vis_eff)
+        # Global one-shot curriculum planning benefits from higher reasoning when user hasn't explicitly overridden it
+        if (
+            role == "curriculum_architect"
+            and "reasoning_effort" not in self.model_fields_set
+            and not os.environ.get("D2L_LLM_REASONING_EFFORT", "").strip()
+        ):
+            return "high"
+        return _normalize_reasoning_effort(self.reasoning_effort)
+
+    def max_tokens_for_role(self, role: str) -> int:
+        """Resolve per-role output token cap bounded by global max_tokens to prevent runaway thinking."""
+        explicit_cap = self.role_max_tokens.get(role)
+        if explicit_cap is not None and int(explicit_cap) > 0:
+            cap = int(explicit_cap)
+        else:
+            cap = DEFAULT_ROLE_MAX_TOKENS.get(role, self.max_tokens)
+        if self.max_tokens > 0:
+            return min(int(self.max_tokens), cap)
+        return cap
+
 
 TTSProvider = Literal["local", "openai_compat", "dashscope", "minimax"]
 ASRProvider = Literal["local", "openai_compat", "dashscope", "disabled"]
@@ -265,6 +328,9 @@ class PipelineConfig(BaseModel):
     max_stage4_asset_repair_rounds: int = 3
     storyboard_mode: Literal["fast", "pro"] = "fast"
     enable_vision_qa: bool = False
+    unified_script_audit: bool = True
+    enable_deterministic_card_templates: bool = True
+    stage4_cache_warmup: bool = True
     default_transition_type: Literal["cut", "fade"] = "fade"
     default_transition_ms: int = 300
     max_scene_seconds_fast: float = 24.0
@@ -531,12 +597,20 @@ def load_app_config(
     if proj_env.get(str(llm_data.get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY"), "").strip():
         llm_data["visual_api_key"] = proj_env[str(llm_data.get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY")].strip()
     role_models = llm_data.setdefault("role_models", {})
+    role_efforts = llm_data.setdefault("role_reasoning_effort", {})
     combined_env = {**os.environ, **proj_env}
+    if _get_env("D2L_LLM_REASONING_EFFORT").lower() in _VALID_REASONING_EFFORTS:
+        llm_data["reasoning_effort"] = _get_env("D2L_LLM_REASONING_EFFORT").lower()
     for env_k, env_v in combined_env.items():
         if env_k.startswith("D2L_LLM_MODEL_") and env_v.strip():
             role_name = env_k[len("D2L_LLM_MODEL_") :].lower()
             if role_name:
                 role_models[role_name] = env_v.strip()
+        elif env_k.startswith("D2L_LLM_REASONING_EFFORT_") and env_v.strip():
+            role_name = env_k[len("D2L_LLM_REASONING_EFFORT_") :].lower()
+            low_v = env_v.strip().lower()
+            if role_name and low_v in _VALID_REASONING_EFFORTS:
+                role_efforts[role_name] = low_v
 
     # Apply .env / process environment TTS & ASR overrides
     tts_data = data.setdefault("tts", {})
