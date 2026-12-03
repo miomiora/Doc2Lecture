@@ -1,4 +1,4 @@
-"""Stage 4 schemas: Produced visual assets, video compose report, and 8022 media QA."""
+"""Stage 4 schemas: Produced visual assets, video compose report, and local media QA."""
 
 from __future__ import annotations
 

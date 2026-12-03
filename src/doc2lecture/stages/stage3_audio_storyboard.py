@@ -1,4 +1,4 @@
-"""Stage 3 (Audio-First): 8020 Audio & Alignment -> Pluggable Storyboard (Fast SVG / Pro Hook) -> Timeline & SRT."""
+"""Stage 3 (Audio-First): Local Qwen3-TTS/ASR Audio & Alignment -> Pluggable Storyboard (Fast SVG / Pro Dynamic) -> Timeline & SRT."""
 
 from __future__ import annotations
 
@@ -350,7 +350,7 @@ class FastSvgStoryboardStrategy(StoryboardStrategy):
 
 
 class ProDynamicStoryboardStrategy(StoryboardStrategy):
-    """Pro mode: pre-sliced real-time scene slots + dynamic Remotion (8024) & HTML renderAt (8023) storyboard."""
+    """Pro mode: pre-sliced real-time scene slots + dynamic Remotion (motion_render) & HTML renderAt (visual_render) storyboard."""
 
     async def generate(
         self,
@@ -473,7 +473,7 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 )
             )
 
-        # Ensure at least one flagship scene uses 8024 Remotion if duration permits
+        # Ensure at least one flagship scene uses Remotion (motion_render) if duration permits
         if remotion_count == 0 and assets and assets[0].duration_ms <= 58_000:
             assets[0].asset_type = "remotion_motion"
 
@@ -543,7 +543,7 @@ async def run_stage3_audio_and_storyboard(
     mode = mode_override or config.pipeline.storyboard_mode
 
     # -------------------------------------------------------------------------
-    # C1 (Audio-First): Call 8020 /audio/pipeline -> Real durations + Word Alignments
+    # C1 (Audio-First): Run local Qwen3-TTS/ASR audio pipeline -> Real durations + Word Alignments
     # -------------------------------------------------------------------------
     audio_manifest_path = s3_dir / "audio_manifest.json"
     verify_path = s3_dir / "transcript_verify.json"
@@ -586,21 +586,21 @@ async def run_stage3_audio_and_storyboard(
         # Enforce hard audio gates from toolchain rules
         failed_pids = [p.paragraph_id for p in audio_manifest.paragraphs if p.status == "FAILED"]
         if failed_pids:
-            msg = f"8020 reported FAILED audio paragraphs: {failed_pids}"
+            msg = f"本地语音引擎 (Qwen3-TTS) 存在合成失败段落：{failed_pids}"
             mark_step_finished(rec_c1, TaskStatus.FAILED, error_message=msg)
             l_status.save(lesson_dir)
             raise GateError("C1_audio_status", [msg])
 
         if verify_report.transcript_recommendation == "regenerate":
-            msg = f"8020 ASR verification recommends regenerate: {verify_report.term_mismatches}"
+            msg = f"本地语音校验 (Qwen3-ASR) 建议重新生成：{verify_report.term_mismatches}"
             mark_step_finished(rec_c1, TaskStatus.FAILED, [audio_manifest_path, verify_path], error_message=msg)
             l_status.save(lesson_dir)
             raise GateError("C1_audio_asr_regenerate", [msg])
 
         if verify_report.transcript_recommendation == "manual_review" and not l_status.audio_review_accepted:
             msg = (
-                f"8020 ASR reported `manual_review` (term_mismatches={verify_report.term_mismatches}). "
-                f"Listen to {s3_dir / 'narration.wav'} and re-run with `--accept-audio-review` if acceptable."
+                f"本地语音校验 (Qwen3-ASR) 返回 manual_review（术语差异={verify_report.term_mismatches}）。"
+                f"请试听 {s3_dir / 'narration.wav'}，确认无误后在界面点「放行配音」或使用 `--accept-audio-review` 续跑。"
             )
             mark_step_finished(rec_c1, TaskStatus.NEEDS_REVIEW, [audio_manifest_path, verify_path], error_message=msg)
             l_status.current_stage = "stage3_audio_needs_review"

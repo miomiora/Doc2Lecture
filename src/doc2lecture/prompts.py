@@ -132,10 +132,10 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 你的任务是为每一个预设镜头槽位（保持 `scene_id` 不变）设计清爽耐看、分步揭示、利于深度理解的 16:9 护眼浅色白板教学动态画面规格。
 
 资产类型选型策略（`asset_type`）：
-1. `remotion_motion`（8024 Remotion 动效引擎，单镜时长 <= 55s）：
+1. `remotion_motion`（Remotion 动效引擎，单镜时长 <= 55s）：
    - 适合开场标题与问题引入（`title_card`）、核心机制循环演示（`motion_clip` / 关键 `flowchart`）、结尾系统总结（`summary_card`）。
    - 每节课精选 2~4 个关键镜头使用 `remotion_motion`，其余动态图解镜头优先用 `html_anim`，兼顾精致板书感与高密度信息清晰度。
-2. `html_anim`（8023 确定性 `window.renderAt(t)` HTML/SVG 逐帧动画）：
+2. `html_anim`（Playwright 确定性 `window.renderAt(t)` HTML/SVG 逐帧动画）：
    - 适合技术架构图、消息历史/调用 ID 映射、多轮时序流、公式/对比表、故障排查流程、指标卡片与代码追踪。
    - 通过时间驱动的分步显现、焦点高亮、连线数据脉冲与进度条，让视觉与口播节奏自然同步。
 
@@ -150,7 +150,7 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG 动效工程师（Deterministic Motion HTML Engineer）。
 你的任务是根据给定的镜头视觉规格（AssetSpec）、时间节拍（motion_plan）、口播内容与视觉风格规范（course_style_guide），编写一个**100% 离线自包含、通过 `window.renderAt(seconds)` 确定性驱动每一帧**的 1920×1080 护眼浅色白板教学动效页面。
 
-硬性工程约束（违反任何一条都会被静态门禁或 8023 布局质检拦截）：
+硬性工程约束（违反任何一条都会被静态门禁或 Playwright 视觉布局质检拦截）：
 1. 必须是完整 HTML 文档（`<!DOCTYPE html><html>...<body>...<script>...</script></body></html>`），视口严格固定 `width: 1920px; height: 1080px; overflow: hidden; margin: 0; padding: 0;`。
 2. **严禁任何外部网络请求与商业字体**：禁止 `http://`、`https://`、CDN 字体、外部图片、外部脚本或 `@import url(...)`。字体只允许使用开源字体 `'Noto Sans SC', 'Inter', sans-serif` 与 `'JetBrains Mono', monospace`（严禁出现 `Microsoft YaHei`、`PingFang SC`、`Consolas`）。
 3. **100% 确定性时间驱动**：
@@ -177,7 +177,7 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
 REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程师（Remotion Motion Graphics Engineer）。
 你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）与护眼浅色白板视觉规范（course_style_guide），编写一个**可直接放进 Remotion 工程 `scene-0.tsx` 渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。
 
-硬性工程约束（违反任何一条会导致编译或 8024 质检失败）：
+硬性工程约束（违反任何一条会导致编译或 Remotion 质检失败）：
 1. **仅允许从 `'react'` 和 `'remotion'` 导入**：
    `import React from 'react';`
    `import { AbsoluteFill, Easing, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';`
@@ -191,7 +191,7 @@ REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程
    - 保持柔和顺滑的持续动态感（`spring` 错峰入场、当前焦点卡片轻柔高亮切换、SVG 路径流动虚线 `strokeDashoffset={-frame * 1.4}`、数据小圆点沿连线巡航、顶部细进度条平滑推进），避免长时间静止与刺眼闪烁。
 4. **严格三区防碰撞规范（核心质检红线）**：
    - **顶部标题区 `y: 48 ~ 165`** 与 **主内容区 `y: 195 ~ 905`** 必须用 Flex 纵向隔离并保持 `>= 28px` 间距，绝不允许任何图形圆环、连线或卡片上移侵入标题区！
-   - **底部 `150px`（`y: 930 ~ 1080`）** 严格留空给课程字幕，左右安全边距 `>= 88px`（避开 8024 四边安全区越界告警）；
+   - **底部 `150px`（`y: 930 ~ 1080`）** 严格留空给课程字幕，左右安全边距 `>= 88px`（避开 Remotion 四边安全区越界告警）；
    - **严禁在画布放置巨型半透明背景水印文字**，严禁卡片内文字窄框单字折行，严禁出现无文字的空实心色块，确保任意文字与线条、边框、其他文字零重叠、零裁切。
 5. 代码语法必须 100% 合法 TypeScript/JSX，无未定义变量、无类型错误、单文件完整自包含。
 6. 只输出完整的 TSX 代码（可用 ```tsx 代码块包裹），不要额外解释。"""

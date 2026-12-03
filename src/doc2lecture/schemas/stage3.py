@@ -1,4 +1,4 @@
-"""Stage 3 schemas: Audio alignment (8020), Storyboard, AssetManifest, Timeline (8021), and SRT."""
+"""Stage 3 schemas: Audio alignment (Qwen3-TTS/ASR), Storyboard, AssetManifest, Timeline (FFmpeg), and SRT."""
 
 from __future__ import annotations
 
@@ -162,7 +162,7 @@ class TimelineSubtitles(BaseModel):
 
 
 class Timeline(BaseModel):
-    """Exact payload consumed by 8021 /video/compose."""
+    """Exact payload consumed by local video_production FFmpeg composer."""
 
     lesson_id: str
     profile: str = "1080p30"

@@ -1,4 +1,4 @@
-"""Deterministic millisecond compiler for 8021 timeline.json and UTF-8 SRT subtitles."""
+"""Deterministic millisecond compiler for local FFmpeg timeline.json and UTF-8 SRT subtitles."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def align_paragraph_subtitles(
 
     # Match aligned words monotonically onto character offsets of cleaned narration
     word_char_anchors: list[tuple[int, int, int]] = []  # (char_pos, abs_start_ms, abs_end_ms)
-    # Detect whether word timestamps in 8020 alignment are paragraph-relative or lesson-absolute
+    # Detect whether word timestamps in audio alignment are paragraph-relative or lesson-absolute
     first_w_start = aligned_words[0].start_ms
     last_w_end = aligned_words[-1].end_ms
     is_relative = (p_start > 500 and first_w_start < p_start and last_w_end <= (p_end - p_start) + 200)
@@ -189,7 +189,7 @@ def compile_timeline_and_srt(
     subtitle_mode: str = "burn",
     max_subtitle_chars: int = 24,
 ) -> tuple[Timeline, list[SubtitleEntry], str, TimelineValidationReport]:
-    """Compile zero-drift 8021 timeline.json and aligned SRT subtitles."""
+    """Compile zero-drift video timeline.json and aligned SRT subtitles."""
     errors: list[str] = []
     warnings: list[str] = []
 

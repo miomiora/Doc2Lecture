@@ -59,7 +59,7 @@ class ParagraphSourceRef(BaseModel):
 
 
 class ScriptParagraph(BaseModel):
-    """Unified paragraph unit using P-xxx ID across Script, Audio (8020), and Storyboard."""
+    """Unified paragraph unit using P-xxx ID across Script, Audio (Qwen3-TTS/ASR), and Storyboard."""
 
     paragraph_id: str  # P-001
     segment_title: str
