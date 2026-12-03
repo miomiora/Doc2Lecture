@@ -212,7 +212,7 @@ class PipelineConfig(BaseModel):
     stage4_llm_concurrency: int = 3
     max_stage1_repair_rounds: int = 3
     max_stage2_repair_rounds: int = 3
-    max_stage4_asset_repair_rounds: int = 2
+    max_stage4_asset_repair_rounds: int = 3
     storyboard_mode: Literal["fast", "pro"] = "fast"
     enable_vision_qa: bool = False
     default_transition_type: Literal["cut", "fade"] = "fade"

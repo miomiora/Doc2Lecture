@@ -1,4 +1,4 @@
-"""Stage 4: Isolated Per-Asset Generation & Render -> 8021 Video Compose -> 8022 QA & Optional Vision QA."""
+"""Stage 4: Isolated Per-Asset Generation & Visual/Motion Render -> Local FFmpeg Compose -> Media QA & Optional Vision QA."""
 
 from __future__ import annotations
 
@@ -176,6 +176,23 @@ async def _audit_asset_visuals(
     return False, feedback
 
 
+def _format_repair_block(prev_code: str, error_feedback: str, lang: str, max_chars: int = 18000) -> str:
+    """Attach exact error diagnostics and line-numbered previous code for surgical LLM self-repair."""
+    if not error_feedback:
+        return ""
+    block = f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
+    if prev_code.strip():
+        lines = prev_code.splitlines()
+        numbered = "\n".join(f"{i + 1:03d}: {ln}" for i, ln in enumerate(lines))
+        if len(numbered) > max_chars:
+            numbered = numbered[:max_chars] + "\n... (truncated)"
+        block += (
+            "\n\n【上一次生成的源码（请严格依据上述报错行号/元素做最小精准修复，并输出完整可运行的最终源码，不要推倒重写引入新问题）】\n"
+            f"```{lang}\n{numbered}\n```"
+        )
+    return block
+
+
 async def _produce_single_asset(
     lesson_id: str,
     asset: AssetSpec,
@@ -192,8 +209,9 @@ async def _produce_single_asset(
     enable_vision_qa: bool = False,
     llm_sem: asyncio.Semaphore | None = None,
     on_status: Callable[[str], None] | None = None,
+    allow_svg_fallback: bool = True,
 ) -> ProducedAsset:
-    """Isolated single-asset context: generate code -> static safety gate -> 8023/8024 render -> Vision QA -> self-repair."""
+    """Isolated single-asset context: generate code -> static safety gate -> visual/motion render -> Vision QA -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
     related_kps = [kp_lookup[kid] for kid in asset.knowledge_ids if kid in kp_lookup]
     narration_block = f"对应镜头口播原文：\n{scene.narration}\n" if scene else ""
@@ -222,8 +240,64 @@ async def _produce_single_asset(
             expected_tag=expected_tag,
         )
 
+    async def _try_static_svg_fallback(orig_type: str, orig_error: str) -> ProducedAsset | None:
+        """Last-resort clean static SVG fallback when dynamic HTML/Remotion fails all code-repair rounds."""
+        if not allow_svg_fallback or not hasattr(media, "render_svg"):
+            return None
+        _say(
+            f"⚠ [D1] {asset.asset_id} ({orig_type}) 多次动效修复仍未通过，自动降级生成静态白板 SVG 保底出片..."
+        )
+        svg_file = project_assets_dir / f"{asset.asset_id}.svg"
+        fb_code_err = ""
+        fb_prev_code = ""
+        for fb_attempt in range(2):
+            fb_prompt = (
+                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"当前待制作视觉资产规格（AssetSpec，已降级为清晰静态白板 SVG）：\n{asset.model_dump_json(indent=2)}\n\n"
+                f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{_format_repair_block(fb_prev_code, fb_code_err, 'svg')}"
+            )
+            try:
+                svg_code = await _call_code_llm(SVG_VISUAL_CODER_SYSTEM, fb_prompt, "svg")
+            except (asyncio.CancelledError, FatalLLMAuthError):
+                raise
+            except Exception:
+                return None
+            fb_prev_code = svg_code
+            st_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
+            if st_errs:
+                fb_code_err = "静态 SVG 校验未通过：\n- " + "\n- ".join(st_errs)
+                continue
+            svg_file.write_text(svg_code, encoding="utf-8")
+            try:
+                rendered_png, timeline_rel = await media.render_svg(
+                    lesson_id=lesson_id,
+                    asset_id=asset.asset_id,
+                    svg_code=svg_code,
+                    project_assets_dir=project_assets_dir,
+                )
+                _say(f"✓ [D1] {asset.asset_id} 静态白板 SVG 保底渲染成功（后续可随时在工坊单镜重绘升级动效）")
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="svg",
+                    source_code_path=str(svg_file),
+                    rendered_path=str(rendered_png),
+                    staged_timeline_source_type="image",
+                    staged_timeline_rel_path=timeline_rel,
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=asset.duration_ms,
+                    render_status="SUCCESS",
+                    repair_attempts=max_repair_rounds + 1 + fb_attempt,
+                    error_message=f"fallback_from_{orig_type}: {orig_error[:240]}",
+                )
+            except Exception as exc:
+                fb_code_err = f"视觉渲染引擎 (Playwright/SVG) 渲染失败：{exc}"
+        return None
+
     # -------------------------------------------------------------------------
-    # Branch A: Static SVG -> 8023 /render/svg -> PNG
+    # Branch A: Static SVG -> visual_render (Playwright) -> PNG
     # -------------------------------------------------------------------------
     if asset.asset_type == "svg":
         svg_file = project_assets_dir / f"{asset.asset_id}.svg"
@@ -254,15 +328,17 @@ async def _produce_single_asset(
                 render_status="SUCCESS",
             )
 
-        error_feedback = ""
+        code_error_feedback = ""
+        prev_code = ""
+        last_error = ""
+        llm_error_count = 0
         for attempt in range(max_repair_rounds + 1):
             prompt = (
                 f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
                 f"当前待制作视觉资产规格（AssetSpec）：\n{asset.model_dump_json(indent=2)}\n\n"
                 f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'svg')}"
             )
-            if error_feedback:
-                prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
 
             _say(f"[D1] {asset.asset_id} (svg): 调用视觉大模型生成代码中（第 {attempt + 1} 次）...")
             try:
@@ -270,12 +346,19 @@ async def _produce_single_asset(
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
-                error_feedback = f"视觉大模型生成 SVG 异常（{type(exc).__name__}）：{exc}"
-                _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                llm_error_count += 1
+                last_error = f"视觉大模型生成 SVG 异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次 LLM 失败：{str(exc)[:100]}")
+                if llm_error_count >= 2:
+                    break
                 continue
+            llm_error_count = 0
+            prev_code = svg_code
             static_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
             if static_errs:
-                error_feedback = "静态 SVG 校验未通过：\n- " + "\n- ".join(static_errs)
+                code_error_feedback = "静态 SVG 校验未通过：\n- " + "\n- ".join(static_errs)
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次静态校验未通过：{static_errs[0][:120]}")
                 continue
 
             svg_file.write_text(svg_code, encoding="utf-8")
@@ -290,7 +373,9 @@ async def _produce_single_asset(
                 if enable_vision_qa and attempt < max_repair_rounds:
                     v_ok, v_fb = await _audit_asset_visuals(asset, scene, [rendered_png], llm)
                     if not v_ok:
-                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        code_error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        last_error = code_error_feedback
+                        _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
@@ -307,7 +392,9 @@ async def _produce_single_asset(
                     repair_attempts=attempt,
                 )
             except Exception as exc:
-                error_feedback = f"8023 /render/svg 渲染失败：{exc}"
+                code_error_feedback = f"视觉渲染引擎 (Playwright/SVG) 渲染失败：{exc}"
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次渲染/质检失败，自动修复：{str(exc)[:140]}")
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -319,11 +406,11 @@ async def _produce_single_asset(
             duration_ms=asset.duration_ms,
             render_status="FAILED",
             repair_attempts=max_repair_rounds,
-            error_message=error_feedback,
+            error_message=last_error or code_error_feedback,
         )
 
     # -------------------------------------------------------------------------
-    # Branch B: Deterministic HTML Animation -> 8023 /render/frames -> PNG sequence
+    # Branch B: Deterministic HTML Animation -> visual_render (Playwright) -> PNG sequence
     # -------------------------------------------------------------------------
     if asset.asset_type == "html_anim":
         html_file = project_assets_dir / f"{asset.asset_id}.html"
@@ -353,7 +440,11 @@ async def _produce_single_asset(
                 render_status="SUCCESS",
             )
 
-        error_feedback = ""
+        code_error_feedback = ""
+        prev_code = ""
+        last_error = ""
+        llm_error_count = 0
+        last_failure_was_llm = False
         dur_s = render_ms / 1000.0
         for attempt in range(max_repair_rounds + 1):
             prompt = (
@@ -362,9 +453,8 @@ async def _produce_single_asset(
                 f"{asset.model_dump_json(indent=2)}\n\n"
                 f"{narration_block}{cues_block}\n"
                 f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'html')}"
             )
-            if error_feedback:
-                prompt += f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
 
             _say(f"[D1] {asset.asset_id} (html_anim): 调用视觉大模型生成动效代码中（第 {attempt + 1} 次）...")
             try:
@@ -372,12 +462,21 @@ async def _produce_single_asset(
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
-                error_feedback = f"视觉大模型生成 HTML 动效异常（{type(exc).__name__}）：{exc}"
-                _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                llm_error_count += 1
+                last_failure_was_llm = True
+                last_error = f"视觉大模型生成 HTML 动效异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次 LLM 失败：{str(exc)[:100]}")
+                if llm_error_count >= 2:
+                    break
                 continue
+            llm_error_count = 0
+            last_failure_was_llm = False
+            prev_code = html_code
             static_errs = validate_html_anim_code(html_code)
             if static_errs:
-                error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
+                code_error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次静态校验未通过：{static_errs[0][:120]}")
                 continue
 
             html_file.write_text(html_code, encoding="utf-8")
@@ -397,7 +496,9 @@ async def _produce_single_asset(
                     probe_imgs = _pick_html_probe_frames(frames_dir)
                     v_ok, v_fb = await _audit_asset_visuals(asset, scene, probe_imgs, llm)
                     if not v_ok:
-                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        code_error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        last_error = code_error_feedback
+                        _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
@@ -414,7 +515,14 @@ async def _produce_single_asset(
                     repair_attempts=attempt,
                 )
             except Exception as exc:
-                error_feedback = f"8023 /render/frames 渲染失败：{exc}"
+                code_error_feedback = f"视觉渲染引擎 (Playwright/HTML 逐帧) 渲染失败：{exc}"
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次渲染/质检失败，自动修复：{str(exc)[:140]}")
+
+        if not last_failure_was_llm:
+            fb_res = await _try_static_svg_fallback("html_anim", last_error or code_error_feedback)
+            if fb_res is not None:
+                return fb_res
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -426,11 +534,11 @@ async def _produce_single_asset(
             duration_ms=render_ms,
             render_status="FAILED",
             repair_attempts=max_repair_rounds,
-            error_message=error_feedback,
+            error_message=last_error or code_error_feedback,
         )
 
     # -------------------------------------------------------------------------
-    # Branch C: Remotion Motion Graphics -> 8024 /motion/projects -> render -> QA -> MP4
+    # Branch C: Remotion Motion Graphics -> motion_render (WorkBuddy/Remotion) -> QA -> MP4
     # -------------------------------------------------------------------------
     if asset.asset_type == "remotion_motion":
         tsx_file = project_assets_dir / f"{asset.asset_id}.tsx"
@@ -458,7 +566,11 @@ async def _produce_single_asset(
                 render_status="SUCCESS",
             )
 
-        error_feedback = ""
+        code_error_feedback = ""
+        prev_code = ""
+        last_error = ""
+        llm_error_count = 0
+        last_failure_was_llm = False
         for attempt in range(max_repair_rounds + 1):
             prompt = (
                 f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
@@ -466,9 +578,8 @@ async def _produce_single_asset(
                 f"{asset.model_dump_json(indent=2)}\n\n"
                 f"{narration_block}{cues_block}\n"
                 f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'tsx')}"
             )
-            if error_feedback:
-                prompt += f"\n\n【上一次 Remotion 编译/渲染/质检报错（必须修复）】\n{error_feedback}"
 
             _say(f"[D1] {asset.asset_id} (remotion): 调用视觉大模型生成 TSX 代码中（第 {attempt + 1} 次）...")
             try:
@@ -476,12 +587,21 @@ async def _produce_single_asset(
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
-                error_feedback = f"视觉大模型生成 Remotion TSX 异常（{type(exc).__name__}）：{exc}"
-                _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次 LLM 失败，隔离重试：{str(exc)[:100]}")
+                llm_error_count += 1
+                last_failure_was_llm = True
+                last_error = f"视觉大模型生成 Remotion TSX 异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次 LLM 失败：{str(exc)[:100]}")
+                if llm_error_count >= 2:
+                    break
                 continue
+            llm_error_count = 0
+            last_failure_was_llm = False
+            prev_code = tsx_code
             static_errs = validate_remotion_tsx_code(tsx_code)
             if static_errs:
-                error_feedback = "静态 Remotion TSX 校验未通过：\n- " + "\n- ".join(static_errs)
+                code_error_feedback = "静态 Remotion TSX 校验未通过：\n- " + "\n- ".join(static_errs)
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次静态校验未通过：{static_errs[0][:120]}")
                 continue
 
             tsx_file.write_text(tsx_code, encoding="utf-8")
@@ -508,7 +628,9 @@ async def _produce_single_asset(
                     )
                     v_ok, v_fb = await _audit_asset_visuals(asset, scene, probe_imgs, llm)
                     if not v_ok:
-                        error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        code_error_feedback = f"多模态视觉质检发现排版/画面缺陷（必须针对性修复）：\n{v_fb}"
+                        last_error = code_error_feedback
+                        _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
                 return ProducedAsset(
                     asset_id=asset.asset_id,
@@ -525,7 +647,14 @@ async def _produce_single_asset(
                     repair_attempts=attempt,
                 )
             except Exception as exc:
-                error_feedback = f"8024 Remotion 渲染或质检失败：{exc}"
+                code_error_feedback = f"Remotion 动效引擎渲染或质检失败：{exc}"
+                last_error = code_error_feedback
+                _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次渲染/质检失败，自动修复：{str(exc)[:140]}")
+
+        if not last_failure_was_llm:
+            fb_res = await _try_static_svg_fallback("remotion_motion", last_error or code_error_feedback)
+            if fb_res is not None:
+                return fb_res
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -537,7 +666,7 @@ async def _produce_single_asset(
             duration_ms=duration_seconds * 1000,
             render_status="FAILED",
             repair_attempts=max_repair_rounds,
-            error_message=error_feedback,
+            error_message=last_error or code_error_feedback,
         )
 
     raise ValueError(f"Unsupported asset_type: {asset.asset_type}")
@@ -586,7 +715,7 @@ async def run_stage4_production(
     kp_lookup = {kp.knowledge_id: kp.model_dump() for kp in rel_kp.target_knowledge}
 
     # -------------------------------------------------------------------------
-    # D1: Per-Asset Isolated Generation & Rendering (8023)
+    # D1: Per-Asset Isolated Generation & Rendering (visual_render / motion_render)
     # -------------------------------------------------------------------------
     prod_assets_path = s4_dir / "production_assets.json"
     d1_inputs = [s3_dir / "asset_manifest.json", style_path]
@@ -666,7 +795,7 @@ async def run_stage4_production(
     l_status.save(lesson_dir)
 
     # -------------------------------------------------------------------------
-    # D2 + D3: Re-bind Timeline with exact staged asset paths -> 8021 Compose -> 8022 QA
+    # D2 + D3: Re-bind Timeline with exact staged asset paths -> video_production Compose -> media_qa QA
     # -------------------------------------------------------------------------
     d2_inputs = [prod_assets_path, s3_dir / "storyboard.json", s3_dir / "audio_manifest.json"]
     d2_hash = compute_inputs_hash(d2_inputs, {"profile": config.video.profile, "sub_mode": config.video.subtitle_mode})
@@ -702,7 +831,7 @@ async def run_stage4_production(
         delivery_dir=delivery_dir,
     )
 
-    # Validate & extract keyframes via 8022
+    # Validate & extract keyframes via local media_qa engine
     _emit("[D3] MP4 合成完成，正在执行音画同步质检与关键帧抽帧...", 92)
     qa_report, frames_manifest = await media.validate_and_extract_frames(
         lesson_id=lesson_id,
@@ -715,7 +844,7 @@ async def run_stage4_production(
     )
 
     if qa_report.overall_status == "FAIL":
-        msg = f"8022 media QA returned FAIL: {qa_report.anomalies}"
+        msg = f"本地成片质检引擎 (media_qa) 判定 FAIL：{qa_report.anomalies}"
         mark_step_finished(d2_rec, TaskStatus.FAILED, [delivered_mp4], error_message=msg)
         l_status.save(lesson_dir)
         raise GateError("D3_media_qa_fail", [msg])
@@ -745,7 +874,12 @@ async def run_stage4_production(
         if "local:ffmpeg+ffprobe" not in d2_fp.engines:
             d2_fp.engines.insert(0, "local:ffmpeg+ffprobe")
 
-    all_warnings = list(qa_report.warning_assessment) + vision_warnings
+    fallback_warnings = [
+        f"{a.asset_id}: 已自动降级为静态白板 SVG 保底出片（{a.error_message}）"
+        for a in produced_list
+        if a.error_message.startswith("fallback_from_")
+    ]
+    all_warnings = list(qa_report.warning_assessment) + vision_warnings + fallback_warnings
     final_manifest = ProductionManifest(
         project_id=project_dir.name,
         lesson_id=lesson_id,
@@ -771,7 +905,7 @@ async def run_stage4_production(
             f"- **字幕路径**：`{delivery_dir / 'lesson.srt'}`",
             f"- **分镜模式**：`{storyboard.mode}`",
             f"- **总时长**：{final_manifest.total_duration_ms / 1000:.2f}s（共 {final_manifest.scene_count} 个镜头，{final_manifest.asset_count} 个视觉资产）",
-            f"- **8022 质检结论**：`{qa_report.overall_status}`",
+            f"- **成片质检结论 (media_qa)**：`{qa_report.overall_status}`",
             f"- **文件 SHA256**：`{final_manifest.video_sha256}`",
             "",
             "## 质检告警说明",
