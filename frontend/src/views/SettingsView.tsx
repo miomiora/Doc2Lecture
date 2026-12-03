@@ -28,6 +28,7 @@ import type {
   ASRProvider,
   EnvHealth,
   JobRecord,
+  ReasoningEffort,
   SettingsResponse,
   StoryboardMode,
   TTSProvider,
@@ -152,6 +153,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   // Dual LLM config: Writing/Planning model vs Visual/Video Code model (independent Base URL + API Key)
   const [llmBaseUrl, setLlmBaseUrl] = useState('');
   const [llmDefaultModel, setLlmDefaultModel] = useState('');
+  const [llmBookAnalystModel, setLlmBookAnalystModel] = useState('');
   const [llmApiKeyInput, setLlmApiKeyInput] = useState('');
   const [showPrimaryKey, setShowPrimaryKey] = useState(false);
 
@@ -160,6 +162,13 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [llmVisualApiKeyInput, setLlmVisualApiKeyInput] = useState('');
   const [showVisualKey, setShowVisualKey] = useState(false);
   const [clearVisualKey, setClearVisualKey] = useState(false);
+
+  // Token & cost optimization controls
+  const [llmReasoningEffort, setLlmReasoningEffort] = useState<ReasoningEffort>('low');
+  const [llmVisualReasoningEffort, setLlmVisualReasoningEffort] = useState<ReasoningEffort>('low');
+  const [unifiedScriptAudit, setUnifiedScriptAudit] = useState(true);
+  const [enableDeterministicCardTemplates, setEnableDeterministicCardTemplates] = useState(true);
+  const [stage4CacheWarmup, setStage4CacheWarmup] = useState(true);
 
   const [terms, setTerms] = useState<Record<string, string>>({});
   const [newTerm, setNewTerm] = useState('');
@@ -192,8 +201,17 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
 
     setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
     setLlmDefaultModel(res.config.llm?.default_model || '');
+    setLlmBookAnalystModel(res.config.llm?.role_models?.book_analyst || '');
     setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
     setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
+    const eff = (res.config.llm?.reasoning_effort as ReasoningEffort) || 'low';
+    setLlmReasoningEffort(eff);
+    setLlmVisualReasoningEffort(
+      (res.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) || eff,
+    );
+    setUnifiedScriptAudit(res.config.pipeline?.unified_script_audit !== false);
+    setEnableDeterministicCardTemplates(res.config.pipeline?.enable_deterministic_card_templates !== false);
+    setStage4CacheWarmup(res.config.pipeline?.stage4_cache_warmup !== false);
     setTerms({ ...(res.pronunciation_terms || {}) });
   }
 
@@ -212,8 +230,18 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     data &&
       (llmBaseUrl.trim() !== (data.config.llm?.base_url || '').trim() ||
         llmDefaultModel.trim() !== (data.config.llm?.default_model || '').trim() ||
+        llmBookAnalystModel.trim() !== (data.config.llm?.role_models?.book_analyst || '').trim() ||
         llmVisualBaseUrl.trim() !== (data.config.llm?.visual_base_url || '').trim() ||
         llmVisualModel.trim() !== (data.config.llm?.role_models?.visual_coder || '').trim() ||
+        llmReasoningEffort !== ((data.config.llm?.reasoning_effort as ReasoningEffort) || 'low') ||
+        llmVisualReasoningEffort !==
+          ((data.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) ||
+            (data.config.llm?.reasoning_effort as ReasoningEffort) ||
+            'low') ||
+        unifiedScriptAudit !== (data.config.pipeline?.unified_script_audit !== false) ||
+        enableDeterministicCardTemplates !==
+          (data.config.pipeline?.enable_deterministic_card_templates !== false) ||
+        stage4CacheWarmup !== (data.config.pipeline?.stage4_cache_warmup !== false) ||
         llmApiKeyInput.trim() !== '' ||
         llmVisualApiKeyInput.trim() !== '' ||
         clearVisualKey),
@@ -269,6 +297,9 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           asset_concurrency: assetConcurrency,
           stage4_llm_concurrency: Math.min(assetConcurrency, stage4LlmConcurrency),
           enable_vision_qa: enableVisionQa,
+          unified_script_audit: unifiedScriptAudit,
+          enable_deterministic_card_templates: enableDeterministicCardTemplates,
+          stage4_cache_warmup: stage4CacheWarmup,
           tts_provider: ttsProvider,
           tts_base_url: ttsBaseUrl,
           tts_model: ttsModel,
@@ -284,11 +315,14 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           clear_asr_api_key: clearAsrKey,
           llm_base_url: llmBaseUrl,
           llm_default_model: llmDefaultModel,
+          llm_book_analyst_model: llmBookAnalystModel,
           llm_api_key: llmApiKeyInput.trim() || undefined,
           llm_visual_base_url: llmVisualBaseUrl,
           llm_visual_model: llmVisualModel,
           llm_visual_api_key: clearVisualKey ? undefined : llmVisualApiKeyInput.trim() || undefined,
           clear_visual_api_key: clearVisualKey,
+          llm_reasoning_effort: llmReasoningEffort,
+          llm_visual_reasoning_effort: llmVisualReasoningEffort,
           pronunciation_terms: terms,
         }),
       });
@@ -1394,6 +1428,96 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                             {showVisualKey ? <EyeOff size={14} /> : <Eye size={14} />}
                           </Button>
                         </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Block 3: Token & Cost Optimization */}
+                  <div className="para-card" style={{ marginBottom: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>
+                        3. Token 与账单降本优化（思考强度 / 轻量分流 / KV 缓存）
+                      </div>
+                      <Badge tone="green">推荐开启 · 综合省 70%~80%</Badge>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">写稿/审计默认思考强度（reasoning_effort）</label>
+                          <select
+                            className="input mono"
+                            value={llmReasoningEffort}
+                            onChange={(e) => setLlmReasoningEffort(e.target.value as ReasoningEffort)}
+                          >
+                            <option value="low">low（推荐 · 压降隐藏思维链，速度提 3~5 倍）</option>
+                            <option value="none">none（关闭思考 · DeepSeek 极省，MiniMax 自动降为 low）</option>
+                            <option value="medium">medium（均衡）</option>
+                            <option value="high">high（深度思考 · 输出 Token 消耗高）</option>
+                            <option value="auto">auto（跟随厂商默认）</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="field-label">视觉代码思考强度（Stage 4 visual_coder）</label>
+                          <select
+                            className="input mono"
+                            value={llmVisualReasoningEffort}
+                            onChange={(e) => setLlmVisualReasoningEffort(e.target.value as ReasoningEffort)}
+                          >
+                            <option value="low">low（强烈推荐 · 兼顾零碰撞与 70%+ 降本）</option>
+                            <option value="none">none（关闭思考 · 仅 DeepSeek 生效，极省但复杂图易返工）</option>
+                            <option value="medium">medium（均衡）</option>
+                            <option value="high">high（深度思考 · 消耗大）</option>
+                            <option value="auto">auto（跟随厂商默认）</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="field-label">
+                          Stage 1 逐章提取专用轻量模型（book_analyst，可选）
+                        </label>
+                        <input
+                          className="input mono"
+                          placeholder="留空则跟随写稿主力模型；使用 deepseek-v4-pro 时推荐填 deepseek-flash"
+                          value={llmBookAnalystModel}
+                          onChange={(e) => setLlmBookAnalystModel(e.target.value)}
+                        />
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={unifiedScriptAudit}
+                            onChange={(e) => setUnifiedScriptAudit(e.target.checked)}
+                          />
+                          <span>Stage 2 合并技术/教学联合审计（1 次调用替代并行双审，省 50% 审核 Token）</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={enableDeterministicCardTemplates}
+                            onChange={(e) => setEnableDeterministicCardTemplates(e.target.checked)}
+                          />
+                          <span>Stage 4 封面页/总结页启用确定性白板模板（title_card / summary_card 零 Token 渲染）</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={stage4CacheWarmup}
+                            onChange={(e) => setStage4CacheWarmup(e.target.checked)}
+                          />
+                          <span>Stage 4 同类资产首镜预热 KV 缓存（避免冷启动并发全 Miss，提升缓存命中率）</span>
+                        </label>
                       </div>
                     </div>
                   </div>

@@ -4,6 +4,7 @@ export type StoryboardMode = 'fast' | 'pro';
 export type AssetType = 'svg' | 'html_anim' | 'remotion_motion';
 export type TTSProvider = 'local' | 'openai_compat' | 'dashscope' | 'minimax';
 export type ASRProvider = 'local' | 'openai_compat' | 'dashscope' | 'disabled';
+export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high' | 'max';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'
@@ -60,8 +61,13 @@ export interface AuditBucket {
   failed_calls: number;
   prompt_tokens: number;
   completion_tokens: number;
+  reasoning_tokens?: number;
   total_tokens: number;
   cached_tokens: number;
+  cache_hit_rate?: number;
+  reasoning_ratio?: number;
+  estimated_cost_rmb_offpeak?: number | null;
+  estimated_cost_rmb_peak?: number | null;
   latency_ms: number;
   models: string[];
 }
@@ -715,12 +721,17 @@ export interface SettingsResponse {
       asset_concurrency?: number;
       stage4_llm_concurrency?: number;
       enable_vision_qa?: boolean;
+      unified_script_audit?: boolean;
+      enable_deterministic_card_templates?: boolean;
+      stage4_cache_warmup?: boolean;
     };
     llm?: {
       base_url?: string;
       default_model?: string;
       visual_base_url?: string | null;
       role_models?: Record<string, string>;
+      reasoning_effort?: ReasoningEffort;
+      role_reasoning_effort?: Record<string, ReasoningEffort | null>;
     };
   };
   llm_secrets?: LlmSecretsStatus;

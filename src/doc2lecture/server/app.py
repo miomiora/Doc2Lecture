@@ -31,6 +31,7 @@ from doc2lecture.config import (
     ASRProvider,
     AppConfig,
     LLMConfig,
+    ReasoningEffort,
     TTSProvider,
     get_repo_root,
     load_app_config,
@@ -96,6 +97,7 @@ from doc2lecture.schemas.stage3 import (
 from doc2lecture.stages.stage1_curriculum import (
     _backfill_plan_source_mapping,
     _format_compact_kp_digest,
+    build_curriculum_audit_prompt,
     render_curriculum_outline_md,
     run_stage1_curriculum,
 )
@@ -288,6 +290,9 @@ class UpdateSettingsRequest(BaseModel):
     asset_concurrency: int | None = None
     stage4_llm_concurrency: int | None = None
     enable_vision_qa: bool | None = None
+    unified_script_audit: bool | None = None
+    enable_deterministic_card_templates: bool | None = None
+    stage4_cache_warmup: bool | None = None
     # TTS provider & online settings
     tts_provider: TTSProvider | None = None
     tts_base_url: str | None = None
@@ -307,10 +312,13 @@ class UpdateSettingsRequest(BaseModel):
     llm_base_url: str | None = None
     llm_default_model: str | None = None
     llm_api_key: str | None = None
+    llm_book_analyst_model: str | None = None
     llm_visual_base_url: str | None = None
     llm_visual_model: str | None = None
     llm_visual_api_key: str | None = None
     clear_visual_api_key: bool = False
+    llm_reasoning_effort: ReasoningEffort | None = None
+    llm_visual_reasoning_effort: ReasoningEffort | None = None
     pronunciation_terms: dict[str, str] | None = None
 
 
@@ -755,12 +763,21 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 raw_cfg["pipeline"]["stage4_llm_concurrency"] = raw_cfg["pipeline"]["asset_concurrency"]
         if req.enable_vision_qa is not None:
             raw_cfg.setdefault("pipeline", {})["enable_vision_qa"] = req.enable_vision_qa
+        if req.unified_script_audit is not None:
+            raw_cfg.setdefault("pipeline", {})["unified_script_audit"] = req.unified_script_audit
+        if req.enable_deterministic_card_templates is not None:
+            raw_cfg.setdefault("pipeline", {})["enable_deterministic_card_templates"] = (
+                req.enable_deterministic_card_templates
+            )
+        if req.stage4_cache_warmup is not None:
+            raw_cfg.setdefault("pipeline", {})["stage4_cache_warmup"] = req.stage4_cache_warmup
 
         # Sync LLM, TTS, and ASR endpoints, models, and API keys to BOTH local .env (plus live os.environ) and YAML.
         # API keys are persisted ONLY in local .env (never in YAML config files).
         dotenv_updates: dict[str, str | None] = {}
         trimmed_base_url = req.llm_base_url.strip() if req.llm_base_url is not None else None
         trimmed_default_model = req.llm_default_model.strip() if req.llm_default_model is not None else None
+        trimmed_book_analyst = req.llm_book_analyst_model.strip() if req.llm_book_analyst_model is not None else None
         trimmed_vis_url = req.llm_visual_base_url.strip() if req.llm_visual_base_url is not None else None
         trimmed_vis_model = req.llm_visual_model.strip() if req.llm_visual_model is not None else None
 
@@ -770,12 +787,23 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if trimmed_default_model:
             raw_cfg.setdefault("llm", {})["default_model"] = trimmed_default_model
             dotenv_updates["D2L_LLM_MODEL"] = trimmed_default_model
+        if req.llm_book_analyst_model is not None:
+            raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["book_analyst"] = trimmed_book_analyst or None
+            dotenv_updates["D2L_LLM_MODEL_BOOK_ANALYST"] = trimmed_book_analyst or None
         if req.llm_visual_base_url is not None:
             raw_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
             dotenv_updates["D2L_VISUAL_LLM_BASE_URL"] = trimmed_vis_url or None
         if req.llm_visual_model is not None:
             raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
             dotenv_updates["D2L_LLM_MODEL_VISUAL_CODER"] = trimmed_vis_model or None
+        if req.llm_reasoning_effort is not None:
+            raw_cfg.setdefault("llm", {})["reasoning_effort"] = req.llm_reasoning_effort
+            dotenv_updates["D2L_LLM_REASONING_EFFORT"] = req.llm_reasoning_effort
+        if req.llm_visual_reasoning_effort is not None:
+            raw_cfg.setdefault("llm", {}).setdefault("role_reasoning_effort", {})["visual_coder"] = (
+                req.llm_visual_reasoning_effort
+            )
+            dotenv_updates["D2L_LLM_REASONING_EFFORT_VISUAL_CODER"] = req.llm_visual_reasoning_effort
 
         # Online / Local TTS config sync
         trimmed_tts_url = req.tts_base_url.strip() if req.tts_base_url is not None else None
@@ -838,6 +866,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             for role_name, role_val in list(raw_role_models.items()):
                 if LLMConfig.is_visual_role(role_name) or not role_val:
                     continue
+                if role_name == "book_analyst" and req.llm_book_analyst_model is not None:
+                    continue
                 is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
                 if primary_changed or is_stale_deepseek:
                     raw_role_models[role_name] = None
@@ -845,6 +875,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             for env_k in list(os.environ.keys()):
                 if env_k.startswith("D2L_LLM_MODEL_"):
                     role_name = env_k[len("D2L_LLM_MODEL_") :].lower()
+                    if role_name == "book_analyst" and req.llm_book_analyst_model is not None:
+                        continue
                     if role_name and not LLMConfig.is_visual_role(role_name):
                         env_val = os.environ.get(env_k, "")
                         is_stale_deepseek = "deepseek" in env_val.lower() and "deepseek.com" not in effective_base_url.lower()
@@ -879,14 +911,24 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                 p_cfg["llm"]["base_url"] = trimmed_base_url
                             if trimmed_default_model:
                                 p_cfg["llm"]["default_model"] = trimmed_default_model
+                            if req.llm_book_analyst_model is not None:
+                                p_cfg["llm"].setdefault("role_models", {})["book_analyst"] = trimmed_book_analyst or None
                             if req.llm_visual_base_url is not None:
                                 p_cfg["llm"]["visual_base_url"] = trimmed_vis_url or None
                             if req.llm_visual_model is not None:
                                 p_cfg["llm"].setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
+                            if req.llm_reasoning_effort is not None:
+                                p_cfg["llm"]["reasoning_effort"] = req.llm_reasoning_effort
+                            if req.llm_visual_reasoning_effort is not None:
+                                p_cfg["llm"].setdefault("role_reasoning_effort", {})["visual_coder"] = (
+                                    req.llm_visual_reasoning_effort
+                                )
                             if roles_to_clear or trimmed_base_url or trimmed_default_model:
                                 p_roles = p_cfg["llm"].setdefault("role_models", {})
                                 for role_name, role_val in list(p_roles.items()):
                                     if LLMConfig.is_visual_role(role_name) or not role_val:
+                                        continue
+                                    if role_name == "book_analyst" and req.llm_book_analyst_model is not None:
                                         continue
                                     is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
                                     if role_name in roles_to_clear or primary_changed or is_stale_deepseek:
@@ -913,6 +955,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                 p_cfg["pipeline"]["stage4_llm_concurrency"] = raw_cfg["pipeline"]["stage4_llm_concurrency"]
                             if req.enable_vision_qa is not None:
                                 p_cfg["pipeline"]["enable_vision_qa"] = raw_cfg["pipeline"]["enable_vision_qa"]
+                            if req.unified_script_audit is not None:
+                                p_cfg["pipeline"]["unified_script_audit"] = raw_cfg["pipeline"]["unified_script_audit"]
+                            if req.enable_deterministic_card_templates is not None:
+                                p_cfg["pipeline"]["enable_deterministic_card_templates"] = raw_cfg["pipeline"][
+                                    "enable_deterministic_card_templates"
+                                ]
+                            if req.stage4_cache_warmup is not None:
+                                p_cfg["pipeline"]["stage4_cache_warmup"] = raw_cfg["pipeline"]["stage4_cache_warmup"]
                             if req.max_scene_seconds_pro is not None:
                                 p_cfg["pipeline"]["max_scene_seconds_pro"] = raw_cfg["pipeline"]["max_scene_seconds_pro"]
                         p_cfg_file.write_text(yaml.safe_dump(p_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -1930,15 +1980,21 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             progress=base_progress + int(span_progress * 0.25),
         )
 
+        target_dump = []
+        for t in target_items:
+            td = t.model_dump()
+            td.pop("source_mapping", None)
+            target_dump.append(td)
+
         user_prompt = (
             f"审计意见编号：{issue_id}\n"
             f"原始审计描述：{issue_obj.description if issue_obj else '用户发起局部修订'}\n"
-            f"用户勾选的重点知识点（需优先调整/拆分）：{json.dumps(selected_knowledge_ids, ensure_ascii=False)}\n"
+            f"用户勾选的重点知识点（需优先调整/拆分）：{json.dumps(selected_knowledge_ids, ensure_ascii=False, separators=(',', ':'))}\n"
             f"用户最终修改指令：\n{instruction}\n\n"
-            f"当前目标课时原始定义：\n{json.dumps([t.model_dump() for t in target_items], ensure_ascii=False, indent=2)}\n\n"
+            f"当前目标课时原始定义：\n{json.dumps(target_dump, ensure_ascii=False, separators=(',', ':'))}\n\n"
             f"相邻课时参考（同章节）：{', '.join(neighbor_briefs) or '无'}\n"
             f"如需拆分出新课，请从编号 `{next_lid_hint}` 开始顺延命名，第 1 节保留 `{primary_lid}`。\n\n"
-            f"涉及知识点完整详情：\n{json.dumps(kp_details, ensure_ascii=False, indent=2)}"
+            f"涉及知识点完整详情：\n{json.dumps(kp_details, ensure_ascii=False, separators=(',', ':'))}"
         )
 
         with audit_context(project_dir=pdir, stage="stage1_revise", step_id="A4_surgical_revise"):
@@ -2039,23 +2095,26 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         kp_payload_text = (
             _format_compact_kp_digest(master)
             if master.total_count > 30
-            else master.model_dump_json(indent=2)
+            else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
         )
         job.log(
             f"{step_prefix}正在调用独立教学审计专家执行第 {next_round} 轮复审（共 {len(plan.iter_lessons())} 节课 / {master.total_count} 项知识点）...",
             stage="a4_reaudit",
             progress=progress_start,
         )
+        audit_prompt = build_curriculum_audit_prompt(
+            master=master,
+            kp_payload_text=kp_payload_text,
+            plan=plan,
+            coverage=cov,
+            round_idx=next_round,
+            reaudit_note="（修订后独立复审）",
+        )
         with audit_context(project_dir=pdir, stage="stage1_reaudit", step_id="A4_reaudit"):
             new_audit = await llm.complete_structured(
                 role="curriculum_auditor",
                 system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-                user_prompt=(
-                    f"当前轮次：第 {next_round} 轮（修订后独立复审）\n"
-                    f"程序实算覆盖率报告：\n{cov.model_dump_json(indent=2)}\n\n"
-                    f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
-                    f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
-                ),
+                user_prompt=audit_prompt,
                 response_model=AuditReport,
             )
         new_audit.stage = "stage1_curriculum"
@@ -2845,7 +2904,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     role="script_writer",
                     system_prompt=SCRIPT_REVISER_SYSTEM,
                     user_prompt=(
-                        f"当前讲稿（LessonScript）：\n{cur_script.model_dump_json(indent=2)}\n\n"
+                        f"当前讲稿（LessonScript）：\n{json.dumps(cur_script.model_dump(), ensure_ascii=False, separators=(',', ':'))}\n\n"
                         f"用户人工审校修改意见（范围：{target_desc}）：\n{req.feedback}\n\n"
                         "请遵循最小改动原则完成局部修订并输出完整合法的 LessonScript。"
                     ),
@@ -3140,6 +3199,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         media=media,
                         force=True,
                         enable_vision_qa=cfg.pipeline.enable_vision_qa,
+                        enable_deterministic_card_templates=False,
                     )
                 if produced.render_status != "SUCCESS":
                     raise RuntimeError(f"单镜重绘失败：{produced.error_message}")

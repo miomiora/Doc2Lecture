@@ -22,6 +22,16 @@ function fmtTok(n?: number | null): string {
   return Number(n || 0).toLocaleString();
 }
 
+function fmtPct(rate?: number | null): string {
+  return `${(Number(rate || 0) * 100).toFixed(1)}%`;
+}
+
+function fmtCostRange(off?: number | null, peak?: number | null): string {
+  if (off == null || peak == null) return '';
+  if (Math.abs(off - peak) < 0.0005) return `≈ ¥${off.toFixed(2)}`;
+  return `空闲 ¥${off.toFixed(2)} / 高峰 ¥${peak.toFixed(2)}`;
+}
+
 function fmtMb(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '-';
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -144,16 +154,24 @@ export function LessonAuditModal({
               </div>
             </div>
             <div className="para-card" style={{ marginBottom: 0, padding: '10px 12px' }}>
-              <div className="card-sub">输入 / 输出 Token</div>
+              <div className="card-sub">输入 / 输出（含思考）</div>
               <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 6 }}>
                 {fmtTok(data.totals.prompt_tokens)} / {fmtTok(data.totals.completion_tokens)}
               </div>
+              <div className="mono" style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
+                缓存 {fmtPct(data.totals.cache_hit_rate)} · 思考 {fmtTok(data.totals.reasoning_tokens)} ({fmtPct(data.totals.reasoning_ratio)})
+              </div>
             </div>
             <div className="para-card" style={{ marginBottom: 0, padding: '10px 12px' }}>
-              <div className="card-sub">使用模型</div>
+              <div className="card-sub">使用模型{data.totals.estimated_cost_rmb_offpeak != null ? ' · 估算费用' : ''}</div>
               <div className="mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 6, wordBreak: 'break-all' }}>
                 {data.totals.models.join(', ') || '暂无 LLM 调用'}
               </div>
+              {data.totals.estimated_cost_rmb_offpeak != null && (
+                <div className="mono" style={{ fontSize: 11, color: '#059669', fontWeight: 600, marginTop: 2 }}>
+                  {fmtCostRange(data.totals.estimated_cost_rmb_offpeak, data.totals.estimated_cost_rmb_peak)}
+                </div>
+              )}
             </div>
           </div>
 
@@ -367,12 +385,21 @@ export function ProjectAuditModal({
               <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 6 }}>
                 {fmtTok(data.totals.prompt_tokens)} / {fmtTok(data.totals.completion_tokens)}
               </div>
+              <div className="mono" style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
+                思考 {fmtTok(data.totals.reasoning_tokens)} ({fmtPct(data.totals.reasoning_ratio)})
+              </div>
             </div>
             <div className="para-card" style={{ marginBottom: 0, padding: '10px 12px' }}>
-              <div className="card-sub">缓存命中 Token</div>
-              <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: '#059669', marginTop: 4 }}>
-                {fmtTok(data.totals.cached_tokens)}
+              <div className="card-sub">缓存命中{data.totals.estimated_cost_rmb_offpeak != null ? ' · 估算费用' : ''}</div>
+              <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: '#059669', marginTop: 4 }}>
+                {fmtTok(data.totals.cached_tokens)}{' '}
+                <span style={{ fontSize: 11, fontWeight: 600 }}>({fmtPct(data.totals.cache_hit_rate)})</span>
               </div>
+              {data.totals.estimated_cost_rmb_offpeak != null && (
+                <div className="mono" style={{ fontSize: 11, color: '#2563EB', fontWeight: 600, marginTop: 2 }}>
+                  {fmtCostRange(data.totals.estimated_cost_rmb_offpeak, data.totals.estimated_cost_rmb_peak)}
+                </div>
+              )}
             </div>
           </div>
 
@@ -401,7 +428,11 @@ export function ProjectAuditModal({
                     <strong>🤖 {mod}</strong>
                     <span>
                       {b.calls} 次 · 总 {fmtTok(b.total_tokens)} tok（入 {fmtTok(b.prompt_tokens)} / 出{' '}
-                      {fmtTok(b.completion_tokens)} / 缓存 {fmtTok(b.cached_tokens)}）
+                      {fmtTok(b.completion_tokens)} / 思考 {fmtTok(b.reasoning_tokens)} / 缓存 {fmtTok(b.cached_tokens)}{' '}
+                      [{fmtPct(b.cache_hit_rate)}]）
+                      {b.estimated_cost_rmb_offpeak != null
+                        ? ` · ${fmtCostRange(b.estimated_cost_rmb_offpeak, b.estimated_cost_rmb_peak)}`
+                        : ''}
                     </span>
                   </div>
                 ))}
