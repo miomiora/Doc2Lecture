@@ -35,7 +35,7 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
   - **Stage 3A（本地 GPU 配音 & 强制对齐）**：调用本地 `Qwen3-TTS-12Hz-1.7B-CustomVoice`（支持长段句级切分 + GPU Batch 批量加速推理 + 显存防爆自动降批），经 FFmpeg `-16 LUFS` 响度归一与 48kHz PCM 采样级精确拼接后，调用 `Qwen3-ASR-0.6B` 术语校核与 `Qwen3-ForcedAligner-0.6B` 生成逐词毫秒绝对时间戳；支持针对单个读偏段落**单段纠偏重配音**。
   - **Stage 3B（Fast / Pro 双模式分镜与零漂移编译）**：基于真实语速与词级时间锚点规划镜头，由确定性 `TimelineCompiler` 编译零累积误差 `timeline.json` 与 `lesson.srt`。
 - **Stage 4 · 隔离渲染、防穿模质检与合片交付**：
-  - 按 `asset_manifest.json` 并发隔离生成每个镜头的视觉代码（`svg` / `html_anim` / `remotion_motion`），自动拦截全部外网请求保证 100% 离线自包含；
+  - 按 `asset_manifest.json` 并发隔离生成每个镜头的视觉代码（`svg` / `html_anim` / `remotion_motion`），渲染期自动拦截视觉页面内的全部外网请求（CDN、外链资源等），保证生成的画面资产 100% 离线自包含；
   - 内置 Playwright 浏览器 **DOM 6 项防穿模几何审计**（文字溢出、卡片碰撞、线条穿字、字幕安全区侵入等）+ 可选多模态 Vision QA，违规自动局部自修复；
   - FFmpeg 自动探测启用 NVIDIA `h264_nvenc` 硬件编码（不可用自动回退 `libx264`），输出 1080p30 MP4 及首/中/尾关键帧质检报告；支持在 Web 工坊中查看/编辑单镜源码、AI 单镜重绘并增量合片。
 
@@ -46,7 +46,7 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 
 ### 3. 零端口本地进程内架构 & 双模型独立 API Key
 - **零端口直调**：无需启动或维护任何后台音视频微服务端口；GPU 模型用完即卸载释放显存，Playwright 无头 Chrome 任务结束后自动关闭。
-- **双模型独立接口与密钥**：支持为 **「写稿与课程规划模型」（Stage 1~3）** 与 **「视觉画面与动效代码模型」（Stage 4）** 分别配置不同厂商的 Base URL、模型 ID 与独立 API Key（密钥仅保存在本地 `.env`，绝不写入 YAML 配置文件或代码库）。
+- **云端 / 兼容 API 的双 LLM 分工**：课程规划、讲稿撰写与视觉代码生成默认调用外部 OpenAI 兼容 LLM API（需联网，也可指向 Ollama / vLLM 等自托管本地服务）；支持为 **「写稿与课程规划模型」（Stage 1~3）** 与 **「视觉画面与动效代码模型」（Stage 4）** 分别配置不同厂商的 Base URL、模型 ID 与独立 API Key（密钥仅保存在本地 `.env`，绝不写入 YAML 配置文件或代码库）。语音合成（TTS）、对齐（ASR/ForcedAligner）、浏览器渲染与 FFmpeg 合片则全部在本地执行。
 - **护眼浅色白板 + 100% 开源字体 + 无底框自适应字幕**：内置暖米白（`#FAF8F5`）/ 冷白（`#F8FAFC`）/ 柔绿（`#F2F6F3`）护眼白板预设与 SIL OFL 开源字体（`Noto Sans SC` + 静态 Medium 字幕专版 + `Inter` + `JetBrains Mono`），字幕彻底去除黑底框（`BorderStyle=1`），按画布亮度自动适配深/浅墨色。
 
 ---
