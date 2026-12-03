@@ -18,7 +18,7 @@ from doc2lecture.compilers.pdf_parser import (
     slice_pdf_book,
 )
 from doc2lecture.config import AppConfig, get_repo_root, load_app_config
-from doc2lecture.engine.state import LessonStatus, ProjectStatus, StepRecord, TaskStatus, compute_inputs_hash, utc_now_iso
+from doc2lecture.engine.state import LessonStatus, ProjectStatus, StepRecord, TaskStatus, compute_inputs_hash, local_now_iso
 from doc2lecture.gateways.llm_client import OpenAICompatClient
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
 from doc2lecture.schemas.stage1 import CurriculumPlan
@@ -209,8 +209,8 @@ def init_project(
                 input_hash=a0_hash,
                 input_files=[str(p) for p in staged_paths],
                 output_files=[str(parsed_out)],
-                start_time=utc_now_iso(),
-                end_time=utc_now_iso(),
+                start_time=local_now_iso(),
+                end_time=local_now_iso(),
             )
         },
     )

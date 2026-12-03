@@ -16,7 +16,7 @@ from doc2lecture.engine.observability import (
     write_lesson_usage_report,
     write_project_usage_summary,
 )
-from doc2lecture.engine.state import sha256_file, utc_now_iso
+from doc2lecture.engine.state import sha256_file, local_now_iso
 
 _ILLEGAL_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -229,7 +229,7 @@ def export_project_production(
     manifest_path = export_dir / "production_export.json"
     export_manifest: dict[str, Any] = {
         "schema_version": "1.0",
-        "exported_at": utc_now_iso(),
+        "exported_at": local_now_iso(),
         "project_id": project_dir.name,
         "course_title": course_title,
         "export_dir": str(export_dir.resolve()),

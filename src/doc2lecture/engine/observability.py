@@ -12,11 +12,12 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from doc2lecture.config import get_repo_root
-from doc2lecture.engine.state import StepFingerprint, utc_now_iso
+from doc2lecture.engine.state import StepFingerprint, local_now_iso
 
 _LOGGING_CONFIGURED = False
 _LOGGING_LOCK = threading.Lock()
@@ -51,6 +52,13 @@ def _atomic_write_text(target: Path, content: str) -> None:
             raise
 
 
+class _LocalIsoFormatter(logging.Formatter):
+    """Format log timestamps in the host's local timezone with explicit ISO offset (e.g. +08:00)."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="seconds", sep=" ")
+
+
 def configure_runtime_logging(log_dir: Path | None = None, level: int = logging.INFO) -> Path:
     """Configure UTF-8 rotating file logging to `<repo>/logs/server.log` (idempotent)."""
     global _LOGGING_CONFIGURED
@@ -62,9 +70,8 @@ def configure_runtime_logging(log_dir: Path | None = None, level: int = logging.
         if _LOGGING_CONFIGURED:
             return log_path
 
-        formatter = logging.Formatter(
+        formatter = _LocalIsoFormatter(
             fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
         )
         file_handler = RotatingFileHandler(
             filename=str(log_path),
@@ -123,7 +130,7 @@ def record_incident(
     target_dir.mkdir(parents=True, exist_ok=True)
     incidents_path = target_dir / "incidents.jsonl"
     entry: dict[str, Any] = {
-        "timestamp": utc_now_iso(),
+        "timestamp": local_now_iso(),
         "severity": severity,
         "category": category,
         "project_id": project_id,
@@ -174,7 +181,7 @@ class InFlightOp:
     label: str
     scope_key: str = ""
     model: str = ""
-    started_at: str = field(default_factory=utc_now_iso)
+    started_at: str = field(default_factory=local_now_iso)
     started_monotonic: float = field(default_factory=time.monotonic)
 
     def to_dict(self) -> dict[str, Any]:
@@ -195,7 +202,7 @@ class RuntimeHeartbeat:
     def __init__(self, heartbeat_path: Path | None = None) -> None:
         self._path = heartbeat_path
         self._lock = threading.Lock()
-        self._started_at = utc_now_iso()
+        self._started_at = local_now_iso()
         self._ops: dict[str, InFlightOp] = {}
         self._quota_wait: dict[str, Any] | None = None
         self._last_progress_at: str = self._started_at
@@ -207,12 +214,12 @@ class RuntimeHeartbeat:
 
     def mark_progress(self) -> None:
         with self._lock:
-            self._last_progress_at = utc_now_iso()
+            self._last_progress_at = local_now_iso()
 
     def set_quota_wait(self, info: dict[str, Any] | None) -> None:
         with self._lock:
             self._quota_wait = info
-            self._last_progress_at = utc_now_iso()
+            self._last_progress_at = local_now_iso()
 
     def get_quota_wait(self) -> dict[str, Any] | None:
         with self._lock:
@@ -231,13 +238,13 @@ class RuntimeHeartbeat:
         op = InFlightOp(op_id=op_id, kind=kind, label=label, scope_key=scope_key, model=model)
         with self._lock:
             self._ops[op_id] = op
-            self._last_progress_at = utc_now_iso()
+            self._last_progress_at = local_now_iso()
         try:
             yield op
         finally:
             with self._lock:
                 self._ops.pop(op_id, None)
-                self._last_progress_at = utc_now_iso()
+                self._last_progress_at = local_now_iso()
 
     def list_inflight(self, scope_key: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -265,7 +272,7 @@ class RuntimeHeartbeat:
         return {
             "pid": os.getpid(),
             "started_at": self._started_at,
-            "updated_at": utc_now_iso(),
+            "updated_at": local_now_iso(),
             "last_progress_at": last_prog,
             "active_jobs": jobs_snap,
             "inflight_operations": ops,
@@ -461,7 +468,7 @@ def append_llm_audit(
         )
 
     entry: dict[str, Any] = {
-        "timestamp": utc_now_iso(),
+        "timestamp": local_now_iso(),
         "project_id": scope.project_id if scope else "",
         "stage": scope.stage if scope else "",
         "step_id": scope.step_id if scope else "",
@@ -675,7 +682,7 @@ def build_lesson_usage_report(project_dir: Path, lesson_id: str, *, include_call
 
     report: dict[str, Any] = {
         "schema_version": "1.0",
-        "updated_at": utc_now_iso(),
+        "updated_at": local_now_iso(),
         "project_id": project_dir.name,
         "lesson_id": lesson_id,
         "lesson_title": _resolve_lesson_title(project_dir, lesson_id),
@@ -743,7 +750,7 @@ def write_project_usage_summary(project_dir: Path) -> dict[str, Any]:
     """Persist structured project-level LLM usage summary to `<project_dir>/llm_usage_summary.json`."""
     summary = summarize_project_audit(project_dir, recent_limit=50)
     summary["schema_version"] = "1.0"
-    summary["updated_at"] = utc_now_iso()
+    summary["updated_at"] = local_now_iso()
     summary["summary_file_path"] = str(project_dir / "llm_usage_summary.json")
     summary["stage1"] = build_stage1_usage_report(project_dir)
     if project_dir.exists():

@@ -11,7 +11,7 @@ import os
 import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -135,8 +135,8 @@ def _build_compose_cmd(
     return cmd
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _local_now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _build_ass_filter(ass_path: Path) -> str:
@@ -577,7 +577,7 @@ def compose_video_sync(
         "scenes": scene_reports,
         "warnings": warnings,
         "elapsed_s": elapsed_s,
-        "finished_at": _utc_now(),
+        "finished_at": _local_now_iso(),
     }
     report_path = output_mp4.parent / "lesson_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

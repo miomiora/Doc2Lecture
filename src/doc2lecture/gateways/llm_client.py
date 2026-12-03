@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 import json
 import logging
 import random
@@ -35,7 +35,7 @@ from doc2lecture.engine.observability import (
     record_incident,
     runtime_heartbeat,
 )
-from doc2lecture.engine.state import utc_now_iso
+from doc2lecture.engine.state import local_now, local_now_iso
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -359,7 +359,7 @@ class OpenAICompatClient:
             max_wait_s = max(initial_s, float(self.config.quota_max_wait_seconds))
             retry_after_hint = parse_retry_after_seconds(trigger_exc)
 
-            since_iso = utc_now_iso()
+            since_iso = local_now_iso()
             waited_start = time.monotonic()
             attempt = 0
             scope = get_current_audit_scope()
@@ -391,7 +391,7 @@ class OpenAICompatClient:
                         mult = multipliers[min(attempt - 1, len(multipliers) - 1)]
                         wait_s = min(initial_s * mult, max_interval_s, max_wait_s - elapsed)
 
-                    next_probe_iso = (datetime.now(UTC) + timedelta(seconds=wait_s)).isoformat(timespec="seconds")
+                    next_probe_iso = (local_now() + timedelta(seconds=wait_s)).isoformat(timespec="seconds")
                     wait_info = {
                         "reason": str(trigger_exc)[:220],
                         "model": model,

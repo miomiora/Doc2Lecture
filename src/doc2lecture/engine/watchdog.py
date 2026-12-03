@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 import json
 import os
 import subprocess
@@ -35,7 +35,7 @@ def _parse_iso(ts: str | None) -> float | None:
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
+            dt = dt.astimezone()
         return dt.timestamp()
     except Exception:
         return None

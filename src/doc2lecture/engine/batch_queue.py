@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from doc2lecture.engine.observability import _atomic_write_text
-from doc2lecture.engine.state import utc_now_iso
+from doc2lecture.engine.state import local_now_iso
 
 BatchQueueStatus = Literal[
     "IDLE",
@@ -27,7 +27,7 @@ class BatchLessonFailure(BaseModel):
     lesson_id: str
     attempts: int = 1
     last_error: str = ""
-    last_attempt_at: str = Field(default_factory=utc_now_iso)
+    last_attempt_at: str = Field(default_factory=local_now_iso)
 
 
 class BatchQueueState(BaseModel):
@@ -45,8 +45,8 @@ class BatchQueueState(BaseModel):
     halt_reason: str = ""
     crash_restart_count: int = 0
     last_crash_lesson_id: str = ""
-    created_at: str = Field(default_factory=utc_now_iso)
-    updated_at: str = Field(default_factory=utc_now_iso)
+    created_at: str = Field(default_factory=local_now_iso)
+    updated_at: str = Field(default_factory=local_now_iso)
 
     @classmethod
     def path_for(cls, project_dir: Path) -> Path:
@@ -63,7 +63,7 @@ class BatchQueueState(BaseModel):
             return None
 
     def save(self, project_dir: Path) -> None:
-        self.updated_at = utc_now_iso()
+        self.updated_at = local_now_iso()
         _atomic_write_text(self.path_for(project_dir), self.model_dump_json(indent=2))
 
     def remaining_lessons(self, include_failed: bool = False) -> list[str]:
@@ -100,7 +100,7 @@ class BatchQueueState(BaseModel):
             lesson_id=lesson_id,
             attempts=attempts,
             last_error=error[:600],
-            last_attempt_at=utc_now_iso(),
+            last_attempt_at=local_now_iso(),
         )
         self.failed_lessons[lesson_id] = rec
         if self.current_lesson_id == lesson_id:

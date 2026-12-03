@@ -13,6 +13,16 @@ from pydantic import BaseModel, Field
 from doc2lecture.schemas.common import TaskStatus
 
 
+def local_now() -> datetime:
+    """Return timezone-aware current datetime in the host's local timezone (e.g. +08:00)."""
+    return datetime.now().astimezone()
+
+
+def local_now_iso() -> str:
+    """Return ISO-8601 timestamp in the host's local timezone with explicit offset."""
+    return local_now().isoformat(timespec="seconds")
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -83,8 +93,8 @@ class ProjectStatus(BaseModel):
     project_id: str
     source_pdf: str = ""
     source_files: list[str] = Field(default_factory=list)
-    created_at: str = Field(default_factory=utc_now_iso)
-    updated_at: str = Field(default_factory=utc_now_iso)
+    created_at: str = Field(default_factory=local_now_iso)
+    updated_at: str = Field(default_factory=local_now_iso)
     current_stage: str = "initialized"
     execution_mode: str = "semi_auto"  # "auto" | "semi_auto"
     curriculum_approved: bool = False
@@ -101,7 +111,7 @@ class ProjectStatus(BaseModel):
         return out
 
     def save(self, project_dir: Path) -> None:
-        self.updated_at = utc_now_iso()
+        self.updated_at = local_now_iso()
         target = project_dir / "project_status.json"
         target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
 
@@ -114,7 +124,7 @@ class ProjectStatus(BaseModel):
 class LessonStatus(BaseModel):
     project_id: str
     lesson_id: str
-    updated_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=local_now_iso)
     current_stage: str = "pending"
     execution_mode: str = "semi_auto"  # "auto" | "semi_auto"
     storyboard_mode: str = "fast"      # "fast" | "pro"
@@ -124,7 +134,7 @@ class LessonStatus(BaseModel):
     unresolved_issues: list[str] = Field(default_factory=list)
 
     def save(self, lesson_dir: Path) -> None:
-        self.updated_at = utc_now_iso()
+        self.updated_at = local_now_iso()
         lesson_dir.mkdir(parents=True, exist_ok=True)
         target = lesson_dir / "lesson_status.json"
         target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
@@ -152,7 +162,7 @@ def mark_step_running(
         status=TaskStatus.RUNNING,
         input_hash=input_hash,
         input_files=[str(p) for p in input_files],
-        start_time=utc_now_iso(),
+        start_time=local_now_iso(),
         retry_count=retries,
     )
     steps[task_id] = rec
@@ -167,7 +177,7 @@ def mark_step_finished(
     fingerprint: StepFingerprint | None = None,
 ) -> None:
     rec.status = status
-    rec.end_time = utc_now_iso()
+    rec.end_time = local_now_iso()
     if output_files is not None:
         rec.output_files = [str(p) for p in output_files]
     rec.error_message = error_message
