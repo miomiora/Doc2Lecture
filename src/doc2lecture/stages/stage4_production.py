@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
+from doc2lecture.compilers.visual_templates import (
+    is_deterministic_card_eligible,
+    render_deterministic_card_html,
+    render_deterministic_card_svg,
+)
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import (
     GateError,
@@ -55,6 +60,44 @@ from doc2lecture.schemas.stage4 import (
     ProductionManifest,
 )
 from media_common.ffmpeg_utils import run_ffmpeg
+from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+
+def _compact_json(obj: object) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _build_lesson_visual_prefix(style_guide: dict[str, Any], kp_lookup: dict[str, Any]) -> str:
+    """Build a lesson-wide static prefix (compact style tokens + sorted lesson KPs) shared across all assets.
+
+    Placing this byte-identical block BEFORE per-asset specs maximizes provider KV prefix cache hits
+    across all 15-24 scenes in a lesson while omitting layout_rules already stated in the system prompt.
+    """
+    style_tokens = {
+        k: style_guide[k]
+        for k in ("style_id", "style_name", "canvas", "palette", "typography")
+        if k in style_guide
+    }
+    compact_kps: list[dict[str, Any]] = []
+    for kid in sorted(kp_lookup.keys()):
+        kp = kp_lookup[kid]
+        if not isinstance(kp, dict):
+            continue
+        tr = kp.get("teaching_requirements") or {}
+        entry: dict[str, Any] = {
+            "id": kid,
+            "name": str(kp.get("name") or ""),
+            "desc": " ".join(str(kp.get("description") or "").split())[:160],
+        }
+        must = tr.get("must_explain") if isinstance(tr, dict) else None
+        if must:
+            entry["must_explain"] = list(must)[:5]
+        compact_kps.append(entry)
+
+    parts = [f"课程视觉配色与画布规范（course_style_tokens）：\n{_compact_json(style_tokens)}"]
+    if compact_kps:
+        parts.append(f"本课关联技术知识点参考（按需对齐术语与组件流向）：\n{_compact_json(compact_kps)}")
+    return "\n\n".join(parts)
 
 
 def _format_scene_timing_cues(
@@ -210,12 +253,34 @@ async def _produce_single_asset(
     llm_sem: asyncio.Semaphore | None = None,
     on_status: Callable[[str], None] | None = None,
     allow_svg_fallback: bool = True,
+    lesson_visual_prefix: str | None = None,
+    enable_deterministic_card_templates: bool = True,
+    on_first_llm_done: Callable[[], None] | None = None,
 ) -> ProducedAsset:
-    """Isolated single-asset context: generate code -> static safety gate -> visual/motion render -> Vision QA -> self-repair."""
+    """Isolated single-asset context: deterministic card template or LLM code -> static safety gate -> render -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
-    related_kps = [kp_lookup[kid] for kid in asset.knowledge_ids if kid in kp_lookup]
-    narration_block = f"对应镜头口播原文：\n{scene.narration}\n" if scene else ""
-    cues_block = f"口播关键时间锚点（相对本镜头起点秒数）：\n{timing_cues}\n" if timing_cues else ""
+    shared_prefix = (
+        lesson_visual_prefix
+        if lesson_visual_prefix is not None
+        else _build_lesson_visual_prefix(style_guide, kp_lookup)
+    )
+    # When clause-level timing_cues are present, they already carry the full narration text; avoid sending narration twice.
+    speech_block = (
+        f"口播关键时间锚点（相对本镜头起点秒数）：\n{timing_cues}\n"
+        if timing_cues
+        else (f"对应镜头口播原文：\n{scene.narration}\n" if scene else "")
+    )
+    asset_compact = _compact_json(asset.model_dump())
+    first_llm_notified = False
+
+    def _notify_first_llm() -> None:
+        nonlocal first_llm_notified
+        if not first_llm_notified and on_first_llm_done is not None:
+            first_llm_notified = True
+            try:
+                on_first_llm_done()
+            except Exception:
+                pass
 
     def _say(msg: str) -> None:
         if on_status:
@@ -225,20 +290,153 @@ async def _produce_single_asset(
                 pass
 
     async def _call_code_llm(system_prompt: str, user_prompt: str, expected_tag: str) -> str:
-        if llm_sem is not None:
-            async with llm_sem:
-                return await llm.complete_code(
-                    role="visual_coder",
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    expected_tag=expected_tag,
+        try:
+            if llm_sem is not None:
+                async with llm_sem:
+                    return await llm.complete_code(
+                        role="visual_coder",
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        expected_tag=expected_tag,
+                    )
+            return await llm.complete_code(
+                role="visual_coder",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                expected_tag=expected_tag,
+            )
+        finally:
+            _notify_first_llm()
+
+    # -------------------------------------------------------------------------
+    # Zero-token deterministic whiteboard templates for title_card & summary_card
+    # -------------------------------------------------------------------------
+    if enable_deterministic_card_templates and is_deterministic_card_eligible(asset):
+        if asset.asset_type == "svg":
+            svg_file = project_assets_dir / f"{asset.asset_id}.svg"
+            png_file = project_assets_dir / f"{asset.asset_id}.png"
+            if (
+                not force
+                and svg_file.exists()
+                and png_file.exists()
+                and png_file.stat().st_size > 0
+                and not validate_svg_code(
+                    svg_file.read_text(encoding="utf-8"),
+                    expected_width=asset.width,
+                    expected_height=asset.height,
                 )
-        return await llm.complete_code(
-            role="visual_coder",
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            expected_tag=expected_tag,
-        )
+            ):
+                _notify_first_llm()
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="svg",
+                    source_code_path=str(svg_file),
+                    rendered_path=str(png_file),
+                    staged_timeline_source_type="image",
+                    staged_timeline_rel_path=f"assets/{asset.asset_id}.png",
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=asset.duration_ms,
+                    render_status="SUCCESS",
+                )
+            tpl_svg = render_deterministic_card_svg(
+                lesson_id=lesson_id,
+                asset=asset,
+                kp_lookup=kp_lookup,
+                style_guide=style_guide,
+            )
+            if not validate_svg_code(tpl_svg, expected_width=asset.width, expected_height=asset.height):
+                svg_file.write_text(tpl_svg, encoding="utf-8")
+                _say(f"[D1] {asset.asset_id} ({asset.visual_type}): 命中确定性白板模板（0 Token），正在渲染...")
+                try:
+                    rendered_png, timeline_rel = await media.render_svg(
+                        lesson_id=lesson_id,
+                        asset_id=asset.asset_id,
+                        svg_code=tpl_svg,
+                        project_assets_dir=project_assets_dir,
+                    )
+                    _notify_first_llm()
+                    return ProducedAsset(
+                        asset_id=asset.asset_id,
+                        scene_ids=asset.scene_ids,
+                        asset_type="svg",
+                        source_code_path=str(svg_file),
+                        rendered_path=str(rendered_png),
+                        staged_timeline_source_type="image",
+                        staged_timeline_rel_path=timeline_rel,
+                        width=asset.width,
+                        height=asset.height,
+                        duration_ms=asset.duration_ms,
+                        render_status="SUCCESS",
+                    )
+                except Exception as exc:
+                    _say(f"⚠ [D1] {asset.asset_id} 模板渲染异常，回退大模型生成：{str(exc)[:100]}")
+        elif asset.asset_type in ("html_anim", "remotion_motion"):
+            html_file = project_assets_dir / f"{asset.asset_id}.html"
+            render_ms = max(1000, asset.duration_ms + 150)
+            frames_dir = project_assets_dir / f"{asset.asset_id}_frames"
+            expected_min_frames = max(1, round((asset.duration_ms / 1000.0) * fps))
+            if (
+                not force
+                and html_file.exists()
+                and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
+                and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
+                and (frames_dir / "frame_00001.png").exists()
+                and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
+            ):
+                _notify_first_llm()
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="html_anim",
+                    source_code_path=str(html_file),
+                    rendered_path=str(frames_dir),
+                    staged_timeline_source_type="frames",
+                    staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=render_ms,
+                    render_status="SUCCESS",
+                )
+            tpl_html = render_deterministic_card_html(
+                lesson_id=lesson_id,
+                asset=asset,
+                timing_cues=timing_cues,
+                kp_lookup=kp_lookup,
+                style_guide=style_guide,
+                duration_ms=render_ms,
+            )
+            if not validate_html_anim_code(tpl_html):
+                html_file.write_text(tpl_html, encoding="utf-8")
+                _say(f"[D1] {asset.asset_id} ({asset.visual_type}): 命中确定性白板动效模板（0 Token），正在渲染帧序列...")
+                try:
+                    frames_dir, frame_pattern = await media.render_html_frames(
+                        lesson_id=lesson_id,
+                        asset_id=asset.asset_id,
+                        html_code=tpl_html,
+                        duration_ms=render_ms,
+                        fps=fps,
+                        width=asset.width,
+                        height=asset.height,
+                        project_assets_dir=project_assets_dir,
+                    )
+                    _notify_first_llm()
+                    return ProducedAsset(
+                        asset_id=asset.asset_id,
+                        scene_ids=asset.scene_ids,
+                        asset_type="html_anim",
+                        source_code_path=str(html_file),
+                        rendered_path=str(frames_dir),
+                        staged_timeline_source_type="frames",
+                        staged_timeline_rel_path=frame_pattern,
+                        width=asset.width,
+                        height=asset.height,
+                        duration_ms=render_ms,
+                        render_status="SUCCESS",
+                    )
+                except Exception as exc:
+                    _say(f"⚠ [D1] {asset.asset_id} 模板动效渲染异常，回退大模型生成：{str(exc)[:100]}")
 
     async def _try_static_svg_fallback(orig_type: str, orig_error: str) -> ProducedAsset | None:
         """Last-resort clean static SVG fallback when dynamic HTML/Remotion fails all code-repair rounds."""
@@ -252,9 +450,8 @@ async def _produce_single_asset(
         fb_prev_code = ""
         for fb_attempt in range(2):
             fb_prompt = (
-                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
-                f"当前待制作视觉资产规格（AssetSpec，已降级为清晰静态白板 SVG）：\n{asset.model_dump_json(indent=2)}\n\n"
-                f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{shared_prefix}\n\n"
+                f"当前待制作视觉资产规格（AssetSpec，已降级为清晰静态白板 SVG）：\n{asset_compact}"
                 f"{_format_repair_block(fb_prev_code, fb_code_err, 'svg')}"
             )
             try:
@@ -334,9 +531,8 @@ async def _produce_single_asset(
         llm_error_count = 0
         for attempt in range(max_repair_rounds + 1):
             prompt = (
-                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
-                f"当前待制作视觉资产规格（AssetSpec）：\n{asset.model_dump_json(indent=2)}\n\n"
-                f"关联技术知识点依据（确保框图组件与流向准确）：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{shared_prefix}\n\n"
+                f"当前待制作视觉资产规格（AssetSpec）：\n{asset_compact}"
                 f"{_format_repair_block(prev_code, code_error_feedback, 'svg')}"
             )
 
@@ -448,11 +644,10 @@ async def _produce_single_asset(
         dur_s = render_ms / 1000.0
         for attempt in range(max_repair_rounds + 1):
             prompt = (
-                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"{shared_prefix}\n\n"
                 f"当前待制作 Pro 动态 HTML 资产规格（总渲染时长 D = {dur_s:.2f}s，fps = {fps}）：\n"
-                f"{asset.model_dump_json(indent=2)}\n\n"
-                f"{narration_block}{cues_block}\n"
-                f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{asset_compact}\n\n"
+                f"{speech_block}"
                 f"{_format_repair_block(prev_code, code_error_feedback, 'html')}"
             )
 
@@ -471,6 +666,7 @@ async def _produce_single_asset(
                 continue
             llm_error_count = 0
             last_failure_was_llm = False
+            html_code = inject_d2l_stage_runtime(html_code, style_guide)
             prev_code = html_code
             static_errs = validate_html_anim_code(html_code)
             if static_errs:
@@ -573,11 +769,10 @@ async def _produce_single_asset(
         last_failure_was_llm = False
         for attempt in range(max_repair_rounds + 1):
             prompt = (
-                f"课程视觉风格规范（course_style_guide）：\n{json.dumps(style_guide, ensure_ascii=False, indent=2)}\n\n"
+                f"{shared_prefix}\n\n"
                 f"当前待制作 Remotion scene-0.tsx 规格（总时长 {duration_seconds}s = {duration_seconds * fps} 帧，{asset.width}x{asset.height}@{fps}fps）：\n"
-                f"{asset.model_dump_json(indent=2)}\n\n"
-                f"{narration_block}{cues_block}\n"
-                f"关联技术知识点依据：\n{json.dumps(related_kps, ensure_ascii=False, indent=2)}"
+                f"{asset_compact}\n\n"
+                f"{speech_block}"
                 f"{_format_repair_block(prev_code, code_error_feedback, 'tsx')}"
             )
 
@@ -749,38 +944,70 @@ async def run_stage4_production(
         step_id="D1_render_assets",
         lesson_id=lesson_id,
     ) as d1_audit:
+        lesson_visual_prefix = _build_lesson_visual_prefix(style_guide, kp_lookup)
+        use_tpl = bool(config.pipeline.enable_deterministic_card_templates)
+        use_warmup = bool(config.pipeline.stage4_cache_warmup)
+
+        # Group LLM-authored assets by asset_type so each type warms the provider's KV prefix cache
+        # with 1st call before fanning out parallel workers (eliminating cold-start cache misses).
+        warmup_events: dict[str, asyncio.Event] = {}
+        warmup_leader_ids: set[str] = set()
+        if use_warmup:
+            by_type: dict[str, list[AssetSpec]] = {}
+            for a in asset_manifest.assets:
+                if use_tpl and is_deterministic_card_eligible(a):
+                    continue
+                by_type.setdefault(a.asset_type, []).append(a)
+            for atype, items in by_type.items():
+                if len(items) >= 2:
+                    warmup_events[atype] = asyncio.Event()
+                    warmup_leader_ids.add(items[0].asset_id)
 
         async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
             nonlocal done_assets
             sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
             cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
-            async with sem:
-                with audit_context(asset_id=a.asset_id):
-                    _emit(f"[D1] 正在生成并渲染 {a.asset_id} ({a.asset_type}) · {a.title[:28]}...")
-                    res = await _produce_single_asset(
-                        lesson_id=lesson_id,
-                        asset=a,
-                        scene=sc,
-                        timing_cues=cues,
-                        kp_lookup=kp_lookup,
-                        style_guide=style_guide,
-                        project_assets_dir=assets_dir,
-                        max_repair_rounds=config.pipeline.max_stage4_asset_repair_rounds,
-                        fps=config.video.fps,
-                        llm=llm,
-                        media=media,
-                        force=eff_asset_force,
-                        enable_vision_qa=config.pipeline.enable_vision_qa,
-                        llm_sem=llm_sem,
-                        on_status=lambda m: _emit(m),
-                    )
-                    done_assets += 1
-                    pct = 10 + int((done_assets / total_assets) * 66)
-                    _emit(
-                        f"[D1] ({done_assets}/{total_assets}) {a.asset_id} ({a.asset_type}) -> {res.render_status}",
-                        pct,
-                    )
-                    return res
+            is_tpl_asset = use_tpl and is_deterministic_card_eligible(a)
+            evt = None if is_tpl_asset else warmup_events.get(a.asset_type)
+            is_leader = a.asset_id in warmup_leader_ids
+
+            if evt is not None and not is_leader:
+                await evt.wait()
+
+            try:
+                async with sem:
+                    with audit_context(asset_id=a.asset_id):
+                        _emit(f"[D1] 正在生成并渲染 {a.asset_id} ({a.asset_type}) · {a.title[:28]}...")
+                        res = await _produce_single_asset(
+                            lesson_id=lesson_id,
+                            asset=a,
+                            scene=sc,
+                            timing_cues=cues,
+                            kp_lookup=kp_lookup,
+                            style_guide=style_guide,
+                            project_assets_dir=assets_dir,
+                            max_repair_rounds=config.pipeline.max_stage4_asset_repair_rounds,
+                            fps=config.video.fps,
+                            llm=llm,
+                            media=media,
+                            force=eff_asset_force,
+                            enable_vision_qa=config.pipeline.enable_vision_qa,
+                            llm_sem=llm_sem,
+                            on_status=lambda m: _emit(m),
+                            lesson_visual_prefix=lesson_visual_prefix,
+                            enable_deterministic_card_templates=use_tpl,
+                            on_first_llm_done=(evt.set if (evt is not None and is_leader) else None),
+                        )
+                        done_assets += 1
+                        pct = 10 + int((done_assets / total_assets) * 66)
+                        _emit(
+                            f"[D1] ({done_assets}/{total_assets}) {a.asset_id} ({a.asset_type}) -> {res.render_status}",
+                            pct,
+                        )
+                        return res
+            finally:
+                if evt is not None and is_leader and not evt.is_set():
+                    evt.set()
 
         produced_list: list[ProducedAsset] = list(
             await asyncio.gather(*[_bounded_produce(a) for a in asset_manifest.assets])

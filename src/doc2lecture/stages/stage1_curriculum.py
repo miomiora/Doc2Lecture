@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Callable
 
@@ -105,6 +106,36 @@ def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
         desc = " ".join(kp.description.split())[:88]
         lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {imp} | {diff} | {dur}m | {kp.name} | pre:{pre} | P{pages} | {desc}")
     return "\n".join(lines)
+
+
+def format_curriculum_plan_for_audit(plan: CurriculumPlan) -> str:
+    """Serialize CurriculumPlan compactly for LLM audit (omits redundant backfilled source_mapping & indent whitespace)."""
+    payload = plan.model_dump()
+    for mod in payload.get("modules") or []:
+        for ch in mod.get("chapters") or []:
+            for les in ch.get("lessons") or []:
+                les.pop("source_mapping", None)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def build_curriculum_audit_prompt(
+    master: KnowledgeMaster,
+    kp_payload_text: str,
+    plan: CurriculumPlan,
+    coverage: CoverageReport,
+    round_idx: int,
+    *,
+    reaudit_note: str = "",
+) -> str:
+    """Build Stage 1 A4 audit prompt with static KP table FIRST so multi-round audits hit KV prefix cache."""
+    cov_compact = json.dumps(coverage.model_dump(), ensure_ascii=False, separators=(",", ":"))
+    plan_compact = format_curriculum_plan_for_audit(plan)
+    return (
+        f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
+        f"当前轮次：第 {round_idx} 轮{reaudit_note}\n"
+        f"程序实算覆盖率报告：\n{cov_compact}\n\n"
+        f"待审课程规划：\n{plan_compact}"
+    )
 
 
 def _backfill_plan_source_mapping(plan: CurriculumPlan, master: KnowledgeMaster) -> None:
@@ -423,7 +454,7 @@ async def run_stage1_curriculum(
             kp_payload_text = (
                 _format_compact_kp_digest(master)
                 if master.total_count > 30
-                else master.model_dump_json(indent=2)
+                else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
             )
             arch_prompt = (
                 f"书籍名称：{book_structure.book_title}\n"
@@ -471,11 +502,12 @@ async def run_stage1_curriculum(
 
             # Independent semantic audit (A4)
             _emit(f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(plan.iter_lessons())} 节课），正在执行独立教学审计...")
-            audit_prompt = (
-                f"当前轮次：第 {round_idx} 轮\n"
-                f"程序实算覆盖率报告：\n{coverage.model_dump_json(indent=2)}\n\n"
-                f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
-                f"待审课程规划：\n{plan.model_dump_json(indent=2)}"
+            audit_prompt = build_curriculum_audit_prompt(
+                master=master,
+                kp_payload_text=kp_payload_text,
+                plan=plan,
+                coverage=coverage,
+                round_idx=round_idx,
             )
             audit = await llm.complete_structured(
                 role="curriculum_auditor",

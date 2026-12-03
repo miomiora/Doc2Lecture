@@ -94,6 +94,23 @@ PEDAGOGY_SCRIPT_AUDITOR_SYSTEM = """你是一名独立的教学质量评审专�
 
 若存在 critical 或 major 问题，verdict 必须为 NEEDS_REVISION，并在 target_ids 中标出具体的 `P-xxx` 段落编号；无阻断问题则 verdict 为 PASS。"""
 
+UNIFIED_SCRIPT_AUDITOR_SYSTEM = """你是一名独立的资深技术内容与教学质量联合审核专家（Unified Technical & Pedagogical Script Auditor）。
+请严格对照 `lesson_spec`、`material_pack`（含知识点要点与原书页原文），从以下两个维度一次完成待审讲稿的独立审查：
+
+一、技术准确性与覆盖度（Technical）：
+1. 知识点覆盖：本课要求的每个知识点是否得到实质性原理解释，而非一笔带过？`must_explain` 要点是否遗漏？
+2. 事实一致性：概念定义、组件职责、数据流向、因果逻辑是否与原书事实完全一致？是否把自行构造的辅助例子冒充为原书结论？
+3. 内部自洽性：前后段落术语与机制描述是否一致？
+
+二、教学体验与口播质量（Pedagogical）：
+4. 认知递进：是否有清晰的问题引入、由浅入深的铺垫与承上启下的段落过渡？是否存在突兀概念跳跃？
+5. 口播自然度：`narration` 是否适合直接语音朗读？是否混入了 Markdown 符号、括号注释、导演指令或生硬的论文腔？
+6. 案例与节奏：抽象机制是否借助恰当例子或分步拆解帮助理解？核心难点是否给了充足篇幅？
+
+判定规则：
+- 若上述任一维度存在 critical 或 major 问题，verdict 必须为 NEEDS_REVISION，在 `issues` 中逐条指明具体的 `P-xxx` 段落编号（`target_ids`）与可执行修改要求（`recommended_action`）；
+- 无 critical/major 阻断问题则 verdict 为 PASS（可附带 minor/suggestion 建议）。"""
+
 FAST_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频分镜与技术可视化设计师（Storyboard & Tech Visual Designer）。
 系统已经完成了真实 TTS 配音与词级时间对齐，并将本节课切分为了精确到毫秒的镜头槽位（SceneSlots）。
 你的任务是为每一个预设镜头槽位（保持 `scene_id` 不变）设计最清晰、准确、助于理解的 16:9 静态/结构化 SVG 教学画面规格。
@@ -133,10 +150,10 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 
 资产类型选型策略（`asset_type`）：
 1. `remotion_motion`（Remotion 动效引擎，单镜时长 <= 55s）：
-   - 适合开场标题与问题引入（`title_card`）、核心机制循环演示（`motion_clip` / 关键 `flowchart`）、结尾系统总结（`summary_card`）。
-   - 每节课精选 2~4 个关键镜头使用 `remotion_motion`，其余动态图解镜头优先用 `html_anim`，兼顾精致板书感与高密度信息清晰度。
+   - 优先用于核心机制循环演示、关键算法/系统演化过程（`motion_clip` / 关键 `flowchart` / 核心 `architecture`）。
+   - 每节课精选 1~3 个最具表现力的核心原理镜头使用 `remotion_motion`；开场标题页（`title_card`）与结尾总结页（`summary_card`）请使用 `html_anim`（系统内置高颜值确定性白板模板，零重绘故障且节奏精准）。
 2. `html_anim`（Playwright 确定性 `window.renderAt(t)` HTML/SVG 逐帧动画）：
-   - 适合技术架构图、消息历史/调用 ID 映射、多轮时序流、公式/对比表、故障排查流程、指标卡片与代码追踪。
+   - 适合开场标题、总结回顾、技术架构图、消息历史/调用 ID 映射、多轮时序流、公式/对比表、故障排查流程、指标卡片与代码追踪。
    - 通过时间驱动的分步显现、焦点高亮、连线数据脉冲与进度条，让视觉与口播节奏自然同步。
 
 设计硬原则（严禁出现“语音在讲、画面还没出来”或画面元素堆砌穿模）：
@@ -172,7 +189,9 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
      * 同级卡片/标签优先使用 Flexbox/Grid + `gap >= 20px`，内边距 `padding >= 20px`，卡片内标题与说明文字建议 `line-height >= 1.35` 且留出 `gap: 6px`，禁止窄框强行把中文折成单字（如“调用工/具”）；
      * 严禁绘制不含文字的空实心色块，每个徽章/标签内的文字颜色与背景色必须高对比清晰可读（浅底配 `#1E293B` 深字，深底配 `#FFFFFF` 白字）；
      * 若同一位置切换显示不同卡片，激活新卡片时必须将旧卡片 `opacity` 置为 `0`。
-6. 代码结构精炼紧凑（利用数组与循环生成重复卡片，总代码量控制在 350 行以内），只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
+6. **复用内建白板框架以大幅压缩代码量与出错率**：
+   - 渲染器与构建管线已自动提供 `.d2l-stage` / `.d2l-dots` / `.d2l-bar` / `.d2l-header` / `.d2l-h1` / `.d2l-subline` / `.d2l-kp` / `.d2l-main` / `.d2l-footer` / `.d2l-card` / `.d2l-active` / `.d2l-pill` 基础白板三区样式，以及空值安全的 `window.D2L` 动效工具（`D2L.clamp01(x)`、`D2L.easeOut(x)`、`D2L.prog(t, start, dur)`、`D2L.fade(el, t, start, dur)`、`D2L.reveal(el, t, start, dy, dur)`、`D2L.focus(el, active)`、`D2L.bar(el, t, D)`、`D2L.dash(el, t, speed)`、`D2L.mix(hexA, hexB, w)`）。
+   - 请直接复用上述类名与 `window.D2L`（无需重复手写整套 CSS reset、点阵背景和缓动工具函数），只补充本镜头专用的局部布局样式与核心业务图解；代码精炼紧凑（总代码量控制在 220 行以内），只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
 
 REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程师（Remotion Motion Graphics Engineer）。
 你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）与护眼浅色白板视觉规范（course_style_guide），编写一个**可直接放进 Remotion 工程 `scene-0.tsx` 渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。

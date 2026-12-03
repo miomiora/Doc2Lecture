@@ -1,0 +1,567 @@
+"""Regression tests for LLM reasoning effort control, token caps, cost audit, KV prefix caching, and Stage 4 templates."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from openai import BadRequestError
+from pydantic import BaseModel
+
+from doc2lecture.compilers.visual_templates import (
+    is_deterministic_card_eligible,
+    render_deterministic_card_html,
+    render_deterministic_card_svg,
+)
+from doc2lecture.config import AppConfig, LLMConfig
+from doc2lecture.engine.gates import validate_html_anim_code, validate_svg_code
+from doc2lecture.engine.observability import (
+    audit_context,
+    estimate_usage_cost_rmb,
+    summarize_project_audit,
+)
+from doc2lecture.gateways.llm_client import OpenAICompatClient, _build_reasoning_kwargs
+from doc2lecture.schemas.common import AuditReport, AuditVerdict, Importance
+from doc2lecture.schemas.stage1 import (
+    CoverageReport,
+    CoverageTierStat,
+    CurriculumChapter,
+    CurriculumModule,
+    CurriculumPlan,
+    KnowledgeMaster,
+    KnowledgePoint,
+    KnowledgeSource,
+    LessonPlanItem,
+    SourceMappingItem,
+)
+from doc2lecture.schemas.stage3 import AssetSpec, SceneSpec
+from doc2lecture.stages.stage1_curriculum import (
+    _format_compact_kp_digest,
+    build_curriculum_audit_prompt,
+    format_curriculum_plan_for_audit,
+)
+from doc2lecture.stages.stage2_script import _format_lesson_context_prefix
+from doc2lecture.stages.stage3_audio_storyboard import _ClauseBeat, _PreSlicedSlot, _serialize_slots_compact
+from doc2lecture.stages.stage4_production import _build_lesson_visual_prefix, _produce_single_asset
+from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+
+class _TinySchema(BaseModel):
+    ok: bool
+
+
+def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("D2L_LLM_REASONING_EFFORT", "D2L_LLM_REASONING_EFFORT_VISUAL_CODER"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Default LLMConfig: curriculum_architect gets high (one-shot per book), routine roles get low
+    cfg = LLMConfig(max_tokens=65536)
+    assert cfg.reasoning_effort_for_role("curriculum_architect") == "high"
+    assert cfg.reasoning_effort_for_role("visual_coder") == "low"
+    assert cfg.reasoning_effort_for_role("script_auditor") == "low"
+    assert cfg.reasoning_effort_for_role("book_analyst") == "low"
+
+    # Per-role token caps prevent runaway 40k-token responses even when global max_tokens=65536
+    assert cfg.max_tokens_for_role("visual_coder") == 16384
+    assert cfg.max_tokens_for_role("script_auditor") == 4096
+    assert cfg.max_tokens_for_role("curriculum_architect") == 32768
+
+    # Explicit global override applies uniformly unless role-overridden
+    cfg_none = LLMConfig(reasoning_effort="none", role_reasoning_effort={"visual_coder": "low"})
+    assert cfg_none.reasoning_effort_for_role("script_writer") == "none"
+    assert cfg_none.reasoning_effort_for_role("curriculum_architect") == "none"
+    assert cfg_none.reasoning_effort_for_role("visual_coder") == "low"
+    assert cfg_none.reasoning_effort_for_role("visual_qa") == "low"
+
+    cfg_auto = LLMConfig(reasoning_effort="auto")
+    assert cfg_auto.reasoning_effort_for_role("visual_coder") is None
+
+    # Vendor-specific kwargs mapping
+    assert _build_reasoning_kwargs("https://api.deepseek.com", "deepseek-flash", "none") == {
+        "reasoning_effort": "none",
+        "extra_body": {"thinking": {"type": "disabled"}},
+    }
+    assert _build_reasoning_kwargs("https://api.deepseek.com", "deepseek-flash", "low") == {
+        "reasoning_effort": "low",
+        "extra_body": {"thinking": {"type": "enabled"}},
+    }
+    # MiniMax M3.1-Flash rejects "none" with HTTP 400 -> auto-clamped to "low"
+    assert _build_reasoning_kwargs("https://api.minimax.cn/v1", "MiniMax-M3.1-Flash", "none") == {
+        "reasoning_effort": "low"
+    }
+    assert _build_reasoning_kwargs("https://api.minimax.cn/v1", "MiniMax-M3.1-Flash", "low") == {
+        "reasoning_effort": "low"
+    }
+    assert _build_reasoning_kwargs("https://api.openai.com/v1", "o3-mini", "auto") == {}
+
+
+def test_deepseek_rmb_cost_estimator_matches_official_rates() -> None:
+    # Exact Nov 29 DeepSeek V4 Flash & Pro off-peak verification
+    flash_cost = estimate_usage_cost_rmb(
+        "deepseek-flash",
+        prompt_tokens=391_808 + 465_009,
+        cached_tokens=391_808,
+        completion_tokens=3_604_000,
+    )
+    assert flash_cost is not None
+    assert abs(flash_cost[0] - 14.8888) < 0.005
+    assert abs(flash_cost[1] - flash_cost[0] * 2.0) < 0.005
+
+    pro_cost = estimate_usage_cost_rmb(
+        "deepseek-v4-pro",
+        prompt_tokens=312_064 + 665_750,
+        cached_tokens=312_064,
+        completion_tokens=453_845,
+    )
+    assert pro_cost is not None
+    assert abs(pro_cost[0] - 9.1696) < 0.005
+    assert estimate_usage_cost_rmb("MiniMax-M3.1-Flash", 1000, 100, 500) is None
+
+
+@pytest.mark.asyncio
+async def test_llm_client_reasoning_tokens_compact_schema_and_400_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. DeepSeek call sends reasoning_effort + extra_body, uses compact JSON schema, and records reasoning_tokens + cost
+    ds_cfg = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-ds-test",
+        default_model="deepseek-flash",
+        reasoning_effort="low",
+        max_tokens=65536,
+    )
+    client = OpenAICompatClient(ds_cfg)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_ds_create(**kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        return SimpleNamespace(
+            model="deepseek-flash",
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            usage=SimpleNamespace(
+                prompt_tokens=1000,
+                completion_tokens=500,
+                total_tokens=1500,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=800),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=300),
+            ),
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_ds_create)
+
+    with audit_context(project_dir=tmp_path, stage="stage2", step_id="B2_script_and_audit", lesson_id="L001") as scope:
+        res = await client.complete_structured("script_auditor", "sys", "usr", _TinySchema)
+
+    assert res.ok is True
+    assert seen_kwargs[0]["reasoning_effort"] == "low"
+    assert seen_kwargs[0]["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert seen_kwargs[0]["max_tokens"] == 4096
+    # Schema must be compact (no pretty-printed indent=2 newlines inside schema JSON)
+    sys_msg = seen_kwargs[0]["messages"][0]["content"]
+    assert '\n  "properties"' not in sys_msg
+
+    fp = scope.to_fingerprint()
+    assert fp.reasoning_tokens == 300
+    assert fp.cached_tokens == 800
+
+    summary = summarize_project_audit(tmp_path)
+    assert summary["totals"]["reasoning_tokens"] == 300
+    assert summary["totals"]["cache_hit_rate"] == 0.8
+    assert summary["totals"]["reasoning_ratio"] == 0.6
+    assert summary["totals"]["estimated_cost_rmb_offpeak"] is not None
+
+    # 2. Unsupported custom OpenAI-compat endpoint rejecting reasoning_effort with HTTP 400 falls back cleanly
+    compat_cfg = LLMConfig(
+        base_url="https://api.custom-compat.example/v1",
+        api_key="sk-test",
+        default_model="custom-llm",
+        reasoning_effort="low",
+    )
+    compat_client = OpenAICompatClient(compat_cfg)
+    compat_calls: list[dict[str, Any]] = []
+
+    async def _fake_compat_create(**kwargs: Any) -> Any:
+        compat_calls.append(dict(kwargs))
+        if "reasoning_effort" in kwargs:
+            req = httpx.Request("POST", "https://api.custom-compat.example/v1/chat/completions")
+            resp = httpx.Response(400, request=req)
+            raise BadRequestError("Unknown parameter: reasoning_effort", response=resp, body={"error": "unknown"})
+        return SimpleNamespace(
+            model="custom-llm",
+            choices=[SimpleNamespace(message=SimpleNamespace(content="<svg></svg>"))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    monkeypatch.setattr(compat_client._client.chat.completions, "create", _fake_compat_create)
+    out1 = await compat_client.complete_code("visual_coder", "sys", "usr", expected_tag="svg")
+    out2 = await compat_client.complete_code("visual_coder", "sys", "usr", expected_tag="svg")
+    assert out1 == "<svg></svg>" and out2 == "<svg></svg>"
+    # Call 1 tried with reasoning_effort -> 400 -> Call 2 succeeded without it -> Call 3 skipped it immediately!
+    assert len(compat_calls) == 3
+    assert "reasoning_effort" in compat_calls[0]
+    assert "reasoning_effort" not in compat_calls[1]
+    assert "reasoning_effort" not in compat_calls[2]
+
+
+def test_stage1_audit_prompt_static_prefix_order_and_compact_plan() -> None:
+    master = KnowledgeMaster(
+        project_id="demo",
+        total_count=1,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id="KP-CH001-001",
+                name="ReAct Loop",
+                chapter_id="CH-001",
+                description="Thought-Action-Observation",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[1, 2]),
+            )
+        ],
+    )
+    plan = CurriculumPlan(
+        course_id="C1",
+        course_title="Agents",
+        source_book="Book",
+        modules=[
+            CurriculumModule(
+                module_id="M1",
+                module_title="Core",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-001",
+                        chapter_title="Ch1",
+                        lessons=[
+                            LessonPlanItem(
+                                lesson_id="L001",
+                                lesson_title="Intro",
+                                duration_minutes=8,
+                                knowledge_points=["KP-CH001-001"],
+                                source_mapping=[
+                                    SourceMappingItem(
+                                        knowledge_id="KP-CH001-001",
+                                        chapter_id="CH-001",
+                                        pdf_pages=[1, 2],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    tier = CoverageTierStat(total=1, mapped=1, coverage_rate=1.0)
+    cov = CoverageReport(core=tier, important=tier, supplementary=tier, overall=tier, dag_is_acyclic=True)
+
+    kp_digest = _format_compact_kp_digest(master)
+    p1 = build_curriculum_audit_prompt(master, kp_digest, plan, cov, round_idx=1)
+    p2 = build_curriculum_audit_prompt(master, kp_digest, plan, cov, round_idx=2)
+
+    # Static KP table MUST appear BEFORE dynamic round_idx & coverage so multi-round audits hit KV prefix cache
+    assert p1.index(kp_digest) < p1.index("当前轮次：第 1 轮")
+    assert p1.index("当前轮次：第 1 轮") < p1.index("程序实算覆盖率报告")
+    prefix_end = p1.index("当前轮次：")
+    assert p1[:prefix_end] == p2[:prefix_end]
+
+    # Plan serialized for audit MUST omit backfilled source_mapping & indent whitespace
+    plan_audit_str = format_curriculum_plan_for_audit(plan)
+    assert "source_mapping" not in plan_audit_str
+    assert "\n  " not in plan_audit_str
+
+
+def test_stage2_context_dedup_and_stage3_compact_slots() -> None:
+    from doc2lecture.schemas.stage2 import LessonSpec, MaterialPack, PageExcerpt
+
+    spec = LessonSpec(
+        course_id="C1",
+        course_title="Agents",
+        module_id="M1",
+        curriculum_chapter_id="CCH-001",
+        lesson_id="L001",
+        lesson_title="UNIQUE_LESSON_SPEC_MARKER",
+        duration_minutes=8,
+        knowledge_points=["KP-CH001-001"],
+    )
+    mat = MaterialPack(
+        lesson_spec=spec,
+        target_knowledge=[],
+        prerequisite_knowledge=[],
+        source_page_excerpts=[PageExcerpt(pdf_page=1, text="RAW_PDF_EXCERPT_TEXT")],
+    )
+    full_prefix = _format_lesson_context_prefix(spec, mat, include_excerpts=True)
+    # lesson_spec must appear ONCE (not duplicated inside material_pack!)
+    assert full_prefix.count("UNIQUE_LESSON_SPEC_MARKER") == 1
+    assert "RAW_PDF_EXCERPT_TEXT" in full_prefix
+
+    ped_prefix = _format_lesson_context_prefix(spec, mat, include_excerpts=False)
+    assert ped_prefix.count("UNIQUE_LESSON_SPEC_MARKER") == 1
+    assert "RAW_PDF_EXCERPT_TEXT" not in ped_prefix
+
+    # Stage 3 slots: Pro mode omits duplicated narration when speech_beats are present
+    slot = _PreSlicedSlot(
+        scene_id="SCENE-001",
+        sequence=1,
+        paragraph_ids=["P-001"],
+        knowledge_ids=["KP-CH001-001"],
+        narration="UNIQUE_NARRATION_DUPLICATE_CHECK",
+        visual_hint="Diagram",
+        audio_start_ms=0,
+        audio_end_ms=5000,
+        speech_beats=[_ClauseBeat(start_s=0.0, end_s=5.0, text="BEAT_TEXT_ONLY")],
+    )
+    pro_str = _serialize_slots_compact([slot], pro_mode=True)
+    assert "BEAT_TEXT_ONLY" in pro_str
+    assert "UNIQUE_NARRATION_DUPLICATE_CHECK" not in pro_str
+
+    fast_str = _serialize_slots_compact([slot], pro_mode=False)
+    assert "UNIQUE_NARRATION_DUPLICATE_CHECK" in fast_str
+    assert "BEAT_TEXT_ONLY" not in fast_str
+
+
+@pytest.mark.asyncio
+async def test_stage4_deterministic_templates_runtime_injection_prefix_order_and_warmup(tmp_path: Path) -> None:
+    style_guide = {
+        "style_id": "STYLE-LECTURE-SAGE-01",
+        "palette": {
+            "background_primary": "#F4F7F4",
+            "background_card": "#FFFFFF",
+            "background_subtle": "#EBF1EB",
+            "background_highlight": "#E8F5E9",
+            "border_subtle": "#D5E0D5",
+            "border_strong": "#B7C9B7",
+            "accent_primary": "#1D6F42",
+            "accent_secondary": "#2563EB",
+            "accent_success": "#059669",
+            "accent_warning": "#D97706",
+            "accent_danger": "#DC2626",
+            "text_primary": "#1B2A20",
+            "text_secondary": "#46594C",
+            "text_muted": "#64748B",
+        },
+        "layout_rules": ["REDUNDANT_RULE_ALREADY_IN_SYSTEM"],
+    }
+
+    # 1. Deterministic templates pass static validation for both title_card & summary_card (HTML + SVG)
+    for vtype in ("title_card", "summary_card"):
+        spec = AssetSpec(
+            asset_id=f"ASSET-{vtype}",
+            scene_ids=["SCENE-001"],
+            asset_type="html_anim",
+            visual_type=vtype,  # type: ignore[arg-type]
+            title="ReAct 推理行动核心闭环",
+            description="通过工具调用和环境反馈持续逼近目标任务",
+            on_screen_text=["目标拆解", "工具调用", "观测反馈", "迭代修正"],
+            knowledge_ids=["KP-CH001-001"],
+            duration_ms=12000,
+        )
+        assert is_deterministic_card_eligible(spec) is True
+        html_doc = render_deterministic_card_html(
+            "L001",
+            spec,
+            timing_cues="- 语音 [0.00s ~ 4.00s]（建议视觉提前触发 t=0.00s）：「先看目标」\n- 语音 [4.00s ~ 8.00s]（建议视觉提前触发 t=3.85s）：「再看工具」",
+            style_guide=style_guide,
+        )
+        assert validate_html_anim_code(html_doc) == []
+        assert "#F4F7F4" in html_doc  # respects custom theme palette
+        assert "window.D2L" in html_doc
+
+        svg_doc = render_deterministic_card_svg("L001", spec, style_guide=style_guide)
+        assert validate_svg_code(svg_doc) == []
+        assert "#F4F7F4" in svg_doc
+
+    # 2. Shared runtime injection is automatic, standalone, idempotent, and no-op for legacy HTML
+    raw_short_html = (
+        "<!DOCTYPE html><html><head><title>x</title></head>"
+        "<body><div class='d2l-stage'><div id='a'>hi</div></div>"
+        "<script>window.renderAt=function(t){D2L.fade(document.getElementById('a'),t,0);};</script></body></html>"
+    )
+    injected = inject_d2l_stage_runtime(raw_short_html, style_guide)
+    assert 'id="d2l-stage-runtime-css"' in injected
+    assert 'id="d2l-stage-runtime-js"' in injected
+    assert inject_d2l_stage_runtime(injected, style_guide) == injected
+    legacy_html = "<!DOCTYPE html><html><body><div>plain</div><script>window.renderAt=function(t){};</script></body></html>"
+    assert inject_d2l_stage_runtime(legacy_html, style_guide) == legacy_html
+
+    # 3. _produce_single_asset uses 0 LLM calls for title_card when templates enabled
+    class _ForbiddenLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_code(self, *args: Any, **kwargs: Any) -> str:
+            self.calls += 1
+            raise AssertionError("LLM should not be called for deterministic title_card template!")
+
+    class _MockFramesMedia:
+        async def render_html_frames(self, **kwargs: Any) -> tuple[Path, str]:
+            out_dir = kwargs["project_assets_dir"] / f"{kwargs['asset_id']}_frames"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "frame_00001.png").write_bytes(b"PNG")
+            return out_dir, f"assets/{kwargs['asset_id']}_frames/frame_%05d.png"
+
+    title_spec = AssetSpec(
+        asset_id="ASSET-001",
+        scene_ids=["SCENE-001"],
+        asset_type="remotion_motion",
+        visual_type="title_card",
+        title="课程开场",
+        description="介绍本课核心目标",
+        on_screen_text=["核心概念", "实战案例"],
+        duration_ms=8000,
+    )
+    llm_zero = _ForbiddenLLM()
+    produced = await _produce_single_asset(
+        lesson_id="L001",
+        asset=title_spec,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide=style_guide,
+        project_assets_dir=tmp_path / "assets",
+        max_repair_rounds=1,
+        fps=30,
+        llm=llm_zero,  # type: ignore[arg-type]
+        media=_MockFramesMedia(),  # type: ignore[arg-type]
+        force=True,
+        enable_deterministic_card_templates=True,
+    )
+    assert produced.render_status == "SUCCESS"
+    assert produced.asset_type == "html_anim"
+    assert llm_zero.calls == 0
+
+    # 4. Stage 4 LLM prompt puts static lesson prefix BEFORE per-asset spec and drops layout_rules & duplicate narration
+    kp_lookup = {
+        "KP-001": {"name": "Context Window", "description": "Managing tokens cleanly", "teaching_requirements": {"must_explain": ["KV cache"]}},
+    }
+    prefix = _build_lesson_visual_prefix(style_guide, kp_lookup)
+    assert "REDUNDANT_RULE_ALREADY_IN_SYSTEM" not in prefix
+    assert "KP-001" in prefix
+
+    captured_prompts: list[str] = []
+    warmup_done = asyncio.Event()
+
+    class _RecordingHtmlLLM:
+        async def complete_code(self, role: str, system_prompt: str, user_prompt: str, expected_tag: str | None = None) -> str:
+            captured_prompts.append(user_prompt)
+            return raw_short_html
+
+    diag_spec = AssetSpec(
+        asset_id="ASSET-002",
+        scene_ids=["SCENE-002"],
+        asset_type="html_anim",
+        visual_type="architecture",
+        title="架构图",
+        description="系统架构",
+        duration_ms=6000,
+    )
+    sc = SceneSpec(
+        scene_id="SCENE-002",
+        sequence=2,
+        narration="DUPLICATE_NARRATION_SHOULD_BE_OMITTED_WHEN_CUES_EXIST",
+        audio_start_ms=0,
+        audio_end_ms=6000,
+        visual_purpose="架构",
+        visual_description="架构",
+        composition="居中",
+    )
+    res_diag = await _produce_single_asset(
+        lesson_id="L001",
+        asset=diag_spec,
+        scene=sc,
+        timing_cues="- 语音 [0.00s ~ 6.00s]（建议视觉提前触发 t=0.00s）：「精确节拍内容」",
+        kp_lookup=kp_lookup,
+        style_guide=style_guide,
+        project_assets_dir=tmp_path / "assets2",
+        max_repair_rounds=1,
+        fps=30,
+        llm=_RecordingHtmlLLM(),  # type: ignore[arg-type]
+        media=_MockFramesMedia(),  # type: ignore[arg-type]
+        force=True,
+        lesson_visual_prefix=prefix,
+        on_first_llm_done=warmup_done.set,
+    )
+    assert res_diag.render_status == "SUCCESS"
+    assert warmup_done.is_set()
+    assert len(captured_prompts) == 1
+    assert captured_prompts[0].startswith(prefix)
+    assert "精确节拍内容" in captured_prompts[0]
+    assert "DUPLICATE_NARRATION_SHOULD_BE_OMITTED_WHEN_CUES_EXIST" not in captured_prompts[0]
+    # Saved HTML on disk must have standalone D2L runtime auto-injected
+    saved_html = (tmp_path / "assets2" / "ASSET-002.html").read_text(encoding="utf-8")
+    assert 'id="d2l-stage-runtime-js"' in saved_html
+
+
+def test_settings_api_persists_and_propagates_cost_optimization_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import doc2lecture.config as cfg_mod
+    import doc2lecture.server.app as server_app_mod
+    from doc2lecture.server.app import create_web_app
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "configs").mkdir(parents=True, exist_ok=True)
+    proj_root = fake_repo / "projects"
+    proj_dir = proj_root / "course_opt"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    base_yaml = {
+        "llm": {
+            "base_url": "https://api.deepseek.com",
+            "api_key_env": "D2L_LLM_API_KEY",
+            "default_model": "deepseek-v4-pro",
+            "role_models": {"visual_coder": "deepseek-flash"},
+        },
+        "pipeline": {"storyboard_mode": "pro"},
+    }
+    (fake_repo / "configs" / "default_config.yaml").write_text(
+        yaml.safe_dump(base_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(base_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (fake_repo / ".env").write_text('D2L_LLM_API_KEY="sk-test-1234"\n', encoding="utf-8")
+
+    monkeypatch.setattr(cfg_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(server_app_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(cfg_mod, "_DOTENV_MANAGED_VALUES", {})
+    for k in (
+        "D2L_LLM_BASE_URL",
+        "D2L_LLM_MODEL",
+        "D2L_LLM_MODEL_BOOK_ANALYST",
+        "D2L_LLM_MODEL_VISUAL_CODER",
+        "D2L_LLM_REASONING_EFFORT",
+        "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    app = create_web_app(projects_root=proj_root)
+    client = TestClient(app)
+
+    put_res = client.put(
+        "/api/settings",
+        json={
+            "llm_base_url": "https://api.deepseek.com",
+            "llm_default_model": "deepseek-v4-pro",
+            "llm_book_analyst_model": "deepseek-flash",
+            "llm_reasoning_effort": "low",
+            "llm_visual_reasoning_effort": "none",
+            "unified_script_audit": True,
+            "enable_deterministic_card_templates": True,
+            "stage4_cache_warmup": True,
+        },
+    )
+    assert put_res.status_code == 200, put_res.text
+    loaded = cfg_mod.load_app_config(project_dir=proj_dir)
+    assert loaded.llm.model_for_role("book_analyst") == "deepseek-flash"
+    assert loaded.llm.model_for_role("curriculum_architect") == "deepseek-v4-pro"
+    assert loaded.llm.reasoning_effort_for_role("script_writer") == "low"
+    assert loaded.llm.reasoning_effort_for_role("visual_coder") == "none"
+    assert loaded.pipeline.unified_script_audit is True
+    assert loaded.pipeline.enable_deterministic_card_templates is True
+    assert loaded.pipeline.stage4_cache_warmup is True

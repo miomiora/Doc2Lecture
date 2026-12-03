@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from media_common.env import find_chrome, find_fonts_dir, load_theme_background
+from visual_render.stage_runtime import STAGE_RUNTIME_JS
 
 
 class _BrowserPool:
@@ -503,6 +504,7 @@ async def render_html_to_png(
         page = await context.new_page()
         page_errors: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
+        await page.add_init_script(STAGE_RUNTIME_JS)
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()
@@ -563,6 +565,7 @@ async def render_html_to_frames(
         page = await context.new_page()
         page_errors: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
+        await page.add_init_script(STAGE_RUNTIME_JS)
         external_reqs = await _attach_offline_guard(page)
         await page.goto(html_path.as_uri(), wait_until="load")
         font_css = _build_local_font_css()

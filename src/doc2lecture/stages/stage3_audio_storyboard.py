@@ -225,6 +225,26 @@ def build_deterministic_scene_slots(
     return slots
 
 
+def _serialize_slots_compact(slots: list[_PreSlicedSlot], *, pro_mode: bool) -> str:
+    """Serialize pre-sliced slots compactly without duplicating full narration when speech_beats are present."""
+    compact_items: list[dict[str, Any]] = []
+    for s in slots:
+        item: dict[str, Any] = {
+            "scene_id": s.scene_id,
+            "paragraph_ids": s.paragraph_ids,
+            "knowledge_ids": s.knowledge_ids,
+            "duration_s": round(max(0.1, (s.audio_end_ms - s.audio_start_ms) / 1000.0), 2),
+        }
+        if s.visual_hint:
+            item["visual_hint"] = s.visual_hint
+        if pro_mode and s.speech_beats:
+            item["speech_beats"] = [[b.start_s, b.end_s, b.text] for b in s.speech_beats]
+        else:
+            item["narration"] = s.narration
+        compact_items.append(item)
+    return json.dumps(compact_items, ensure_ascii=False, separators=(",", ":"))
+
+
 class StoryboardStrategy(ABC):
     """Pluggable strategy interface supporting Fast (Static/SVG) and Pro (HTML/Remotion) modes."""
 
@@ -262,13 +282,15 @@ class FastSvgStoryboardStrategy(StoryboardStrategy):
             alignments=alignments,
             max_scene_seconds=config.pipeline.max_scene_seconds_fast,
         )
-        slots_payload = [s.model_dump() for s in slots]
+        slots_json = _serialize_slots_compact(slots, pro_mode=False)
+        kp_json = json.dumps(related_kp.model_dump(), ensure_ascii=False, separators=(",", ":"))
+        rules_json = json.dumps(style_guide.get("layout_rules", []), ensure_ascii=False, separators=(",", ":"))
         prompt = (
             f"课程 ID：{lesson_id}（标题：{script.title}）\n"
-            f"视觉风格规范摘要：{json.dumps(style_guide.get('layout_rules', []), ensure_ascii=False)}\n\n"
-            f"本课关联知识点详情：\n{related_kp.model_dump_json(indent=2)}\n\n"
-            f"已绑定真实配音毫秒区间的预设镜头槽位（共 {len(slots)} 个，请逐一设计画面）：\n"
-            f"{json.dumps(slots_payload, ensure_ascii=False, indent=2)}"
+            f"视觉风格规范摘要：{rules_json}\n\n"
+            f"本课关联知识点详情：\n{kp_json}\n\n"
+            f"已绑定真实配音时长的预设镜头槽位（共 {len(slots)} 个，请逐一设计画面）：\n"
+            f"{slots_json}"
         )
         llm_resp = await llm.complete_structured(
             role="storyboard_designer",
@@ -369,13 +391,15 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
             alignments=alignments,
             max_scene_seconds=min(config.pipeline.max_scene_seconds_pro, 55.0),
         )
-        slots_payload = [s.model_dump() for s in slots]
+        slots_json = _serialize_slots_compact(slots, pro_mode=True)
+        kp_json = json.dumps(related_kp.model_dump(), ensure_ascii=False, separators=(",", ":"))
+        rules_json = json.dumps(style_guide.get("layout_rules", []), ensure_ascii=False, separators=(",", ":"))
         prompt = (
             f"课程 ID：{lesson_id}（标题：{script.title}）\n"
-            f"视觉风格规范摘要：{json.dumps(style_guide.get('layout_rules', []), ensure_ascii=False)}\n\n"
-            f"本课关联知识点详情：\n{related_kp.model_dump_json(indent=2)}\n\n"
-            f"已绑定真实配音毫秒区间的预设镜头槽位（共 {len(slots)} 个，请为每个槽位设计 Pro 动态画面与 motion_plan）：\n"
-            f"{json.dumps(slots_payload, ensure_ascii=False, indent=2)}"
+            f"视觉风格规范摘要：{rules_json}\n\n"
+            f"本课关联知识点详情：\n{kp_json}\n\n"
+            f"已绑定真实配音节拍的预设镜头槽位（共 {len(slots)} 个；speech_beats 格式为 [start_s,end_s,text]，请为每个槽位设计 Pro 动态画面与 motion_plan）：\n"
+            f"{slots_json}"
         )
         llm_resp = await llm.complete_structured(
             role="storyboard_designer",
@@ -430,7 +454,9 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 scene_render_ms = base_span
 
             chosen_type: AssetType = design.asset_type if design else "html_anim"
-            if chosen_type == "remotion_motion":
+            if config.pipeline.enable_deterministic_card_templates and v_type in ("title_card", "summary_card"):
+                chosen_type = "html_anim"
+            elif chosen_type == "remotion_motion":
                 if scene_render_ms > 58_000 or remotion_count >= max_remotion_scenes:
                     chosen_type = "html_anim"
                 else:
@@ -473,9 +499,21 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 )
             )
 
-        # Ensure at least one flagship scene uses Remotion (motion_render) if duration permits
-        if remotion_count == 0 and assets and assets[0].duration_ms <= 58_000:
-            assets[0].asset_type = "remotion_motion"
+        # Ensure at least one flagship non-card scene uses Remotion (motion_render) if duration permits
+        if remotion_count == 0 and assets:
+            preferred = [
+                a
+                for a in assets
+                if a.duration_ms <= 58_000
+                and not (
+                    config.pipeline.enable_deterministic_card_templates
+                    and a.visual_type in ("title_card", "summary_card")
+                )
+            ]
+            if preferred:
+                preferred[0].asset_type = "remotion_motion"
+            elif assets[0].duration_ms <= 58_000 and not config.pipeline.enable_deterministic_card_templates:
+                assets[0].asset_type = "remotion_motion"
 
         total_ms = slots[-1].audio_end_ms if slots else audio_manifest.total_duration_ms
         storyboard = Storyboard(
