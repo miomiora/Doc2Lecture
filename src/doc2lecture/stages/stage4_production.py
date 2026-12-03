@@ -720,6 +720,14 @@ async def run_stage4_production(
     prod_assets_path = s4_dir / "production_assets.json"
     d1_inputs = [s3_dir / "asset_manifest.json", style_path]
     d1_hash = compute_inputs_hash(d1_inputs)
+    style_hash_file = s4_dir / ".style_hash"
+    cur_style_sha = sha256_file(style_path) if style_path.exists() else ""
+    prev_style_sha = style_hash_file.read_text(encoding="utf-8").strip() if style_hash_file.exists() else ""
+    theme_changed = bool(cur_style_sha and prev_style_sha and cur_style_sha != prev_style_sha)
+    eff_asset_force = force or theme_changed
+    if theme_changed and not force:
+        _emit("[D1] 检测到全局白板视觉主题已变更，自动刷新全部镜头资产缓存以应用新配色...", 6)
+
     d1_rec = mark_step_running(l_status.steps, "D1_render_assets", d1_inputs, d1_hash)
     l_status.current_stage = "stage4_assets"
     l_status.save(lesson_dir)
@@ -761,7 +769,7 @@ async def run_stage4_production(
                         fps=config.video.fps,
                         llm=llm,
                         media=media,
-                        force=force,
+                        force=eff_asset_force,
                         enable_vision_qa=config.pipeline.enable_vision_qa,
                         llm_sem=llm_sem,
                         on_status=lambda m: _emit(m),
@@ -791,14 +799,24 @@ async def run_stage4_production(
         l_status.save(lesson_dir)
         raise GateError("D1_render_assets", errs)
 
+    if cur_style_sha:
+        style_hash_file.write_text(cur_style_sha, encoding="utf-8")
+
     mark_step_finished(d1_rec, TaskStatus.SUCCESS, [prod_assets_path], fingerprint=d1_fp)
     l_status.save(lesson_dir)
 
     # -------------------------------------------------------------------------
     # D2 + D3: Re-bind Timeline with exact staged asset paths -> video_production Compose -> media_qa QA
     # -------------------------------------------------------------------------
-    d2_inputs = [prod_assets_path, s3_dir / "storyboard.json", s3_dir / "audio_manifest.json"]
-    d2_hash = compute_inputs_hash(d2_inputs, {"profile": config.video.profile, "sub_mode": config.video.subtitle_mode})
+    d2_inputs = [prod_assets_path, s3_dir / "storyboard.json", s3_dir / "audio_manifest.json", style_path]
+    d2_hash = compute_inputs_hash(
+        d2_inputs,
+        {
+            "profile": config.video.profile,
+            "sub_mode": config.video.subtitle_mode,
+            "max_sub_chars": config.video.max_subtitle_chars_per_line,
+        },
+    )
     d2_rec = mark_step_running(l_status.steps, "D2_compose_and_qa", d2_inputs, d2_hash)
     l_status.current_stage = "stage4_compose"
     l_status.save(lesson_dir)
@@ -860,16 +878,21 @@ async def run_stage4_production(
         if config.pipeline.enable_vision_qa and frames_manifest.frames:
             img_paths = [Path(f.frame_path) for f in frames_manifest.frames if f.frame_path and Path(f.frame_path).exists()]
             if img_paths:
-                v_audit = await llm.complete_vision_structured(
-                    role="visual_qa",
-                    system_prompt=VISION_QA_SYSTEM,
-                    user_prompt=f"请审查课程 {lesson_id} 的抽帧截图与分镜描述：\n{storyboard.to_markdown()[:4000]}",
-                    image_paths=img_paths[:8],
-                    response_model=AuditReport,
-                )
-                (delivery_dir / "vision_audit_report.json").write_text(v_audit.model_dump_json(indent=2), encoding="utf-8")
-                if not v_audit.is_passed:
-                    vision_warnings = [f"{i.issue_id}: {i.description}" for i in v_audit.blocking_issues]
+                try:
+                    v_audit = await llm.complete_vision_structured(
+                        role="visual_qa",
+                        system_prompt=VISION_QA_SYSTEM,
+                        user_prompt=f"请审查课程 {lesson_id} 的抽帧截图与分镜描述：\n{storyboard.to_markdown()[:4000]}",
+                        image_paths=img_paths[:8],
+                        response_model=AuditReport,
+                    )
+                    (delivery_dir / "vision_audit_report.json").write_text(v_audit.model_dump_json(indent=2), encoding="utf-8")
+                    if not v_audit.is_passed:
+                        vision_warnings = [f"{i.issue_id}: {i.description}" for i in v_audit.blocking_issues]
+                except NotImplementedError:
+                    pass
+                except Exception as v_exc:
+                    vision_warnings.append(f"Vision QA 已跳过（模型可能不支持多模态图片输入）：{str(v_exc)[:180]}")
         d2_fp = d2_audit.to_fingerprint(note=f"profile={config.video.profile} | qa={qa_report.overall_status}")
         if "local:ffmpeg+ffprobe" not in d2_fp.engines:
             d2_fp.engines.insert(0, "local:ffmpeg+ffprobe")

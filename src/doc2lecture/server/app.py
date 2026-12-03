@@ -27,7 +27,16 @@ from doc2lecture.compilers.pdf_parser import (
     slice_pdf_book,
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
-from doc2lecture.config import AppConfig, LLMConfig, get_repo_root, load_app_config, mask_secret, upsert_dotenv_file
+from doc2lecture.config import (
+    ASRProvider,
+    AppConfig,
+    LLMConfig,
+    TTSProvider,
+    get_repo_root,
+    load_app_config,
+    mask_secret,
+    upsert_dotenv_file,
+)
 from doc2lecture.engine.batch_queue import BatchQueueState, check_min_disk_space_gb
 from doc2lecture.engine.exporter import export_project_production
 from doc2lecture.engine.gates import (
@@ -277,7 +286,24 @@ class UpdateSettingsRequest(BaseModel):
     storyboard_mode: Literal["fast", "pro"] | None = None
     max_scene_seconds_pro: float | None = None
     asset_concurrency: int | None = None
+    stage4_llm_concurrency: int | None = None
     enable_vision_qa: bool | None = None
+    # TTS provider & online settings
+    tts_provider: TTSProvider | None = None
+    tts_base_url: str | None = None
+    tts_model: str | None = None
+    tts_online_voice: str | None = None
+    tts_speed: float | None = None
+    tts_api_key: str | None = None
+    clear_tts_api_key: bool = False
+    # ASR provider & online settings
+    asr_provider: ASRProvider | None = None
+    asr_base_url: str | None = None
+    asr_model: str | None = None
+    asr_language: str | None = None
+    asr_api_key: str | None = None
+    clear_asr_api_key: bool = False
+    # Dual LLM settings
     llm_base_url: str | None = None
     llm_default_model: str | None = None
     llm_api_key: str | None = None
@@ -400,6 +426,42 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             }
 
         eff_llm_conc = max(1, min(cfg.pipeline.asset_concurrency, cfg.pipeline.stage4_llm_concurrency))
+        tts_voice = cfg.tts.resolve_voice()
+        if cfg.tts.is_local():
+            c1_tts = {
+                "kind": "local",
+                "role": "tts",
+                "model": f"本地 Qwen3-TTS ({tts_voice})",
+                "base_url": "local",
+            }
+        else:
+            c1_tts = {
+                "kind": "online",
+                "role": "tts",
+                "model": f"线上 TTS [{cfg.tts.provider}] {cfg.tts.resolve_model()} ({tts_voice})",
+                "base_url": cfg.tts.resolve_base_url(),
+            }
+        if cfg.asr.is_local():
+            c1_asr = {
+                "kind": "local",
+                "role": "asr",
+                "model": "本地 Qwen3-ASR + ForcedAligner",
+                "base_url": "local",
+            }
+        elif cfg.asr.is_disabled():
+            c1_asr = {
+                "kind": "local",
+                "role": "asr",
+                "model": "已关闭 ASR（按段落精确时间轴切分）",
+                "base_url": "disabled",
+            }
+        else:
+            c1_asr = {
+                "kind": "online",
+                "role": "asr",
+                "model": f"线上 ASR [{cfg.asr.provider}] {cfg.asr.resolve_model()}",
+                "base_url": cfg.asr.resolve_base_url(),
+            }
         return {
             "A0": {"kind": "local", "role": "parser", "model": "本地 PyMuPDF / 文本解析", "base_url": "local"},
             "A1": _llm_info("book_analyst"),
@@ -412,12 +474,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "B1": {"kind": "local", "role": "compiler", "model": "本地资料拼装引擎", "base_url": "local"},
             "B2_write": _llm_info("script_writer"),
             "B2_audit": _llm_info("script_auditor"),
-            "C1": {
-                "kind": "local",
-                "role": "audio",
-                "model": f"本地 Qwen3-TTS ({cfg.tts.voice_id}) + ASR/Aligner",
-                "base_url": "local",
-            },
+            "C1": c1_tts,
+            "C1_asr": c1_asr,
             "C2": _llm_info("storyboard_designer"),
             "C3": {"kind": "local", "role": "compiler", "model": "本地时间轴与字幕编译器", "base_url": "local"},
             "D1": {
@@ -487,22 +545,35 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         "aligner": ("Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B"),
     }
 
-    def _detect_missing_models() -> list[str]:
+    def _detect_missing_models(cfg: AppConfig | None = None) -> list[str]:
         from media_common.env import get_models_root
 
+        eff_cfg = cfg or load_app_config()
         models_root = get_models_root()
         missing: list[str] = []
         for key, (_, folder) in _MODEL_SPECS.items():
+            if key == "tts" and not eff_cfg.tts.is_local():
+                continue
+            if key in ("asr", "aligner") and not eff_cfg.asr.is_local():
+                continue
             target = models_root / folder
             if not target.exists() or not any(target.iterdir()):
                 missing.append(key)
         return missing
 
+    def _build_media_runtime(cfg: AppConfig) -> LocalMediaRuntime:
+        return LocalMediaRuntime(
+            cfg.media_services,
+            tts_config=cfg.tts,
+            asr_config=cfg.asr,
+            llm_config=cfg.llm,
+        )
+
     @app.get("/api/env")
-    async def get_env_health(ping_llm: bool = False) -> dict[str, Any]:
+    async def get_env_health(ping_llm: bool = False, ping_audio: bool = False) -> dict[str, Any]:
         cfg = load_app_config()
         llm = OpenAICompatClient(cfg.llm)
-        runtime = LocalMediaRuntime(cfg.media_services)
+        runtime = _build_media_runtime(cfg)
         if ping_llm:
             llm_ok, llm_detail = await llm.ping()
         else:
@@ -517,13 +588,34 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 else f"尚未配置写稿模型 API Key（请在「画面与声音偏好」填写或配置 {cfg.llm.api_key_env}）"
             )
         checks = await runtime.check_all_health()
+        audio_ping: dict[str, dict[str, Any]] | None = None
+        if ping_audio:
+            raw_ping = await runtime.ping_audio_services()
+            audio_ping = {k: {"ok": ok, "detail": detail} for k, (ok, detail) in raw_ping.items()}
+            for k, (ok, detail) in raw_ping.items():
+                checks[k] = (ok, detail)
         return {
             "llm": {"ok": llm_ok, "detail": llm_detail},
-            "missing_models": _detect_missing_models(),
+            "audio_mode": {
+                "tts_provider": cfg.tts.provider,
+                "asr_provider": cfg.asr.provider,
+            },
+            "audio_ping": audio_ping,
+            "missing_models": _detect_missing_models(cfg),
             "components": [
                 {"id": cid, "ok": ok, "detail": detail}
                 for cid, (ok, detail) in checks.items()
             ],
+        }
+
+    @app.post("/api/env/test-audio")
+    async def api_test_audio_services() -> dict[str, Any]:
+        cfg = load_app_config()
+        runtime = _build_media_runtime(cfg)
+        raw_ping = await runtime.ping_audio_services()
+        return {
+            "tts": {"ok": raw_ping["tts"][0], "detail": raw_ping["tts"][1]},
+            "asr": {"ok": raw_ping["asr"][0], "detail": raw_ping["asr"][1]},
         }
 
     @app.post("/api/env/download-models")
@@ -578,12 +670,24 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         pdict = _read_json_if_exists(pdict_path) or {"terms": {}}
         primary_key = cfg.llm.resolve_api_key()
         visual_own_key = cfg.llm.resolve_visual_own_api_key()
+        tts_own_key = cfg.tts.resolve_own_api_key()
+        tts_eff_key = cfg.tts.resolve_api_key(cfg.llm)
+        asr_own_key = cfg.asr.resolve_own_api_key()
+        asr_eff_key = cfg.asr.resolve_api_key(tts_cfg=cfg.tts, llm_cfg=cfg.llm)
+
         cfg_dump = cfg.model_dump()
         # Expose effective resolved endpoints/models, never raw secret keys
         cfg_dump["llm"]["base_url"] = cfg.llm.resolve_base_url()
         cfg_dump["llm"]["visual_base_url"] = cfg.llm.resolve_visual_own_base_url()
         cfg_dump["llm"]["api_key"] = None
         cfg_dump["llm"]["visual_api_key"] = None
+        cfg_dump["tts"]["api_key"] = None
+        cfg_dump["tts"]["resolved_base_url"] = cfg.tts.resolve_base_url()
+        cfg_dump["tts"]["resolved_model"] = cfg.tts.resolve_model()
+        cfg_dump["tts"]["resolved_voice"] = cfg.tts.resolve_voice()
+        cfg_dump["asr"]["api_key"] = None
+        cfg_dump["asr"]["resolved_base_url"] = cfg.asr.resolve_base_url()
+        cfg_dump["asr"]["resolved_model"] = cfg.asr.resolve_model()
         return {
             "config": cfg_dump,
             "llm_secrets": {
@@ -594,6 +698,18 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 "visual_key_masked": mask_secret(visual_own_key),
                 "visual_key_env": cfg.llm.visual_api_key_env,
                 "visual_uses_primary_key": not bool(visual_own_key),
+            },
+            "audio_secrets": {
+                "tts_key_configured": bool(tts_own_key),
+                "tts_key_masked": mask_secret(tts_own_key or tts_eff_key),
+                "tts_key_env": cfg.tts.api_key_env,
+                "tts_uses_shared_key": cfg.tts.uses_shared_llm_key(cfg.llm),
+                "tts_effective_key_ready": cfg.tts.is_local() or bool(tts_eff_key),
+                "asr_key_configured": bool(asr_own_key),
+                "asr_key_masked": mask_secret(asr_own_key or asr_eff_key),
+                "asr_key_env": cfg.asr.api_key_env,
+                "asr_uses_shared_key": cfg.asr.uses_shared_key(tts_cfg=cfg.tts, llm_cfg=cfg.llm),
+                "asr_effective_key_ready": cfg.asr.is_local() or cfg.asr.is_disabled() or bool(asr_eff_key),
             },
             "style_guide": style_guide,
             "theme_presets": [
@@ -630,10 +746,17 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raw_cfg.setdefault("pipeline", {})["max_scene_seconds_pro"] = max(12.0, min(58.0, req.max_scene_seconds_pro))
         if req.asset_concurrency is not None:
             raw_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
+        if req.stage4_llm_concurrency is not None:
+            eff_ac = int(raw_cfg.get("pipeline", {}).get("asset_concurrency", prev_cfg.pipeline.asset_concurrency))
+            raw_cfg.setdefault("pipeline", {})["stage4_llm_concurrency"] = max(1, min(eff_ac, req.stage4_llm_concurrency))
+        elif req.asset_concurrency is not None:
+            cur_llm_c = int(raw_cfg.get("pipeline", {}).get("stage4_llm_concurrency", prev_cfg.pipeline.stage4_llm_concurrency))
+            if cur_llm_c > raw_cfg["pipeline"]["asset_concurrency"]:
+                raw_cfg["pipeline"]["stage4_llm_concurrency"] = raw_cfg["pipeline"]["asset_concurrency"]
         if req.enable_vision_qa is not None:
             raw_cfg.setdefault("pipeline", {})["enable_vision_qa"] = req.enable_vision_qa
 
-        # Sync LLM endpoints, models, and API keys to BOTH local .env (plus live os.environ) and YAML.
+        # Sync LLM, TTS, and ASR endpoints, models, and API keys to BOTH local .env (plus live os.environ) and YAML.
         # API keys are persisted ONLY in local .env (never in YAML config files).
         dotenv_updates: dict[str, str | None] = {}
         trimmed_base_url = req.llm_base_url.strip() if req.llm_base_url is not None else None
@@ -653,6 +776,54 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if req.llm_visual_model is not None:
             raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
             dotenv_updates["D2L_LLM_MODEL_VISUAL_CODER"] = trimmed_vis_model or None
+
+        # Online / Local TTS config sync
+        trimmed_tts_url = req.tts_base_url.strip() if req.tts_base_url is not None else None
+        trimmed_tts_model = req.tts_model.strip() if req.tts_model is not None else None
+        trimmed_tts_voice = req.tts_online_voice.strip() if req.tts_online_voice is not None else None
+        if req.tts_provider is not None:
+            raw_cfg.setdefault("tts", {})["provider"] = req.tts_provider
+            dotenv_updates["D2L_TTS_PROVIDER"] = req.tts_provider
+        if req.tts_base_url is not None:
+            raw_cfg.setdefault("tts", {})["base_url"] = trimmed_tts_url or None
+            dotenv_updates["D2L_TTS_BASE_URL"] = trimmed_tts_url or None
+        if req.tts_model is not None:
+            raw_cfg.setdefault("tts", {})["model"] = trimmed_tts_model or None
+            dotenv_updates["D2L_TTS_MODEL"] = trimmed_tts_model or None
+        if req.tts_online_voice is not None:
+            raw_cfg.setdefault("tts", {})["online_voice"] = trimmed_tts_voice or None
+            dotenv_updates["D2L_TTS_VOICE"] = trimmed_tts_voice or None
+        if req.tts_speed is not None:
+            clamped_speed = round(max(0.5, min(2.0, float(req.tts_speed))), 2)
+            raw_cfg.setdefault("tts", {})["speed"] = clamped_speed
+            dotenv_updates["D2L_TTS_SPEED"] = str(clamped_speed)
+        tts_key_env = str(raw_cfg.get("tts", {}).get("api_key_env") or "D2L_TTS_API_KEY")
+        if req.clear_tts_api_key:
+            dotenv_updates[tts_key_env] = None
+        elif req.tts_api_key is not None and req.tts_api_key.strip():
+            dotenv_updates[tts_key_env] = req.tts_api_key.strip()
+
+        # Online / Local / Disabled ASR config sync
+        trimmed_asr_url = req.asr_base_url.strip() if req.asr_base_url is not None else None
+        trimmed_asr_model = req.asr_model.strip() if req.asr_model is not None else None
+        trimmed_asr_lang = req.asr_language.strip() if req.asr_language is not None else None
+        if req.asr_provider is not None:
+            raw_cfg.setdefault("asr", {})["provider"] = req.asr_provider
+            dotenv_updates["D2L_ASR_PROVIDER"] = req.asr_provider
+        if req.asr_base_url is not None:
+            raw_cfg.setdefault("asr", {})["base_url"] = trimmed_asr_url or None
+            dotenv_updates["D2L_ASR_BASE_URL"] = trimmed_asr_url or None
+        if req.asr_model is not None:
+            raw_cfg.setdefault("asr", {})["model"] = trimmed_asr_model or None
+            dotenv_updates["D2L_ASR_MODEL"] = trimmed_asr_model or None
+        if req.asr_language is not None:
+            raw_cfg.setdefault("asr", {})["language"] = trimmed_asr_lang or None
+            dotenv_updates["D2L_ASR_LANGUAGE"] = trimmed_asr_lang or None
+        asr_key_env = str(raw_cfg.get("asr", {}).get("api_key_env") or "D2L_ASR_API_KEY")
+        if req.clear_asr_api_key:
+            dotenv_updates[asr_key_env] = None
+        elif req.asr_api_key is not None and req.asr_api_key.strip():
+            dotenv_updates[asr_key_env] = req.asr_api_key.strip()
 
         # Clear stale non-visual role overrides (e.g. legacy book_analyst: deepseek-flash) when the primary
         # writing provider/model changes or when a non-DeepSeek endpoint still carries a DeepSeek role model.
@@ -696,31 +867,54 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         default_yaml.parent.mkdir(parents=True, exist_ok=True)
         default_yaml.write_text(yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
-        # Keep existing projects' config.yaml synced for LLM endpoints/models & asset concurrency
+        # Keep ALL existing projects' config.yaml synced for global settings (preserving per-project storyboard_mode!)
         if proj_root.exists():
             for child in proj_root.iterdir():
                 p_cfg_file = child / "config.yaml"
                 if child.is_dir() and p_cfg_file.exists():
                     try:
                         p_cfg = yaml.safe_load(p_cfg_file.read_text(encoding="utf-8")) or {}
-                        if trimmed_base_url:
-                            p_cfg.setdefault("llm", {})["base_url"] = trimmed_base_url
-                        if trimmed_default_model:
-                            p_cfg.setdefault("llm", {})["default_model"] = trimmed_default_model
-                        if req.llm_visual_base_url is not None:
-                            p_cfg.setdefault("llm", {})["visual_base_url"] = trimmed_vis_url or None
-                        if req.llm_visual_model is not None:
-                            p_cfg.setdefault("llm", {}).setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
-                        if roles_to_clear or trimmed_base_url or trimmed_default_model:
-                            p_roles = p_cfg.setdefault("llm", {}).setdefault("role_models", {})
-                            for role_name, role_val in list(p_roles.items()):
-                                if LLMConfig.is_visual_role(role_name) or not role_val:
-                                    continue
-                                is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
-                                if role_name in roles_to_clear or primary_changed or is_stale_deepseek:
-                                    p_roles[role_name] = None
-                        if req.asset_concurrency is not None:
-                            p_cfg.setdefault("pipeline", {})["asset_concurrency"] = max(1, min(12, req.asset_concurrency))
+                        if "llm" in p_cfg:
+                            if trimmed_base_url:
+                                p_cfg["llm"]["base_url"] = trimmed_base_url
+                            if trimmed_default_model:
+                                p_cfg["llm"]["default_model"] = trimmed_default_model
+                            if req.llm_visual_base_url is not None:
+                                p_cfg["llm"]["visual_base_url"] = trimmed_vis_url or None
+                            if req.llm_visual_model is not None:
+                                p_cfg["llm"].setdefault("role_models", {})["visual_coder"] = trimmed_vis_model or None
+                            if roles_to_clear or trimmed_base_url or trimmed_default_model:
+                                p_roles = p_cfg["llm"].setdefault("role_models", {})
+                                for role_name, role_val in list(p_roles.items()):
+                                    if LLMConfig.is_visual_role(role_name) or not role_val:
+                                        continue
+                                    is_stale_deepseek = "deepseek" in str(role_val).lower() and "deepseek.com" not in effective_base_url.lower()
+                                    if role_name in roles_to_clear or primary_changed or is_stale_deepseek:
+                                        p_roles[role_name] = None
+                        if "video" in p_cfg:
+                            if req.subtitle_mode is not None:
+                                p_cfg["video"]["subtitle_mode"] = raw_cfg["video"]["subtitle_mode"]
+                            if req.max_subtitle_chars_per_line is not None:
+                                p_cfg["video"]["max_subtitle_chars_per_line"] = raw_cfg["video"]["max_subtitle_chars_per_line"]
+                        if "tts" in p_cfg:
+                            for k in ("provider", "voice_id", "gap_ms", "base_url", "model", "online_voice", "speed"):
+                                if k in raw_cfg.get("tts", {}):
+                                    p_cfg["tts"][k] = raw_cfg["tts"][k]
+                        if "asr" in p_cfg:
+                            for k in ("provider", "base_url", "model", "language"):
+                                if k in raw_cfg.get("asr", {}):
+                                    p_cfg["asr"][k] = raw_cfg["asr"][k]
+                        if "pipeline" in p_cfg:
+                            if req.asset_concurrency is not None and "asset_concurrency" in raw_cfg.get("pipeline", {}):
+                                p_cfg["pipeline"]["asset_concurrency"] = raw_cfg["pipeline"]["asset_concurrency"]
+                            if "stage4_llm_concurrency" in raw_cfg.get("pipeline", {}) and (
+                                req.stage4_llm_concurrency is not None or req.asset_concurrency is not None
+                            ):
+                                p_cfg["pipeline"]["stage4_llm_concurrency"] = raw_cfg["pipeline"]["stage4_llm_concurrency"]
+                            if req.enable_vision_qa is not None:
+                                p_cfg["pipeline"]["enable_vision_qa"] = raw_cfg["pipeline"]["enable_vision_qa"]
+                            if req.max_scene_seconds_pro is not None:
+                                p_cfg["pipeline"]["max_scene_seconds_pro"] = raw_cfg["pipeline"]["max_scene_seconds_pro"]
                         p_cfg_file.write_text(yaml.safe_dump(p_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
                     except Exception:
                         continue
@@ -730,9 +924,21 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             style_path.parent.mkdir(parents=True, exist_ok=True)
             cur_style = _read_json_if_exists(style_path) or {}
             preset = THEME_PRESETS[req.theme_id]
+            pal = preset["palette"]
             cur_style["style_id"] = preset["style_id"]
             cur_style["style_name"] = preset["style_name"]
-            cur_style["palette"] = preset["palette"]
+            cur_style["palette"] = pal
+            rules = list(cur_style.get("layout_rules") or [])
+            theme_rule = (
+                f"全片采用{preset['style_name']}（画布底色 {pal['background_primary']}，"
+                f"纯净白卡片 {pal['background_card']} + 轻灰边框 {pal['border_subtle']} + 极淡柔和阴影，"
+                f"文字深炭灰 {pal['text_primary']}），禁止使用深黑霓虹发光风格"
+            )
+            if rules:
+                rules[0] = theme_rule
+            else:
+                rules = [theme_rule]
+            cur_style["layout_rules"] = rules
             style_path.write_text(json.dumps(cur_style, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if req.pronunciation_terms is not None:
@@ -867,7 +1073,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     async def create_project(
         project_id: str = Form(...),
         execution_mode: str = Form("semi_auto"),
-        storyboard_mode: str = Form("fast"),
+        storyboard_mode: str | None = Form(None),
         file_specs_json: str = Form("[]"),
         pasted_texts_json: str = Form("[]"),
         overwrite: bool = Form(False),
@@ -945,12 +1151,19 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if not staged_paths:
             raise HTTPException(status_code=400, detail="没有有效的非空资料内容。")
 
-        default_cfg_file = repo_root / "configs" / "default_config.yaml"
+        # Store ONLY explicit project-level overrides in projects/<id>/config.yaml so global Web Settings
+        # (LLM, TTS/ASR, subtitles, Vision QA, concurrency) always propagate cleanly without shadowing!
+        global_cfg = load_app_config()
+        eff_sb_mode = (
+            storyboard_mode
+            if storyboard_mode in ("fast", "pro")
+            else global_cfg.pipeline.storyboard_mode
+        )
         proj_cfg_file = pdir / "config.yaml"
-        if default_cfg_file.exists():
-            cfg_dict = yaml.safe_load(default_cfg_file.read_text(encoding="utf-8")) or {}
-            cfg_dict.setdefault("pipeline", {})["storyboard_mode"] = storyboard_mode if storyboard_mode in ("fast", "pro") else "fast"
-            proj_cfg_file.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        proj_cfg_file.write_text(
+            yaml.safe_dump({"pipeline": {"storyboard_mode": eff_sb_mode}}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
 
         parsed = await asyncio.to_thread(parse_source_documents, staged_paths)
         parsed_out = source_dir / "parsed_pages.json"
@@ -1223,7 +1436,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         """Sequentially run Stage 2 -> 3 -> 4 for target lessons with persistent queue & per-lesson failure isolation."""
         cfg = load_app_config(project_dir=pdir)
         llm = OpenAICompatClient(cfg.llm)
-        media = LocalMediaRuntime(cfg.media_services)
+        media = _build_media_runtime(cfg)
         sb_mode = storyboard_mode_override or cfg.pipeline.storyboard_mode
         delivered: list[str] = []
         skipped_delivered: list[str] = []
@@ -1293,6 +1506,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
                 bq.mark_lesson_started(lid)
                 bq.save(pdir)
+
+                # Reload live config per lesson so mid-batch Web Settings changes take effect immediately
+                cfg = load_app_config(project_dir=pdir)
+                llm = OpenAICompatClient(cfg.llm)
+                media.tts_config = cfg.tts
+                media.asr_config = cfg.asr
+                media.llm_config = cfg.llm
 
                 ls = LessonStatus.load_or_create(project_id, lid, ldir)
                 ls.execution_mode = "auto"
@@ -2138,7 +2358,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         script_final_raw = _read_json_if_exists(s2 / "script_final.json")
         total_script_paras = len((script_final_raw or {}).get("paragraphs") or [])
         raw_wav_dir = s3 / "audio_work" / "raw"
-        norm_wav_dir = s3 / "audio_work" / "norm"
+        norm_wav_dir = s3 / "audio_work" / "processed"
         align_dir = s3 / "alignment"
         raw_wav_pids = sorted(p.stem for p in raw_wav_dir.glob("P-*.wav")) if raw_wav_dir.exists() else []
         norm_wav_pids = sorted(p.stem for p in norm_wav_dir.glob("P-*.wav")) if norm_wav_dir.exists() else []
@@ -2317,7 +2537,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 job.log(auto_approved_msg, stage="stage2", progress=5)
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
-            media = LocalMediaRuntime(cfg.media_services)
+            media = _build_media_runtime(cfg)
             try:
                 def _live_exec_mode() -> str:
                     return LessonStatus.load_or_create(project_id, lesson_id, ldir).execution_mode
@@ -2353,8 +2573,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         if accept_audio_override is not None
                         else (req.accept_audio_review or live_m == "auto")
                     )
+                    audio_label = (
+                        "本地 GPU 配音与对齐"
+                        if cfg.tts.is_local() and cfg.asr.is_local()
+                        else f"TTS ({cfg.tts.provider}) + ASR ({cfg.asr.provider})"
+                    )
                     job.log(
-                        f"正在运行 Stage 3（本地 GPU 配音与对齐 → {live_sb.upper()} 分镜与时间轴）...",
+                        f"正在运行 Stage 3（{audio_label} → {live_sb.upper()} 分镜与时间轴）...",
                         stage="stage3",
                         progress=10,
                     )
@@ -2701,7 +2926,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         async def _worker(job: JobRecord) -> dict[str, Any]:
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
-            media = LocalMediaRuntime(cfg.media_services)
+            media = _build_media_runtime(cfg)
             try:
                 ls = LessonStatus.load_or_create(project_id, lesson_id, ldir)
                 job.log(f"仅重配段落 {req.paragraph_id}（复用其余段落缓存）并重新对齐时间轴...", stage="stage3")
@@ -2823,7 +3048,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         async def _worker(job: JobRecord) -> dict[str, Any]:
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
-            media = LocalMediaRuntime(cfg.media_services)
+            media = _build_media_runtime(cfg)
             assets_dir = ldir / "stage4_production" / "assets"
             try:
                 job.log(f"正在重新渲染手动修改后的 {asset_id} ({spec.asset_type})...", stage="stage4")
@@ -2869,7 +3094,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         async def _worker(job: JobRecord) -> dict[str, Any]:
             cfg = load_app_config(project_dir=pdir)
             llm = OpenAICompatClient(cfg.llm)
-            media = LocalMediaRuntime(cfg.media_services)
+            media = _build_media_runtime(cfg)
             s2_dir = ldir / "stage2_script"
             s3_dir = ldir / "stage3_audio_storyboard"
             assets_dir = ldir / "stage4_production" / "assets"

@@ -543,13 +543,25 @@ async def run_stage3_audio_and_storyboard(
     mode = mode_override or config.pipeline.storyboard_mode
 
     # -------------------------------------------------------------------------
-    # C1 (Audio-First): Run local Qwen3-TTS/ASR audio pipeline -> Real durations + Word Alignments
+    # C1 (Audio-First): Run TTS/ASR audio pipeline (Local GPU or Online API) -> Real durations + Alignments
     # -------------------------------------------------------------------------
     audio_manifest_path = s3_dir / "audio_manifest.json"
     verify_path = s3_dir / "transcript_verify.json"
+    pdict_path = get_repo_root() / "configs" / "pronunciation_dict.json"
+    eff_voice = config.tts.resolve_voice()
+    eff_tts_model = config.tts.resolve_model()
+    eff_asr_model = config.asr.resolve_model()
     c1_hash = compute_inputs_hash(
-        [script_path],
-        {"voice_id": config.tts.voice_id, "gap_ms": config.tts.gap_ms},
+        [script_path, pdict_path],
+        {
+            "tts_provider": config.tts.provider,
+            "tts_model": eff_tts_model,
+            "voice_id": eff_voice,
+            "tts_speed": round(float(config.tts.speed or 1.0), 3),
+            "gap_ms": config.tts.gap_ms,
+            "asr_provider": config.asr.provider,
+            "asr_model": eff_asr_model,
+        },
     )
     c1_step = l_status.steps.get("C1_audio_pipeline")
 
@@ -560,10 +572,20 @@ async def run_stage3_audio_and_storyboard(
             ap = s3_dir / "alignment" / f"{p.paragraph_id}_alignment.json"
             if ap.exists():
                 alignments[p.paragraph_id] = ParagraphAlignment.model_validate_json(ap.read_text(encoding="utf-8"))
-        _emit(f"[C1] 命中配音与词级对齐缓存（共 {len(audio_manifest.paragraphs)} 段，总长 {audio_manifest.total_duration_ms / 1000:.1f}s）", 55)
+        _emit(f"[C1] 命中配音与对齐缓存（共 {len(audio_manifest.paragraphs)} 段，总长 {audio_manifest.total_duration_ms / 1000:.1f}s）", 55)
     else:
+        tts_desc = (
+            f"本地 GPU Qwen3-TTS（音色 {eff_voice}）"
+            if config.tts.is_local()
+            else f"线上 TTS [{config.tts.provider}/{eff_tts_model}]（音色 {eff_voice}）"
+        )
+        asr_desc = (
+            "本地 Qwen3-ASR + 词级强制对齐"
+            if config.asr.is_local()
+            else ("跳过 ASR（按段落精确时间轴切分）" if config.asr.is_disabled() else f"线上 ASR [{config.asr.provider}/{eff_asr_model}]")
+        )
         _emit(
-            f"[C1] 正在调用本地 GPU Qwen3-TTS 逐段合成配音（共 {len(script.paragraphs)} 段，音色 {config.tts.voice_id}）→ 响度合并 → 词级强制对齐 → ASR 校核...",
+            f"[C1] 正在调用 {tts_desc} 逐段合成配音（共 {len(script.paragraphs)} 段）→ 响度合并 → {asr_desc}...",
             15,
         )
         rec_c1 = mark_step_running(l_status.steps, "C1_audio_pipeline", [script_path], c1_hash)
@@ -573,33 +595,34 @@ async def run_stage3_audio_and_storyboard(
         audio_manifest, verify_report, alignments = await media.run_audio_pipeline(
             lesson_id=lesson_id,
             paragraphs=script.paragraphs,
-            voice_id=config.tts.voice_id,
+            voice_id=eff_voice,
             gap_ms=config.tts.gap_ms,
             reuse_raw=config.tts.reuse_raw,
             archive_dir=s3_dir,
         )
+        vram_note = "，已自动释放显存" if (config.tts.is_local() or config.asr.is_local()) else ""
         _emit(
-            f"[C1] 本地配音、词级对齐与 ASR 校核完成（真实总长 {audio_manifest.total_duration_ms / 1000:.1f}s，已自动释放显存）",
+            f"[C1] 配音与对齐完成（真实总长 {audio_manifest.total_duration_ms / 1000:.1f}s{vram_note}）",
             58,
         )
 
         # Enforce hard audio gates from toolchain rules
         failed_pids = [p.paragraph_id for p in audio_manifest.paragraphs if p.status == "FAILED"]
         if failed_pids:
-            msg = f"本地语音引擎 (Qwen3-TTS) 存在合成失败段落：{failed_pids}"
+            msg = f"语音引擎 ({config.tts.provider}) 存在合成失败段落：{failed_pids}"
             mark_step_finished(rec_c1, TaskStatus.FAILED, error_message=msg)
             l_status.save(lesson_dir)
             raise GateError("C1_audio_status", [msg])
 
         if verify_report.transcript_recommendation == "regenerate":
-            msg = f"本地语音校验 (Qwen3-ASR) 建议重新生成：{verify_report.term_mismatches}"
+            msg = f"语音校验 ({config.asr.provider}) 建议重新生成：{verify_report.term_mismatches}"
             mark_step_finished(rec_c1, TaskStatus.FAILED, [audio_manifest_path, verify_path], error_message=msg)
             l_status.save(lesson_dir)
             raise GateError("C1_audio_asr_regenerate", [msg])
 
         if verify_report.transcript_recommendation == "manual_review" and not l_status.audio_review_accepted:
             msg = (
-                f"本地语音校验 (Qwen3-ASR) 返回 manual_review（术语差异={verify_report.term_mismatches}）。"
+                f"语音校验 ({config.asr.provider}) 返回 manual_review（术语差异={verify_report.term_mismatches}）。"
                 f"请试听 {s3_dir / 'narration.wav'}，确认无误后在界面点「放行配音」或使用 `--accept-audio-review` 续跑。"
             )
             mark_step_finished(rec_c1, TaskStatus.NEEDS_REVIEW, [audio_manifest_path, verify_path], error_message=msg)
@@ -615,14 +638,24 @@ async def run_stage3_audio_and_storyboard(
                 60,
             )
 
+        primary_tts_fp = (
+            "local:qwen3-tts-1.7b"
+            if config.tts.is_local()
+            else f"online:{config.tts.provider}:{eff_tts_model}"
+        )
+        extra_asr_fps = (
+            ["local:qwen3-asr-0.6b", "local:qwen3-aligner-0.6b"]
+            if config.asr.is_local()
+            else (["asr:disabled"] if config.asr.is_disabled() else [f"online:{config.asr.provider}:{eff_asr_model}"])
+        )
         mark_step_finished(
             rec_c1,
             TaskStatus.SUCCESS,
             [audio_manifest_path, verify_path],
             fingerprint=local_engine_fingerprint(
-                "local:qwen3-tts-1.7b",
-                extra_engines=["local:qwen3-asr-0.6b", "local:qwen3-aligner-0.6b"],
-                note=f"voice={config.tts.voice_id} | duration={audio_manifest.total_duration_ms / 1000:.1f}s",
+                primary_tts_fp,
+                extra_engines=extra_asr_fps,
+                note=f"voice={eff_voice} | duration={audio_manifest.total_duration_ms / 1000:.1f}s",
             ),
         )
         l_status.save(lesson_dir)
@@ -640,9 +673,21 @@ async def run_stage3_audio_and_storyboard(
     srt_path = s3_dir / "lesson.srt"
     tl_val_path = s3_dir / "timeline_validation.json"
 
+    eff_max_scene_sec = (
+        min(config.pipeline.max_scene_seconds_pro, 55.0)
+        if mode == "pro"
+        else config.pipeline.max_scene_seconds_fast
+    )
     c2_hash = compute_inputs_hash(
         [script_path, audio_manifest_path, rel_kp_path, style_path],
-        {"mode": mode, "trans_type": config.pipeline.default_transition_type, "trans_ms": config.pipeline.default_transition_ms},
+        {
+            "mode": mode,
+            "trans_type": config.pipeline.default_transition_type,
+            "trans_ms": config.pipeline.default_transition_ms,
+            "max_scene_seconds": eff_max_scene_sec,
+            "subtitle_mode": config.video.subtitle_mode,
+            "max_subtitle_chars": config.video.max_subtitle_chars_per_line,
+        },
     )
     c2_step = l_status.steps.get("C2_storyboard_and_timeline")
     if not force and c2_step and c2_step.can_skip(c2_hash):

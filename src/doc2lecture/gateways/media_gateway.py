@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from audio_processing.app import run_local_audio_pipeline
-from doc2lecture.config import MediaServicesConfig, get_repo_root
+from doc2lecture.config import ASRConfig, LLMConfig, MediaServicesConfig, TTSConfig, get_repo_root
 from doc2lecture.engine.observability import (
     get_active_job,
     get_current_audit_scope,
@@ -74,30 +74,42 @@ def _try_parse_json(text: str) -> Any:
 
 
 class LocalMediaRuntime:
-    """Zero-port local media execution runtime replacing the legacy 7-service HTTP chain."""
+    """Zero-port media execution runtime (supports both local GPU Qwen3 and online cloud TTS/ASR)."""
 
-    def __init__(self, config: MediaServicesConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: MediaServicesConfig | None = None,
+        *,
+        tts_config: TTSConfig | None = None,
+        asr_config: ASRConfig | None = None,
+        llm_config: LLMConfig | None = None,
+    ) -> None:
         self.config = config or MediaServicesConfig()
+        self.tts_config = tts_config or TTSConfig()
+        self.asr_config = asr_config or ASRConfig()
+        self.llm_config = llm_config
         self._motion_lock = asyncio.Lock()
 
     async def close(self) -> None:
-        """Release browser pool and any resident GPU model weights cleanly."""
+        """Release browser pool and any resident local GPU model weights cleanly."""
         await shutdown_browser_pool()
-        try:
-            from tts_service.app import engine as tts_engine
+        if self.tts_config.is_local():
+            try:
+                from tts_service.app import engine as tts_engine
 
-            tts_engine.unload()
-        except Exception:
-            pass
-        try:
-            from asr_service.app import engine as asr_engine
+                tts_engine.unload()
+            except Exception:
+                pass
+        if self.asr_config.is_local():
+            try:
+                from asr_service.app import engine as asr_engine
 
-            asr_engine.unload()
-        except Exception:
-            pass
+                asr_engine.unload()
+            except Exception:
+                pass
 
     async def check_all_health(self) -> dict[str, tuple[bool, str]]:
-        """Inspect local binaries, GPU, model weights, Chrome, Node/workbuddy, and open-source fonts."""
+        """Inspect local binaries, fonts, Chrome, Node/workbuddy, and active (local/online) TTS & ASR config."""
         results: dict[str, tuple[bool, str]] = {}
 
         ffmpeg_bin = find_ffmpeg()
@@ -119,25 +131,51 @@ class LocalMediaRuntime:
         else:
             results["open-source-fonts"] = (False, "Bundled Noto Sans SC fonts dir not found")
 
-        from tts_service.app import engine as tts_engine
+        if self.tts_config.is_local():
+            from tts_service.app import engine as tts_engine
 
-        tts_info = tts_engine.health_info()
-        tts_ok = bool(tts_info.get("local_model_ready"))
-        gpu_desc = tts_info.get("gpu_name") or tts_info.get("device")
-        results["qwen3-tts"] = (
-            tts_ok,
-            f"{tts_info['model_id']} | {gpu_desc} | {'ready' if tts_ok else 'weights missing'}",
-        )
+            tts_info = tts_engine.health_info()
+            tts_ok = bool(tts_info.get("local_model_ready"))
+            gpu_desc = tts_info.get("gpu_name") or tts_info.get("device")
+            results["tts"] = (
+                tts_ok,
+                f"本地 Qwen3-TTS ({tts_info['model_id']}) | {gpu_desc} | {'ready' if tts_ok else 'weights missing'}",
+            )
+        else:
+            has_key = bool(self.tts_config.resolve_api_key(self.llm_config))
+            model_name = self.tts_config.resolve_model()
+            voice_name = self.tts_config.resolve_voice()
+            base_url = self.tts_config.resolve_base_url()
+            results["tts"] = (
+                has_key,
+                f"线上 {self.tts_config.provider} ({model_name} | voice={voice_name} | {base_url})"
+                if has_key
+                else f"线上 {self.tts_config.provider} 未配置 API Key（请填写 {self.tts_config.api_key_env}）",
+            )
 
-        from asr_service.app import engine as asr_engine
+        if self.asr_config.is_local():
+            from asr_service.app import engine as asr_engine
 
-        asr_info = asr_engine.health_info()
-        asr_ok = bool(asr_info.get("asr_local_ready") and asr_info.get("aligner_local_ready"))
-        results["qwen3-asr+aligner"] = (
-            asr_ok,
-            f"ASR={'ok' if asr_info.get('asr_local_ready') else 'missing'}, "
-            f"Aligner={'ok' if asr_info.get('aligner_local_ready') else 'missing'} | {gpu_desc}",
-        )
+            asr_info = asr_engine.health_info()
+            asr_ok = bool(asr_info.get("asr_local_ready") and asr_info.get("aligner_local_ready"))
+            asr_gpu = asr_info.get("gpu_name") or asr_info.get("device")
+            results["asr"] = (
+                asr_ok,
+                f"本地 Qwen3-ASR={'ok' if asr_info.get('asr_local_ready') else 'missing'}, "
+                f"Aligner={'ok' if asr_info.get('aligner_local_ready') else 'missing'} | {asr_gpu}",
+            )
+        elif self.asr_config.is_disabled():
+            results["asr"] = (True, "已关闭（disabled：免显存/免额外 API，按段落精确时间轴切分字幕）")
+        else:
+            has_key = bool(self.asr_config.resolve_api_key(tts_cfg=self.tts_config, llm_cfg=self.llm_config))
+            model_name = self.asr_config.resolve_model()
+            base_url = self.asr_config.resolve_base_url()
+            results["asr"] = (
+                has_key,
+                f"线上 {self.asr_config.provider} ({model_name} | {base_url})"
+                if has_key
+                else f"线上 {self.asr_config.provider} 未配置 API Key（请填写 {self.asr_config.api_key_env}）",
+            )
 
         wb_script = get_repo_root() / "src" / "motion_render" / "workbuddy" / "scripts" / "wb.mjs"
         node_bin = _find_node()
@@ -149,8 +187,50 @@ class LocalMediaRuntime:
 
         return results
 
+    async def ping_audio_services(self) -> dict[str, tuple[bool, str]]:
+        """Actively test configured TTS & ASR services (real HTTP ping for online providers; weight check for local)."""
+        out: dict[str, tuple[bool, str]] = {}
+        if self.tts_config.is_local():
+            from tts_service.app import engine as tts_engine
+
+            info = tts_engine.health_info()
+            ok = bool(info.get("local_model_ready"))
+            gpu_desc = info.get("gpu_name") or info.get("device")
+            out["tts"] = (
+                ok,
+                f"本地 Qwen3-TTS 就绪 ({info['model_id']} | {gpu_desc})"
+                if ok
+                else f"本地 Qwen3-TTS 权重缺失：{info['local_model_dir']}",
+            )
+        else:
+            from tts_service.online import OnlineTTSEngine
+
+            out["tts"] = await OnlineTTSEngine(self.tts_config, llm_config=self.llm_config).ping()
+
+        if self.asr_config.is_local():
+            from asr_service.app import engine as asr_engine
+
+            info = asr_engine.health_info()
+            ok = bool(info.get("asr_local_ready") and info.get("aligner_local_ready"))
+            gpu_desc = info.get("gpu_name") or info.get("device")
+            out["asr"] = (
+                ok,
+                f"本地 Qwen3-ASR + ForcedAligner 就绪 ({gpu_desc})"
+                if ok
+                else "本地 Qwen3-ASR 或 ForcedAligner 权重缺失",
+            )
+        elif self.asr_config.is_disabled():
+            out["asr"] = (True, "已关闭 ASR（disabled：跳过校核与强制对齐，按段落精确时间轴切分字幕）")
+        else:
+            from asr_service.online import OnlineASREngine
+
+            out["asr"] = await OnlineASREngine(
+                self.asr_config, tts_config=self.tts_config, llm_config=self.llm_config
+            ).ping()
+        return out
+
     # -------------------------------------------------------------------------
-    # 1. Local Audio Pipeline (In-process Qwen3-TTS -> FFmpeg -> Qwen3-ASR/Aligner)
+    # 1. Audio Pipeline (Local Qwen3 or Online Cloud TTS -> FFmpeg -> Local/Online/Disabled ASR)
     # -------------------------------------------------------------------------
     async def run_audio_pipeline(
         self,
@@ -166,12 +246,22 @@ class LocalMediaRuntime:
         job = get_active_job()
         scope_key = getattr(job, "scope_key", "") if job is not None else ""
 
+        tts_tag = (
+            "local:qwen3-tts"
+            if self.tts_config.is_local()
+            else f"online:{self.tts_config.provider}:{self.tts_config.resolve_model()}"
+        )
+        asr_tag = (
+            "local:qwen3-asr"
+            if self.asr_config.is_local()
+            else ("asr:disabled" if self.asr_config.is_disabled() else f"online:{self.asr_config.provider}:{self.asr_config.resolve_model()}")
+        )
         with runtime_heartbeat.track_inflight(
             f"audio-{uuid.uuid4().hex[:8]}",
             "audio",
             f"TTS/ASR · {lesson_id} ({len(paragraphs)}段)",
             scope_key=scope_key,
-            model="local:qwen3-tts+asr",
+            model=f"{tts_tag}+{asr_tag}",
         ):
             raw_manifest, raw_verify, raw_alignments = await run_local_audio_pipeline(
                 lesson_id=lesson_id,
@@ -181,6 +271,9 @@ class LocalMediaRuntime:
                 gap_ms=gap_ms,
                 reuse_raw=reuse_raw,
                 unload_after=True,
+                tts_config=self.tts_config,
+                asr_config=self.asr_config,
+                llm_config=self.llm_config,
             )
 
         norm_paras = [
@@ -200,7 +293,7 @@ class LocalMediaRuntime:
 
         audio_manifest = AudioManifest(
             lesson_id=lesson_id,
-            voice_id=voice_id,
+            voice_id=str(raw_manifest.get("voice_id") or voice_id),
             combined_audio_path=str(raw_manifest.get("combined_audio_path", archive_dir / "narration.wav")),
             total_duration_ms=int(raw_manifest.get("total_duration_ms", 0)),
             paragraphs=norm_paras,
@@ -219,7 +312,7 @@ class LocalMediaRuntime:
         alignments: dict[str, ParagraphAlignment] = {}
         for pid, raw_al in raw_alignments.items():
             status_str = str(raw_al.get("alignment_status", "FULL")).upper()
-            if status_str not in ("FULL", "PARTIAL", "FAILED"):
+            if status_str not in ("FULL", "PARTIAL", "FAILED", "SKIPPED"):
                 status_str = "FULL"
             words = [
                 WordAlignment(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -199,11 +200,60 @@ class LLMConfig(BaseModel):
             env_override = os.environ.get(f"D2L_LLM_MODEL_{role.upper()}", "").strip()
             if env_override:
                 return _normalize_model_id(env_override, b_url)
-        if role == "visual_qa" and self.resolve_visual_own_base_url():
+        if role == "visual_qa":
             vis_coder = (self.role_models.get("visual_coder") or "").strip()
             if vis_coder:
                 return _normalize_model_id(vis_coder, b_url)
         return _normalize_model_id(self.default_model, b_url)
+
+
+TTSProvider = Literal["local", "openai_compat", "dashscope", "minimax"]
+ASRProvider = Literal["local", "openai_compat", "dashscope", "disabled"]
+
+_DEFAULT_TTS_BASE_URLS: dict[str, str] = {
+    "openai_compat": "https://api.openai.com/v1",
+    "dashscope": "https://dashscope.aliyuncs.com/api/v1",
+    "minimax": "https://api.minimax.cn/v1",
+}
+_DEFAULT_TTS_MODELS: dict[str, str] = {
+    "local": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    "openai_compat": "tts-1",
+    "dashscope": "qwen3-tts-flash",
+    "minimax": "speech-2.8-hd",
+}
+_DEFAULT_TTS_VOICES: dict[str, str] = {
+    "local": "teacher_01",
+    "openai_compat": "alloy",
+    "dashscope": "Serena",
+    "minimax": "presenter_male",
+}
+_LOCAL_TO_DASHSCOPE_VOICE: dict[str, str] = {
+    "teacher_01": "Serena",
+    "teacher_female": "Vivian",
+    "teacher_male": "Uncle_Fu",
+    "teacher_young_male": "Dylan",
+    "narrator_en": "Ryan",
+}
+
+_DEFAULT_ASR_BASE_URLS: dict[str, str] = {
+    "openai_compat": "https://api.openai.com/v1",
+    "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+}
+_DEFAULT_ASR_MODELS: dict[str, str] = {
+    "local": "Qwen/Qwen3-ASR-0.6B",
+    "openai_compat": "whisper-1",
+    "dashscope": "qwen3-asr-flash",
+    "disabled": "disabled",
+}
+
+
+def _url_host(raw_url: str | None) -> str:
+    if not raw_url:
+        return ""
+    try:
+        return (urlparse(raw_url.strip()).netloc or "").lower()
+    except Exception:
+        return ""
 
 
 class PipelineConfig(BaseModel):
@@ -222,9 +272,180 @@ class PipelineConfig(BaseModel):
 
 
 class TTSConfig(BaseModel):
+    provider: TTSProvider = "local"
     voice_id: str = "teacher_01"
     gap_ms: int = 480
     reuse_raw: bool = True
+    # Online TTS settings (used when provider != "local")
+    base_url: str | None = None
+    api_key_env: str = "D2L_TTS_API_KEY"
+    api_key: str | None = None
+    model: str | None = None
+    online_voice: str | None = None
+    speed: float = 1.0
+    response_format: str = "wav"
+    timeout_seconds: float = 120.0
+    concurrency: int = 4
+
+    def is_local(self) -> bool:
+        return self.provider == "local"
+
+    def resolve_base_url(self) -> str:
+        if self.provider == "local":
+            return "local"
+        if self.base_url and self.base_url.strip():
+            return self.base_url.strip().rstrip("/")
+        if "base_url" not in self.model_fields_set:
+            env_url = os.environ.get("D2L_TTS_BASE_URL", "").strip()
+            if env_url:
+                return env_url.rstrip("/")
+        return _DEFAULT_TTS_BASE_URLS.get(self.provider, "https://api.openai.com/v1")
+
+    def resolve_model(self) -> str:
+        if self.provider == "local":
+            return os.environ.get("TTS_MODEL_ID", _DEFAULT_TTS_MODELS["local"]).strip()
+        if self.model and self.model.strip():
+            return self.model.strip()
+        if "model" not in self.model_fields_set:
+            env_m = os.environ.get("D2L_TTS_MODEL", "").strip()
+            if env_m:
+                return env_m
+        return _DEFAULT_TTS_MODELS.get(self.provider, "tts-1")
+
+    def resolve_voice(self) -> str:
+        if self.provider == "local":
+            return (self.voice_id or "teacher_01").strip()
+        if self.online_voice and self.online_voice.strip():
+            return self.online_voice.strip()
+        if "online_voice" not in self.model_fields_set:
+            env_v = os.environ.get("D2L_TTS_VOICE", "").strip()
+            if env_v:
+                return env_v
+        if self.provider == "dashscope":
+            return _LOCAL_TO_DASHSCOPE_VOICE.get(self.voice_id, "Serena")
+        return _DEFAULT_TTS_VOICES.get(self.provider, "alloy")
+
+    def resolve_own_api_key(self) -> str:
+        if self.api_key and self.api_key.strip():
+            return self.api_key.strip()
+        return os.environ.get(self.api_key_env, "").strip()
+
+    def resolve_api_key(self, llm_cfg: LLMConfig | None = None) -> str:
+        if self.provider == "local":
+            return ""
+        own = self.resolve_own_api_key()
+        if own:
+            return own
+        if self.provider == "dashscope":
+            ds_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+            if ds_key:
+                return ds_key
+        elif self.provider == "minimax":
+            mm_key = os.environ.get("MINIMAX_API_KEY", "").strip()
+            if mm_key:
+                return mm_key
+        target_host = _url_host(self.resolve_base_url())
+        if llm_cfg is not None:
+            llm_host = _url_host(llm_cfg.resolve_base_url())
+            if target_host and llm_host and target_host == llm_host:
+                llm_key = llm_cfg.resolve_api_key()
+                if llm_key:
+                    return llm_key
+        if target_host == "api.openai.com":
+            return os.environ.get("OPENAI_API_KEY", "").strip()
+        return ""
+
+    def uses_shared_llm_key(self, llm_cfg: LLMConfig | None = None) -> bool:
+        if self.provider == "local" or self.resolve_own_api_key():
+            return False
+        return bool(self.resolve_api_key(llm_cfg))
+
+
+class ASRConfig(BaseModel):
+    provider: ASRProvider = "local"
+    base_url: str | None = None
+    api_key_env: str = "D2L_ASR_API_KEY"
+    api_key: str | None = None
+    model: str | None = None
+    language: str | None = None
+    timeout_seconds: float = 120.0
+
+    def is_local(self) -> bool:
+        return self.provider == "local"
+
+    def is_disabled(self) -> bool:
+        return self.provider == "disabled"
+
+    def resolve_base_url(self) -> str:
+        if self.provider in ("local", "disabled"):
+            return self.provider
+        if self.base_url and self.base_url.strip():
+            return self.base_url.strip().rstrip("/")
+        if "base_url" not in self.model_fields_set:
+            env_url = os.environ.get("D2L_ASR_BASE_URL", "").strip()
+            if env_url:
+                return env_url.rstrip("/")
+        return _DEFAULT_ASR_BASE_URLS.get(self.provider, "https://api.openai.com/v1")
+
+    def resolve_model(self) -> str:
+        if self.provider == "local":
+            return os.environ.get("ASR_MODEL_ID", _DEFAULT_ASR_MODELS["local"]).strip()
+        if self.provider == "disabled":
+            return "disabled"
+        if self.model and self.model.strip():
+            return self.model.strip()
+        if "model" not in self.model_fields_set:
+            env_m = os.environ.get("D2L_ASR_MODEL", "").strip()
+            if env_m:
+                return env_m
+        return _DEFAULT_ASR_MODELS.get(self.provider, "whisper-1")
+
+    def resolve_own_api_key(self) -> str:
+        if self.api_key and self.api_key.strip():
+            return self.api_key.strip()
+        return os.environ.get(self.api_key_env, "").strip()
+
+    def resolve_api_key(
+        self,
+        tts_cfg: TTSConfig | None = None,
+        llm_cfg: LLMConfig | None = None,
+    ) -> str:
+        if self.provider in ("local", "disabled"):
+            return ""
+        own = self.resolve_own_api_key()
+        if own:
+            return own
+        if self.provider == "dashscope":
+            ds_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+            if ds_key:
+                return ds_key
+            if tts_cfg is not None and tts_cfg.provider == "dashscope":
+                tts_key = tts_cfg.resolve_api_key(llm_cfg)
+                if tts_key:
+                    return tts_key
+        target_host = _url_host(self.resolve_base_url())
+        if tts_cfg is not None and not tts_cfg.is_local():
+            if target_host and target_host == _url_host(tts_cfg.resolve_base_url()):
+                tts_key = tts_cfg.resolve_api_key(llm_cfg)
+                if tts_key:
+                    return tts_key
+        if llm_cfg is not None:
+            if target_host and target_host == _url_host(llm_cfg.resolve_base_url()):
+                llm_key = llm_cfg.resolve_api_key()
+                if llm_key:
+                    return llm_key
+        if target_host == "api.openai.com":
+            return os.environ.get("OPENAI_API_KEY", "").strip()
+        return ""
+
+    def uses_shared_key(
+        self,
+        tts_cfg: TTSConfig | None = None,
+        llm_cfg: LLMConfig | None = None,
+    ) -> bool:
+        if self.provider in ("local", "disabled") or self.resolve_own_api_key():
+            return False
+        return bool(self.resolve_api_key(tts_cfg=tts_cfg, llm_cfg=llm_cfg))
 
 
 class VideoConfig(BaseModel):
@@ -256,6 +477,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
+    asr: ASRConfig = Field(default_factory=ASRConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
     media_services: MediaServicesConfig = Field(default_factory=MediaServicesConfig)
 
@@ -280,8 +502,12 @@ def load_app_config(
 ) -> AppConfig:
     repo_root = get_repo_root()
     _load_dotenv_file(repo_root / ".env", track_managed=True)
-    if project_dir:
-        _load_dotenv_file(project_dir / ".env", track_managed=False)
+    proj_env: dict[str, str] = _parse_dotenv_file(project_dir / ".env") if project_dir else {}
+
+    def _get_env(key: str) -> str:
+        if key in proj_env and proj_env[key].strip():
+            return proj_env[key].strip()
+        return os.environ.get(key, "").strip()
 
     default_yaml = repo_root / "configs" / "default_config.yaml"
     data: dict[str, Any] = {}
@@ -292,20 +518,55 @@ def load_app_config(
         proj_data = yaml.safe_load((project_dir / "config.yaml").read_text(encoding="utf-8")) or {}
         data = _deep_merge(data, proj_data)
 
-    # Apply .env / process environment LLM overrides consistently across global and project configs.
+    # Apply .env / process environment overrides consistently across global and project configs.
     llm_data = data.setdefault("llm", {})
-    if os.environ.get("D2L_LLM_BASE_URL", "").strip():
-        llm_data["base_url"] = os.environ["D2L_LLM_BASE_URL"].strip()
-    if os.environ.get("D2L_LLM_MODEL", "").strip():
-        llm_data["default_model"] = os.environ["D2L_LLM_MODEL"].strip()
-    if os.environ.get("D2L_VISUAL_LLM_BASE_URL", "").strip():
-        llm_data["visual_base_url"] = os.environ["D2L_VISUAL_LLM_BASE_URL"].strip()
+    if _get_env("D2L_LLM_BASE_URL"):
+        llm_data["base_url"] = _get_env("D2L_LLM_BASE_URL")
+    if _get_env("D2L_LLM_MODEL"):
+        llm_data["default_model"] = _get_env("D2L_LLM_MODEL")
+    if _get_env("D2L_VISUAL_LLM_BASE_URL"):
+        llm_data["visual_base_url"] = _get_env("D2L_VISUAL_LLM_BASE_URL")
+    if proj_env.get(str(llm_data.get("api_key_env") or "D2L_LLM_API_KEY"), "").strip():
+        llm_data["api_key"] = proj_env[str(llm_data.get("api_key_env") or "D2L_LLM_API_KEY")].strip()
+    if proj_env.get(str(llm_data.get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY"), "").strip():
+        llm_data["visual_api_key"] = proj_env[str(llm_data.get("visual_api_key_env") or "D2L_VISUAL_LLM_API_KEY")].strip()
     role_models = llm_data.setdefault("role_models", {})
-    for env_k, env_v in os.environ.items():
+    combined_env = {**os.environ, **proj_env}
+    for env_k, env_v in combined_env.items():
         if env_k.startswith("D2L_LLM_MODEL_") and env_v.strip():
             role_name = env_k[len("D2L_LLM_MODEL_") :].lower()
             if role_name:
                 role_models[role_name] = env_v.strip()
+
+    # Apply .env / process environment TTS & ASR overrides
+    tts_data = data.setdefault("tts", {})
+    if _get_env("D2L_TTS_PROVIDER") in ("local", "openai_compat", "dashscope", "minimax"):
+        tts_data["provider"] = _get_env("D2L_TTS_PROVIDER")
+    if _get_env("D2L_TTS_BASE_URL"):
+        tts_data["base_url"] = _get_env("D2L_TTS_BASE_URL")
+    if _get_env("D2L_TTS_MODEL"):
+        tts_data["model"] = _get_env("D2L_TTS_MODEL")
+    if _get_env("D2L_TTS_VOICE"):
+        tts_data["online_voice"] = _get_env("D2L_TTS_VOICE")
+    if _get_env("D2L_TTS_SPEED"):
+        try:
+            tts_data["speed"] = float(_get_env("D2L_TTS_SPEED"))
+        except ValueError:
+            pass
+    if proj_env.get(str(tts_data.get("api_key_env") or "D2L_TTS_API_KEY"), "").strip():
+        tts_data["api_key"] = proj_env[str(tts_data.get("api_key_env") or "D2L_TTS_API_KEY")].strip()
+
+    asr_data = data.setdefault("asr", {})
+    if _get_env("D2L_ASR_PROVIDER") in ("local", "openai_compat", "dashscope", "disabled"):
+        asr_data["provider"] = _get_env("D2L_ASR_PROVIDER")
+    if _get_env("D2L_ASR_BASE_URL"):
+        asr_data["base_url"] = _get_env("D2L_ASR_BASE_URL")
+    if _get_env("D2L_ASR_MODEL"):
+        asr_data["model"] = _get_env("D2L_ASR_MODEL")
+    if _get_env("D2L_ASR_LANGUAGE"):
+        asr_data["language"] = _get_env("D2L_ASR_LANGUAGE")
+    if proj_env.get(str(asr_data.get("api_key_env") or "D2L_ASR_API_KEY"), "").strip():
+        asr_data["api_key"] = proj_env[str(asr_data.get("api_key_env") or "D2L_ASR_API_KEY")].strip()
 
     if explicit_config_path and explicit_config_path.exists():
         override_data = yaml.safe_load(explicit_config_path.read_text(encoding="utf-8")) or {}

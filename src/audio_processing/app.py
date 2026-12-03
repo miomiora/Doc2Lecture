@@ -1,8 +1,8 @@
-"""In-process local Audio Processing Pipeline (zero HTTP servers).
+"""In-process Audio Processing Pipeline (supports both Local Qwen3 GPU and Online Cloud TTS/ASR).
 
-Pipeline: Local Qwen3-TTS -> FFmpeg Loudness Preprocess & Sample-Exact Concat ->
-          Audio QA -> Local Qwen3-ASR Verification -> Local Qwen3-ForcedAligner -> Manifest.
-Automatically unloads TTS VRAM before loading ASR/Aligner, then frees VRAM upon completion.
+Pipeline: TTS (Local Qwen3-TTS or Online API) -> FFmpeg Loudness Preprocess & Sample-Exact Concat ->
+          Audio QA -> Optional ASR Verification & Word Alignment (Local Qwen3-ASR/Aligner, Online API, or Disabled) -> Manifest.
+Automatically unloads local GPU VRAM after TTS and ASR steps when running locally.
 """
 
 from __future__ import annotations
@@ -19,10 +19,10 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
-from asr_service.app import engine as asr_engine
+from doc2lecture.config import ASRConfig, LLMConfig, TTSConfig
 from media_common.env import sha256_file, sha256_text
 from media_common.ffmpeg_utils import run_ffmpeg
-from tts_service.app import engine as tts_engine
+from tts_service.app import _apply_pronunciation, _load_pronunciation_dict
 
 TARGET_SAMPLE_RATE = int(os.environ.get("AUDIO_SAMPLE_RATE", "48000"))
 
@@ -193,9 +193,19 @@ async def run_local_audio_pipeline(
     language: str | None = None,
     skip_asr_verify: bool = False,
     unload_after: bool = True,
+    tts_config: TTSConfig | None = None,
+    asr_config: ASRConfig | None = None,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
-    """Execute TTS -> Loudnorm -> Concat -> ASR Verify -> Forced Alignment directly in-process."""
+    """Execute TTS -> Loudnorm -> Concat -> ASR Verify -> Alignment (local GPU or online cloud)."""
     t0 = time.perf_counter()
+    eff_tts = tts_config or TTSConfig(voice_id=voice_id, gap_ms=gap_ms, reuse_raw=reuse_raw)
+    eff_asr = asr_config or ASRConfig()
+    eff_voice = (voice_id or "").strip() if eff_tts.is_local() else eff_tts.resolve_voice()
+    eff_tts_model = eff_tts.resolve_model()
+    eff_tts_speed = round(float(eff_tts.speed or 1.0), 3)
+    pdict = _load_pronunciation_dict()
+
     raw_dir = work_dir / "audio_work" / "raw"
     proc_dir = work_dir / "audio_work" / "processed"
     align_dir = work_dir / "alignment"
@@ -210,20 +220,26 @@ async def run_local_audio_pipeline(
     alignments_map: dict[str, dict[str, Any]] = {}
     any_failed = False
 
-    # Step 1 & 2: Batched local Qwen3-TTS -> FFmpeg loudness preprocess per paragraph
+    # Step 1 & 2: TTS (Local Qwen3-TTS or Online API) -> FFmpeg loudness preprocess per paragraph
+    local_tts_engine = None
     try:
         prepared_items: list[tuple[str, str, Path, Path, str, bool]] = []
         tts_batch_items: list[tuple[str, Path]] = []
         for pid_raw, narration_raw in script_items:
             pid = pid_raw.strip()
             narration = narration_raw.strip()
+            spoken_text = _apply_pronunciation(narration, pdict) if pdict else narration
             raw_wav = raw_dir / f"{pid}.wav"
             hash_file = raw_dir / f"{pid}.key"
-            cache_key = sha256_text(f"{voice_id}|{instruct or ''}|{narration}")
+            cache_key = sha256_text(
+                f"{eff_tts.provider}|{eff_tts_model}|{eff_voice}|{eff_tts_speed}|{instruct or ''}|{spoken_text}"
+            )
 
             need_tts = True
             if reuse_raw and raw_wav.exists() and raw_wav.stat().st_size > 44:
-                if not hash_file.exists() or hash_file.read_text(encoding="utf-8").strip() == cache_key:
+                # Backward-compatible: if old .key matches previous local hash format when running local default,
+                # invalidate cleanly only when key mismatches.
+                if hash_file.exists() and hash_file.read_text(encoding="utf-8").strip() == cache_key:
                     need_tts = False
 
             if need_tts:
@@ -231,13 +247,27 @@ async def run_local_audio_pipeline(
             prepared_items.append((pid, narration, raw_wav, hash_file, cache_key, need_tts))
 
         if tts_batch_items:
-            await tts_engine.synthesize_batch(
-                items=tts_batch_items,
-                voice_id=voice_id,
-                language=language,
-                instruct=instruct,
-                apply_pronunciation_dict=True,
-            )
+            if eff_tts.is_local():
+                from tts_service.app import engine as tts_engine
+
+                local_tts_engine = tts_engine
+                await tts_engine.synthesize_batch(
+                    items=tts_batch_items,
+                    voice_id=eff_voice,
+                    language=language,
+                    instruct=instruct,
+                    apply_pronunciation_dict=True,
+                )
+            else:
+                from tts_service.online import OnlineTTSEngine
+
+                online_tts = OnlineTTSEngine(eff_tts, llm_config=llm_config)
+                await online_tts.synthesize_batch(
+                    items=tts_batch_items,
+                    voice_id=eff_voice,
+                    language=language,
+                    apply_pronunciation_dict=True,
+                )
             for _, _, raw_wav, hash_file, cache_key, need_tts in prepared_items:
                 if need_tts and raw_wav.exists() and raw_wav.stat().st_size > 44:
                     hash_file.write_text(cache_key, encoding="utf-8")
@@ -276,9 +306,9 @@ async def run_local_audio_pipeline(
                     }
                 )
     finally:
-        # Release TTS GPU VRAM before loading ASR + ForcedAligner
-        if unload_after:
-            tts_engine.unload()
+        # Release local TTS GPU VRAM before loading local ASR + ForcedAligner
+        if unload_after and local_tts_engine is not None:
+            local_tts_engine.unload()
 
     # Step 3: Sample-exact concatenation into narration.wav
     combined_wav = work_dir / "narration.wav"
@@ -296,8 +326,21 @@ async def run_local_audio_pipeline(
             rec["end_ms"] = e_ms
             rec["gap_after_ms"] = g_ms
 
-    # Step 4 & 5: Local Qwen3-ASR verification + Forced Alignment
+    # Step 4 & 5: ASR verification + Alignment (Local GPU, Online API, or Disabled)
     cers: list[float] = []
+    asr_skipped = eff_asr.is_disabled()
+    local_asr_engine = None
+    online_asr_engine = None
+    if not asr_skipped:
+        if eff_asr.is_local():
+            from asr_service.app import engine as asr_engine
+
+            local_asr_engine = asr_engine
+        else:
+            from asr_service.online import OnlineASREngine
+
+            online_asr_engine = OnlineASREngine(eff_asr, tts_config=eff_tts, llm_config=llm_config)
+
     try:
         for rec in para_records:
             if rec["status"] != "SUCCESS":
@@ -307,30 +350,84 @@ async def run_local_audio_pipeline(
             proc_wav = Path(rec["audio_path"])
             para_start_ms = int(rec["start_ms"])
 
-            if not skip_asr_verify:
-                asr_data = await asr_engine.transcribe(proc_wav, language=language)
-                asr_text = str(asr_data.get("text", "")).strip()
-                cer = _compute_cer(narration, asr_text)
-                cers.append(cer)
-                t_mismatches = _find_term_mismatches(pid, narration, asr_text)
-                all_term_mismatches.extend(t_mismatches)
-                verify_paragraphs.append(
-                    {
-                        "paragraph_id": pid,
-                        "expected_text": narration,
-                        "asr_text": asr_text,
-                        "cer": cer,
-                        "term_mismatches": t_mismatches,
-                    }
+            if asr_skipped:
+                align_payload = {
+                    "paragraph_id": pid,
+                    "alignment_status": "SKIPPED",
+                    "words": [],
+                }
+                alignments_map[pid] = align_payload
+                (align_dir / f"{pid}_alignment.json").write_text(
+                    json.dumps(align_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
                 )
+                continue
 
-            align_payload: dict[str, Any] = {
-                "paragraph_id": pid,
-                "alignment_status": "FAILED",
-                "words": [],
-            }
-            try:
-                al_data = await asr_engine.align(proc_wav, narration, language=language)
+            if local_asr_engine is not None:
+                if not skip_asr_verify:
+                    asr_data = await local_asr_engine.transcribe(proc_wav, language=language)
+                    asr_text = str(asr_data.get("text", "")).strip()
+                    cer = _compute_cer(narration, asr_text)
+                    cers.append(cer)
+                    t_mismatches = _find_term_mismatches(pid, narration, asr_text)
+                    all_term_mismatches.extend(t_mismatches)
+                    verify_paragraphs.append(
+                        {
+                            "paragraph_id": pid,
+                            "expected_text": narration,
+                            "asr_text": asr_text,
+                            "cer": cer,
+                            "term_mismatches": t_mismatches,
+                        }
+                    )
+
+                align_payload = {
+                    "paragraph_id": pid,
+                    "alignment_status": "FAILED",
+                    "words": [],
+                }
+                try:
+                    al_data = await local_asr_engine.align(proc_wav, narration, language=language)
+                    abs_words = []
+                    for w in al_data.get("words", []):
+                        aligned = bool(w.get("aligned", False))
+                        abs_words.append(
+                            {
+                                "word": str(w.get("word", "")),
+                                "start_ms": (para_start_ms + int(w.get("start_ms", 0))) if aligned else 0,
+                                "end_ms": (para_start_ms + int(w.get("end_ms", 0))) if aligned else 0,
+                                "confidence": float(w.get("confidence", 0.0)),
+                                "aligned": aligned,
+                            }
+                        )
+                    align_payload = {
+                        "paragraph_id": pid,
+                        "alignment_status": str(al_data.get("alignment_status", "PARTIAL")).upper(),
+                        "words": abs_words,
+                    }
+                except Exception as exc:
+                    align_payload["error"] = str(exc)
+            else:
+                assert online_asr_engine is not None
+                asr_data, al_data = await online_asr_engine.transcribe_and_align(
+                    proc_wav, narration, language=language or eff_asr.language
+                )
+                if not skip_asr_verify and not asr_data.get("skipped"):
+                    asr_text = str(asr_data.get("text", "")).strip()
+                    cer = _compute_cer(narration, asr_text)
+                    cers.append(cer)
+                    t_mismatches = _find_term_mismatches(pid, narration, asr_text)
+                    all_term_mismatches.extend(t_mismatches)
+                    verify_paragraphs.append(
+                        {
+                            "paragraph_id": pid,
+                            "expected_text": narration,
+                            "asr_text": asr_text,
+                            "cer": cer,
+                            "term_mismatches": t_mismatches,
+                        }
+                    )
+
                 abs_words = []
                 for w in al_data.get("words", []):
                     aligned = bool(w.get("aligned", False))
@@ -345,11 +442,9 @@ async def run_local_audio_pipeline(
                     )
                 align_payload = {
                     "paragraph_id": pid,
-                    "alignment_status": str(al_data.get("alignment_status", "PARTIAL")).upper(),
+                    "alignment_status": str(al_data.get("alignment_status", "SKIPPED")).upper(),
                     "words": abs_words,
                 }
-            except Exception as exc:
-                align_payload["error"] = str(exc)
 
             alignments_map[pid] = align_payload
             (align_dir / f"{pid}_alignment.json").write_text(
@@ -357,17 +452,29 @@ async def run_local_audio_pipeline(
                 encoding="utf-8",
             )
     finally:
-        if unload_after:
-            asr_engine.unload()
+        if unload_after and local_asr_engine is not None:
+            local_asr_engine.unload()
 
     max_cer = max(cers) if cers else 0.0
     avg_cer = round(sum(cers) / len(cers), 4) if cers else 0.0
-    if any_failed or max_cer > 0.40 or avg_cer > 0.30:
+    if any_failed or (not asr_skipped and (max_cer > 0.40 or avg_cer > 0.30)):
         recommendation = "regenerate"
-    elif max_cer > 0.18 or avg_cer > 0.12 or len(all_term_mismatches) >= 3:
+    elif not asr_skipped and (max_cer > 0.18 or avg_cer > 0.12 or len(all_term_mismatches) >= 3):
         recommendation = "manual_review"
     else:
         recommendation = "accept"
+
+    if asr_skipped:
+        verify_summary = (
+            "已关闭 ASR 复核与词级强制对齐（当前模式：disabled），"
+            "段落起止由 48kHz 采样拼接精确锁定，字幕与分镜将按段落内句级比例自动切分。"
+        )
+    else:
+        asr_tag = "本地 Qwen3-ASR" if eff_asr.is_local() else f"线上 ASR ({eff_asr.provider}:{eff_asr.resolve_model()})"
+        verify_summary = (
+            f"{asr_tag} 复核完成：平均 CER={avg_cer:.2%}，最大 CER={max_cer:.2%}，"
+            f"术语差异提醒 {len(all_term_mismatches)} 处，建议={recommendation}。"
+        )
 
     verify_report = {
         "lesson_id": lesson_id,
@@ -376,10 +483,7 @@ async def run_local_audio_pipeline(
         "max_cer": max_cer,
         "term_mismatches": all_term_mismatches,
         "paragraphs": verify_paragraphs,
-        "summary": (
-            f"ASR 复核完成：平均 CER={avg_cer:.2%}，最大 CER={max_cer:.2%}，"
-            f"术语差异提醒 {len(all_term_mismatches)} 处，建议={recommendation}。"
-        ),
+        "summary": verify_summary,
     }
     (work_dir / "transcript_verify.json").write_text(
         json.dumps(verify_report, ensure_ascii=False, indent=2),
@@ -400,7 +504,11 @@ async def run_local_audio_pipeline(
 
     manifest = {
         "lesson_id": lesson_id,
-        "voice_id": voice_id,
+        "voice_id": eff_voice,
+        "tts_provider": eff_tts.provider,
+        "tts_model": eff_tts_model,
+        "asr_provider": eff_asr.provider,
+        "asr_model": eff_asr.resolve_model(),
         "combined_audio_path": str(combined_wav) if combined_wav.exists() else "",
         "total_duration_ms": total_duration_ms,
         "elapsed_s": round(time.perf_counter() - t0, 2),

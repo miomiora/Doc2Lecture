@@ -45,7 +45,15 @@ def _resolve_project_dir(project_id: str, projects_root: Path) -> Path:
 
 
 def _build_gateways(cfg: AppConfig) -> tuple[OpenAICompatClient, MediaServiceGateway]:
-    return OpenAICompatClient(cfg.llm), MediaServiceGateway(cfg.media_services)
+    return (
+        OpenAICompatClient(cfg.llm),
+        MediaServiceGateway(
+            cfg.media_services,
+            tts_config=cfg.tts,
+            asr_config=cfg.asr,
+            llm_config=cfg.llm,
+        ),
+    )
 
 
 @app.command("check-env")
@@ -188,9 +196,16 @@ def init_project(
         staged_paths.append(dst_file)
         staged_rels.append(f"source/{dst_name}")
 
-    default_cfg_file = get_repo_root() / "configs" / "default_config.yaml"
-    if default_cfg_file.exists() and not (pdir / "config.yaml").exists():
-        shutil.copy2(default_cfg_file, pdir / "config.yaml")
+    # Store only explicit project-level overrides in projects/<id>/config.yaml so global Settings
+    # (LLM, TTS/ASR, subtitles, Vision QA, concurrency) propagate cleanly without shadowing.
+    if not (pdir / "config.yaml").exists():
+        import yaml
+
+        base_cfg = load_app_config()
+        (pdir / "config.yaml").write_text(
+            yaml.safe_dump({"pipeline": {"storyboard_mode": base_cfg.pipeline.storyboard_mode}}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
 
     parsed = parse_source_documents(staged_paths)
     parsed_out = source_dir / "parsed_pages.json"

@@ -17,7 +17,7 @@ class WordAlignment(BaseModel):
 
 class ParagraphAlignment(BaseModel):
     paragraph_id: str
-    alignment_status: Literal["FULL", "PARTIAL", "FAILED"] = "FULL"
+    alignment_status: Literal["FULL", "PARTIAL", "FAILED", "SKIPPED"] = "FULL"
     words: list[WordAlignment] = Field(default_factory=list)
 
 
