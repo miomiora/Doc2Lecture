@@ -74,7 +74,8 @@ export function Stage3AudioStoryboardPanel({
           尚未运行 Stage 3 配音对齐与视觉分镜
         </div>
         <div className="card-sub" style={{ marginBottom: 18 }}>
-          将按讲稿调用本地 GPU Qwen3-TTS 合成配音、WhisperX/ASR 校核与时间轴分镜规划
+          将按讲稿调用当前配置的语音引擎（{detail.step_models?.C1?.model || 'TTS'}）与校核对齐引擎（
+          {detail.step_models?.C1_asr?.model || 'ASR'}）生成真实配音并设计视觉分镜
         </div>
         <Button
           variant="primary"

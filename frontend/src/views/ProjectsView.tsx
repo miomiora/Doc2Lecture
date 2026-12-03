@@ -33,6 +33,7 @@ import type {
   ExecutionMode,
   JobRecord,
   ProjectSummary,
+  SettingsResponse,
   StoryboardMode,
   ViewKey,
 } from '../types';
@@ -89,6 +90,18 @@ export function ProjectsView({
 
   useEffect(() => {
     void onRefreshProjects();
+    // Sync default storyboard mode for new projects from saved global Settings
+    void (async () => {
+      try {
+        const s = await apiRequest<SettingsResponse>('/api/settings');
+        const defMode = s.config.pipeline?.storyboard_mode;
+        if (defMode === 'fast' || defMode === 'pro') {
+          setStoryboardMode(defMode);
+        }
+      } catch {
+        // keep fallback if settings cannot be fetched
+      }
+    })();
   }, [onRefreshProjects]);
 
   function addFiles(fileList: FileList | File[]) {
@@ -669,7 +682,7 @@ export function ProjectsView({
             }}
           >
             <div style={{ fontSize: 13, fontWeight: 700 }}>
-              本地零端口运行时状态（按需加载，不占后台常驻端口）
+              运行时组件状态（支持本地 GPU 与线上 TTS/ASR 混编，按需加载）
             </div>
             {env?.missing_models && env.missing_models.length > 0 && (
               <Button

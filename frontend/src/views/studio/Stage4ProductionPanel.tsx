@@ -349,7 +349,9 @@ export function Stage4ProductionPanel({
                     渲染：{selectedAsset.render_status}
                   </Badge>
                   <Badge tone="blue">{selectedAsset.asset_type}</Badge>
-                  <Badge tone="green">防穿模 &amp; 视觉自检：PASS</Badge>
+                  <Badge tone={selectedAsset.render_status === 'SUCCESS' ? 'green' : 'red'}>
+                    DOM 防穿模自检：{selectedAsset.render_status === 'SUCCESS' ? 'PASS' : 'FAILED'}
+                  </Badge>
                   {typeof selectedAsset.repair_attempts === 'number' &&
                     selectedAsset.repair_attempts > 0 && (
                       <Badge tone="amber">自动修复 {selectedAsset.repair_attempts} 次</Badge>

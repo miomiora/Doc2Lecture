@@ -2,6 +2,8 @@ export type ViewKey = 'projects' | 'curriculum' | 'studio' | 'settings';
 export type ExecutionMode = 'auto' | 'semi_auto';
 export type StoryboardMode = 'fast' | 'pro';
 export type AssetType = 'svg' | 'html_anim' | 'remotion_motion';
+export type TTSProvider = 'local' | 'openai_compat' | 'dashscope' | 'minimax';
+export type ASRProvider = 'local' | 'openai_compat' | 'dashscope' | 'disabled';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'
@@ -193,6 +195,14 @@ export interface EnvComponent {
 
 export interface EnvHealth {
   llm: { ok: boolean; detail: string };
+  audio_mode?: {
+    tts_provider: TTSProvider;
+    asr_provider: ASRProvider;
+  };
+  audio_ping?: {
+    tts?: { ok: boolean; detail: string };
+    asr?: { ok: boolean; detail: string };
+  } | null;
   missing_models?: string[];
   components: EnvComponent[];
 }
@@ -663,14 +673,47 @@ export interface LlmSecretsStatus {
   visual_uses_primary_key: boolean;
 }
 
+export interface AudioSecretsStatus {
+  tts_key_configured: boolean;
+  tts_key_masked: string;
+  tts_key_env: string;
+  tts_uses_shared_key: boolean;
+  tts_effective_key_ready: boolean;
+  asr_key_configured: boolean;
+  asr_key_masked: string;
+  asr_key_env: string;
+  asr_uses_shared_key: boolean;
+  asr_effective_key_ready: boolean;
+}
+
 export interface SettingsResponse {
   config: {
     video?: { subtitle_mode?: string; max_subtitle_chars_per_line?: number };
-    tts?: { voice_id?: string; gap_ms?: number };
+    tts?: {
+      provider?: TTSProvider;
+      voice_id?: string;
+      gap_ms?: number;
+      base_url?: string | null;
+      model?: string | null;
+      online_voice?: string | null;
+      speed?: number;
+      resolved_base_url?: string;
+      resolved_model?: string;
+      resolved_voice?: string;
+    };
+    asr?: {
+      provider?: ASRProvider;
+      base_url?: string | null;
+      model?: string | null;
+      language?: string | null;
+      resolved_base_url?: string;
+      resolved_model?: string;
+    };
     pipeline?: {
       storyboard_mode?: StoryboardMode;
       max_scene_seconds_pro?: number;
       asset_concurrency?: number;
+      stage4_llm_concurrency?: number;
       enable_vision_qa?: boolean;
     };
     llm?: {
@@ -681,6 +724,7 @@ export interface SettingsResponse {
     };
   };
   llm_secrets?: LlmSecretsStatus;
+  audio_secrets?: AudioSecretsStatus;
   style_guide: { style_id?: string; style_name?: string; palette?: Record<string, string> };
   theme_presets: ThemePreset[];
   pronunciation_terms: Record<string, string>;

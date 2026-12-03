@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  Cloud,
+  Cpu,
   Download,
   Eye,
   EyeOff,
   KeyRound,
+  Mic,
   Plus,
   Save,
   ShieldCheck,
@@ -21,7 +24,14 @@ import {
   Topbar,
   useToast,
 } from '../components';
-import type { EnvHealth, JobRecord, SettingsResponse, StoryboardMode } from '../types';
+import type {
+  ASRProvider,
+  EnvHealth,
+  JobRecord,
+  SettingsResponse,
+  StoryboardMode,
+  TTSProvider,
+} from '../types';
 
 export interface SettingsViewProps {
   env: EnvHealth | null;
@@ -29,11 +39,85 @@ export interface SettingsViewProps {
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
 }
 
+const ONLINE_TTS_PRESETS: Array<{
+  label: string;
+  provider: Exclude<TTSProvider, 'local'>;
+  baseUrl: string;
+  model: string;
+  voice: string;
+}> = [
+  {
+    label: 'OpenAI TTS',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini-tts',
+    voice: 'alloy',
+  },
+  {
+    label: '硅基流动 CosyVoice2',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'FunAudioLLM/CosyVoice2-0.5B',
+    voice: 'FunAudioLLM/CosyVoice2-0.5B:alex',
+  },
+  {
+    label: '阿里云百炼 Qwen3-TTS',
+    provider: 'dashscope',
+    baseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    model: 'qwen3-tts-flash',
+    voice: 'Serena',
+  },
+  {
+    label: 'MiniMax T2A v2',
+    provider: 'minimax',
+    baseUrl: 'https://api.minimax.cn/v1',
+    model: 'speech-2.8-hd',
+    voice: 'presenter_male',
+  },
+];
+
+const ONLINE_ASR_PRESETS: Array<{
+  label: string;
+  provider: Exclude<ASRProvider, 'local' | 'disabled'>;
+  baseUrl: string;
+  model: string;
+}> = [
+  {
+    label: 'OpenAI Whisper',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'whisper-1',
+  },
+  {
+    label: 'Groq Whisper Turbo',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'whisper-large-v3-turbo',
+  },
+  {
+    label: '硅基流动 SenseVoice',
+    provider: 'openai_compat',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'FunAudioLLM/SenseVoiceSmall',
+  },
+  {
+    label: '阿里云百炼 Qwen3-ASR',
+    provider: 'dashscope',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen3-asr-flash',
+  },
+];
+
 export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProps) {
   const { toast } = useToast();
   const [data, setData] = useState<SettingsResponse | null>(null);
   const [saving, setSaving] = useState(false);
   const [pinging, setPinging] = useState(false);
+  const [pingingAudio, setPingingAudio] = useState(false);
+  const [audioPingResult, setAudioPingResult] = useState<{
+    tts?: { ok: boolean; detail: string };
+    asr?: { ok: boolean; detail: string };
+  } | null>(null);
 
   const [themeId, setThemeId] = useState('STYLE-LECTURE-LIGHT-01');
   const [subtitleMode, setSubtitleMode] = useState<'burn' | 'soft'>('burn');
@@ -43,7 +127,27 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [storyboardMode, setStoryboardMode] = useState<StoryboardMode>('fast');
   const [maxSceneSec, setMaxSceneSec] = useState(36);
   const [assetConcurrency, setAssetConcurrency] = useState(6);
+  const [stage4LlmConcurrency, setStage4LlmConcurrency] = useState(3);
   const [enableVisionQa, setEnableVisionQa] = useState(false);
+
+  // TTS: Local Qwen3-TTS vs Online Cloud API
+  const [ttsProvider, setTtsProvider] = useState<TTSProvider>('local');
+  const [ttsBaseUrl, setTtsBaseUrl] = useState('');
+  const [ttsModel, setTtsModel] = useState('');
+  const [ttsOnlineVoice, setTtsOnlineVoice] = useState('');
+  const [ttsSpeed, setTtsSpeed] = useState(1.0);
+  const [ttsApiKeyInput, setTtsApiKeyInput] = useState('');
+  const [showTtsKey, setShowTtsKey] = useState(false);
+  const [clearTtsKey, setClearTtsKey] = useState(false);
+
+  // ASR: Local Qwen3-ASR+Aligner vs Online Cloud API vs Disabled
+  const [asrProvider, setAsrProvider] = useState<ASRProvider>('local');
+  const [asrBaseUrl, setAsrBaseUrl] = useState('');
+  const [asrModel, setAsrModel] = useState('');
+  const [asrLanguage, setAsrLanguage] = useState('');
+  const [asrApiKeyInput, setAsrApiKeyInput] = useState('');
+  const [showAsrKey, setShowAsrKey] = useState(false);
+  const [clearAsrKey, setClearAsrKey] = useState(false);
 
   // Dual LLM config: Writing/Planning model vs Visual/Video Code model (independent Base URL + API Key)
   const [llmBaseUrl, setLlmBaseUrl] = useState('');
@@ -70,8 +174,22 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setGapMs(res.config.tts?.gap_ms || 480);
     setStoryboardMode(res.config.pipeline?.storyboard_mode || 'fast');
     setMaxSceneSec(res.config.pipeline?.max_scene_seconds_pro || 36);
-    setAssetConcurrency(res.config.pipeline?.asset_concurrency || 6);
+    const ac = res.config.pipeline?.asset_concurrency || 6;
+    setAssetConcurrency(ac);
+    setStage4LlmConcurrency(Math.min(ac, res.config.pipeline?.stage4_llm_concurrency || 3));
     setEnableVisionQa(Boolean(res.config.pipeline?.enable_vision_qa));
+
+    setTtsProvider((res.config.tts?.provider as TTSProvider) || 'local');
+    setTtsBaseUrl(res.config.tts?.base_url || '');
+    setTtsModel(res.config.tts?.model || '');
+    setTtsOnlineVoice(res.config.tts?.online_voice || '');
+    setTtsSpeed(typeof res.config.tts?.speed === 'number' ? res.config.tts.speed : 1.0);
+
+    setAsrProvider((res.config.asr?.provider as ASRProvider) || 'local');
+    setAsrBaseUrl(res.config.asr?.base_url || '');
+    setAsrModel(res.config.asr?.model || '');
+    setAsrLanguage(res.config.asr?.language || '');
+
     setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
     setLlmDefaultModel(res.config.llm?.default_model || '');
     setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
@@ -101,6 +219,40 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         clearVisualKey),
   );
 
+  const hasUnsavedAudioChanges = Boolean(
+    data &&
+      (ttsProvider !== ((data.config.tts?.provider as TTSProvider) || 'local') ||
+        voiceId !== (data.config.tts?.voice_id || 'teacher_01') ||
+        gapMs !== (data.config.tts?.gap_ms || 480) ||
+        ttsBaseUrl.trim() !== (data.config.tts?.base_url || '').trim() ||
+        ttsModel.trim() !== (data.config.tts?.model || '').trim() ||
+        ttsOnlineVoice.trim() !== (data.config.tts?.online_voice || '').trim() ||
+        Math.abs(ttsSpeed - (data.config.tts?.speed ?? 1.0)) > 1e-3 ||
+        ttsApiKeyInput.trim() !== '' ||
+        clearTtsKey ||
+        asrProvider !== ((data.config.asr?.provider as ASRProvider) || 'local') ||
+        asrBaseUrl.trim() !== (data.config.asr?.base_url || '').trim() ||
+        asrModel.trim() !== (data.config.asr?.model || '').trim() ||
+        asrLanguage.trim() !== (data.config.asr?.language || '').trim() ||
+        asrApiKeyInput.trim() !== '' ||
+        clearAsrKey),
+  );
+
+  const hasAnyUnsavedChanges = Boolean(
+    data &&
+      (hasUnsavedLlmChanges ||
+        hasUnsavedAudioChanges ||
+        themeId !== (data.style_guide.style_id || 'STYLE-LECTURE-LIGHT-01') ||
+        subtitleMode !== ((data.config.video?.subtitle_mode as 'burn' | 'soft') || 'burn') ||
+        maxSubChars !== (data.config.video?.max_subtitle_chars_per_line || 24) ||
+        storyboardMode !== (data.config.pipeline?.storyboard_mode || 'fast') ||
+        maxSceneSec !== (data.config.pipeline?.max_scene_seconds_pro || 36) ||
+        assetConcurrency !== (data.config.pipeline?.asset_concurrency || 6) ||
+        stage4LlmConcurrency !== (data.config.pipeline?.stage4_llm_concurrency || 3) ||
+        enableVisionQa !== Boolean(data.config.pipeline?.enable_vision_qa) ||
+        JSON.stringify(terms) !== JSON.stringify(data.pronunciation_terms || {})),
+  );
+
   async function saveAll(options?: { silent?: boolean }): Promise<boolean> {
     setSaving(true);
     try {
@@ -115,7 +267,21 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           storyboard_mode: storyboardMode,
           max_scene_seconds_pro: maxSceneSec,
           asset_concurrency: assetConcurrency,
+          stage4_llm_concurrency: Math.min(assetConcurrency, stage4LlmConcurrency),
           enable_vision_qa: enableVisionQa,
+          tts_provider: ttsProvider,
+          tts_base_url: ttsBaseUrl,
+          tts_model: ttsModel,
+          tts_online_voice: ttsOnlineVoice,
+          tts_speed: ttsSpeed,
+          tts_api_key: clearTtsKey ? undefined : ttsApiKeyInput.trim() || undefined,
+          clear_tts_api_key: clearTtsKey,
+          asr_provider: asrProvider,
+          asr_base_url: asrBaseUrl,
+          asr_model: asrModel,
+          asr_language: asrLanguage,
+          asr_api_key: clearAsrKey ? undefined : asrApiKeyInput.trim() || undefined,
+          clear_asr_api_key: clearAsrKey,
           llm_base_url: llmBaseUrl,
           llm_default_model: llmDefaultModel,
           llm_api_key: llmApiKeyInput.trim() || undefined,
@@ -130,9 +296,13 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
       setLlmApiKeyInput('');
       setLlmVisualApiKeyInput('');
       setClearVisualKey(false);
+      setTtsApiKeyInput('');
+      setClearTtsKey(false);
+      setAsrApiKeyInput('');
+      setClearAsrKey(false);
       await onRefreshEnv(false);
       if (!options?.silent) {
-        toast('画面、声音、术语读音与双模型接口/API Key 已同步保存至 .env 并立即生效！', 'success');
+        toast('全部全局配置与密钥已同步保存至 .env / 项目配置并立即生效！', 'success');
       }
       return true;
     } catch (err) {
@@ -140,6 +310,35 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
       return false;
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleTestAudio() {
+    setPingingAudio(true);
+    try {
+      if (hasUnsavedAudioChanges) {
+        const saved = await saveAll({ silent: true });
+        if (!saved) return;
+      }
+      const res = await apiRequest<{
+        tts: { ok: boolean; detail: string };
+        asr: { ok: boolean; detail: string };
+      }>('/api/env/test-audio', { method: 'POST' });
+      setAudioPingResult(res);
+      await onRefreshEnv(false);
+      if (res.tts.ok && res.asr.ok) {
+        toast('语音合成 (TTS) 与校核对齐 (ASR) 检测通过！', 'success');
+      } else {
+        const errs = [
+          !res.tts.ok ? `TTS: ${res.tts.detail}` : '',
+          !res.asr.ok ? `ASR: ${res.asr.detail}` : '',
+        ].filter(Boolean);
+        toast(errs.join(' | '), 'error');
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPingingAudio(false);
     }
   }
 
@@ -178,14 +377,17 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     });
   }
 
+  const isOnlineTts = ttsProvider !== 'local';
+  const isOnlineAsr = asrProvider !== 'local' && asrProvider !== 'disabled';
+
   return (
     <>
       <Topbar
         title="画面与声音偏好"
-        crumb="配置护眼浅色主题、开源字体、字幕、讲师音色、停顿节奏与大模型分工"
+        crumb="配置护眼主题、字幕、本地/线上 TTS 与 ASR 引擎、发音词典与双大模型分工（除新建项目默认模式外均立即全局生效）"
         actions={
           <Button variant="primary" loading={saving} icon={<Save size={15} />} onClick={() => void saveAll()}>
-            保存全部配置
+            {hasAnyUnsavedChanges ? '保存全部配置*' : '保存全部配置'}
           </Button>
         }
       />
@@ -195,12 +397,12 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           <Card>正在加载配置…</Card>
         ) : (
           <div className="grid-2">
-            {/* Left Column: Visual Comfort, Fonts, Subtitles & QA */}
+            {/* Left Column: Visual Comfort, Subtitles, Concurrency & Local Models */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
               <Card>
                 <CardHeader
                   title="画面舒适度与开源字体"
-                  subtitle="专为个人长时间学习设计，无暗黑炫酷压迫感"
+                  subtitle="全局生效：新建与已有项目下次渲染/合片均立即应用新主题与字幕设置"
                   right={
                     <Badge tone="green">
                       <ShieldCheck size={12} /> 100% 开源可商用
@@ -300,8 +502,8 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
 
               <Card>
                 <CardHeader
-                  title="防穿模质检与分镜默认节奏"
-                  subtitle="确保图形不重叠、文字不压字幕安全区"
+                  title="防穿模质检、并发上限与分镜节奏"
+                  subtitle="质检、并发与单镜时长对所有项目全局生效；分镜模式仅作为新建项目初始默认值"
                 />
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
@@ -313,13 +515,13 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                     <span>
                       <strong>开启单镜 Vision QA 自动审图与返工</strong>
                       <div className="card-sub">
-                        配合 DOM 6项几何防穿模检查，自动拦截文字裁切、圆环穿透与留白失衡
+                        配合 DOM 6项几何防穿模检查，调用视觉模型自动拦截排版瑕疵（若视觉模型不支持图片输入将自动降级跳过）
                       </div>
                     </span>
                   </label>
 
                   <div>
-                    <div className="field-label">新建项目默认分镜模式</div>
+                    <div className="field-label">新建项目默认分镜模式（不影响已有项目当前模式）</div>
                     <SegmentedControl<StoryboardMode>
                       value={storyboardMode}
                       onChange={setStoryboardMode}
@@ -342,97 +544,51 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                     />
                   </div>
 
-                  <div>
-                    <div className="field-label">
-                      Stage 4 并发资产生成数（asset_concurrency）：{assetConcurrency} 路
-                    </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={10}
-                      value={assetConcurrency}
-                      style={{ width: '100%' }}
-                      onChange={(e) => setAssetConcurrency(Number(e.target.value))}
-                    />
-                    <div className="card-sub" style={{ marginTop: 2 }}>
-                      推荐 6 路：可大幅缩短 Stage 4 多镜头代码生成排队时间；显卡/API 限流时可调低。
-                    </div>
-                  </div>
-                </div>
-              </Card>
-
-              {env?.missing_models && env.missing_models.length > 0 && (
-                <Card style={{ borderColor: '#F59E0B', background: '#FFFBEB' }}>
-                  <CardHeader
-                    title="检测到本地 Qwen3 语音/对齐权重缺失"
-                    subtitle={`缺失组件：${env.missing_models.join('、')}（首次部署新环境需下载约 5GB 模型权重）`}
-                    right={
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        icon={<Download size={14} />}
-                        onClick={() => void handleDownloadMissingModels()}
-                      >
-                        一键下载缺失模型
-                      </Button>
-                    }
-                  />
-                  <div className="card-sub">
-                    将自动从 ModelScope 下载到仓库本地 <span className="mono">models/</span> 目录，下载期间可照常浏览界面。
-                  </div>
-                </Card>
-              )}
-            </div>
-
-            {/* Right Column: Voice, Pronunciation Dict & LLM */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-              <Card>
-                <CardHeader
-                  title="本地 Qwen3-TTS 讲师音色与语速节奏"
-                  subtitle="零端口直调本地 GPU 模型，跑完自动释放显存"
-                  right={<Volume2 size={16} color="#2563EB" />}
-                />
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-                  {data.voices.map((v) => {
-                    const active = voiceId === v.id;
-                    return (
-                      <div
-                        key={v.id}
-                        className={`lesson-row-card ${active ? 'selected' : ''}`.trim()}
-                        style={{ marginBottom: 0, padding: '10px 14px' }}
-                        onClick={() => setVoiceId(v.id)}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <strong className="mono">{v.name}</strong>
-                          {active && <Badge tone="blue">当前默认</Badge>}
-                        </div>
-                        <div className="card-sub" style={{ marginTop: 2 }}>
-                          {v.desc}
-                        </div>
+                  <div className="grid-2" style={{ gap: 14 }}>
+                    <div>
+                      <div className="field-label">
+                        Stage 4 资产渲染总并发：{assetConcurrency} 路
                       </div>
-                    );
-                  })}
-                </div>
-
-                <div>
-                  <div className="field-label">段落间停顿留白（gap_ms）：{gapMs} ms</div>
-                  <input
-                    type="range"
-                    min={150}
-                    max={1200}
-                    step={30}
-                    value={gapMs}
-                    style={{ width: '100%' }}
-                    onChange={(e) => setGapMs(Number(e.target.value))}
-                  />
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        value={assetConcurrency}
+                        style={{ width: '100%' }}
+                        onChange={(e) => {
+                          const nextAc = Number(e.target.value);
+                          setAssetConcurrency(nextAc);
+                          setStage4LlmConcurrency((prev) => Math.min(prev, nextAc));
+                        }}
+                      />
+                      <div className="card-sub" style={{ marginTop: 2 }}>
+                        控制 Chrome 并发渲染路数（Remotion 始终串行防爆内存）
+                      </div>
+                    </div>
+                    <div>
+                      <div className="field-label">
+                        其中视觉 LLM 并发上限：{stage4LlmConcurrency} 路
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={Math.max(1, assetConcurrency)}
+                        value={Math.min(stage4LlmConcurrency, assetConcurrency)}
+                        style={{ width: '100%' }}
+                        onChange={(e) => setStage4LlmConcurrency(Number(e.target.value))}
+                      />
+                      <div className="card-sub" style={{ marginTop: 2 }}>
+                        控制同时请求视觉代码模型的并发路数；API 限流时可调低
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </Card>
 
               <Card>
                 <CardHeader
                   title="专业术语读音词典（pronunciation_dict.json）"
-                  subtitle="解决中英混排或缩写被 TTS 误读的问题"
+                  subtitle="本地与线上 TTS 均自动生效；修改保存后仅重配受影响的段落"
                 />
                 <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
                   <input
@@ -472,10 +628,533 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                 </div>
               </Card>
 
+              {env?.missing_models && env.missing_models.length > 0 && (
+                <Card style={{ borderColor: '#F59E0B', background: '#FFFBEB' }}>
+                  <CardHeader
+                    title="检测到本地 Qwen3 语音/对齐权重缺失"
+                    subtitle={`缺失组件：${env.missing_models.join('、')}（本地模式需下载权重；若显存不足，也可直接在右侧切换为「线上语音 API / 关闭 ASR」免下载）`}
+                    right={
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Download size={14} />}
+                        onClick={() => void handleDownloadMissingModels()}
+                      >
+                        一键下载缺失模型
+                      </Button>
+                    }
+                  />
+                  <div className="card-sub">
+                    将自动从 ModelScope 下载到仓库本地 <span className="mono">models/</span> 目录，下载期间可照常浏览界面。
+                  </div>
+                </Card>
+              )}
+            </div>
+
+            {/* Right Column: TTS (Local/Online), ASR (Local/Online/Disabled), and Dual LLM */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              {/* TTS Engine Card */}
+              <Card>
+                <CardHeader
+                  title="语音合成引擎（TTS：支持本地 GPU / 线上零显存切换）"
+                  subtitle={
+                    isOnlineTts
+                      ? '线上云端语音合成：无需本机 GPU 显存，支持 OpenAI 兼容 / 阿里云百炼 / MiniMax'
+                      : '本地 Qwen3-TTS 零端口直调：免 API 费用、隐私离线、跑完自动释放显存'
+                  }
+                  right={
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <Button
+                        size="sm"
+                        loading={pingingAudio}
+                        icon={<Activity size={13} />}
+                        onClick={() => void handleTestAudio()}
+                      >
+                        测试语音/ASR
+                      </Button>
+                      <Volume2 size={16} color="#2563EB" />
+                    </div>
+                  }
+                />
+
+                {audioPingResult?.tts && (
+                  <div
+                    className="para-card"
+                    style={{
+                      marginBottom: 12,
+                      borderColor: audioPingResult.tts.ok ? '#A7F3D0' : '#FECACA',
+                      background: audioPingResult.tts.ok ? '#ECFDF5' : '#FEF2F2',
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong>{audioPingResult.tts.ok ? '✓ TTS 状态：' : '⚠ TTS 异常：'}</strong>
+                    <span className="mono">{audioPingResult.tts.detail}</span>
+                  </div>
+                )}
+
+                <div style={{ marginBottom: 14 }}>
+                  <div className="field-label">TTS 运行方式</div>
+                  <SegmentedControl<'local' | 'online'>
+                    value={isOnlineTts ? 'online' : 'local'}
+                    onChange={(mode) => {
+                      if (mode === 'local') {
+                        setTtsProvider('local');
+                      } else if (ttsProvider === 'local') {
+                        setTtsProvider('openai_compat');
+                      }
+                    }}
+                    options={[
+                      {
+                        value: 'local',
+                        label: (
+                          <>
+                            <Cpu size={12} /> 本地 Qwen3-TTS (GPU)
+                          </>
+                        ),
+                      },
+                      {
+                        value: 'online',
+                        label: (
+                          <>
+                            <Cloud size={12} /> 线上语音 API (零显存)
+                          </>
+                        ),
+                      },
+                    ]}
+                  />
+                </div>
+
+                {!isOnlineTts ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
+                    {data.voices.map((v) => {
+                      const active = voiceId === v.id;
+                      return (
+                        <div
+                          key={v.id}
+                          className={`lesson-row-card ${active ? 'selected' : ''}`.trim()}
+                          style={{ marginBottom: 0, padding: '10px 14px' }}
+                          onClick={() => setVoiceId(v.id)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                            <strong className="mono">{v.name}</strong>
+                            {active && <Badge tone="blue">当前默认</Badge>}
+                          </div>
+                          <div className="card-sub" style={{ marginTop: 2 }}>
+                            {v.desc}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="para-card" style={{ marginBottom: 16 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>线上 TTS 协议与服务商</div>
+                      {clearTtsKey ? (
+                        <Badge tone="blue">保存后清除独立 Key</Badge>
+                      ) : data.audio_secrets?.tts_key_configured ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 独立 Key {data.audio_secrets.tts_key_masked}
+                        </Badge>
+                      ) : data.audio_secrets?.tts_uses_shared_key ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 已自动复用同域名/环境 Key
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">请配置 TTS API Key</Badge>
+                      )}
+                    </div>
+
+                    <div style={{ marginBottom: 10 }}>
+                      <SegmentedControl<Exclude<TTSProvider, 'local'>>
+                        value={ttsProvider as Exclude<TTSProvider, 'local'>}
+                        onChange={(p) => setTtsProvider(p)}
+                        options={[
+                          { value: 'openai_compat', label: 'OpenAI 兼容' },
+                          { value: 'dashscope', label: '阿里云百炼' },
+                          { value: 'minimax', label: 'MiniMax T2A' },
+                        ]}
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+                      <span className="card-sub" style={{ alignSelf: 'center' }}>
+                        快速填入预设：
+                      </span>
+                      {ONLINE_TTS_PRESETS.map((p) => (
+                        <Button
+                          key={p.label}
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setTtsProvider(p.provider);
+                            setTtsBaseUrl(p.baseUrl);
+                            setTtsModel(p.model);
+                            setTtsOnlineVoice(p.voice);
+                          }}
+                        >
+                          {p.label}
+                        </Button>
+                      ))}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">TTS API Base URL</label>
+                          <input
+                            className="input mono"
+                            placeholder={
+                              ttsProvider === 'dashscope'
+                                ? 'https://dashscope.aliyuncs.com/api/v1'
+                                : ttsProvider === 'minimax'
+                                  ? 'https://api.minimax.cn/v1'
+                                  : 'https://api.openai.com/v1'
+                            }
+                            value={ttsBaseUrl}
+                            onChange={(e) => setTtsBaseUrl(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">TTS 模型 ID</label>
+                          <input
+                            className="input mono"
+                            placeholder={
+                              ttsProvider === 'dashscope'
+                                ? 'qwen3-tts-flash'
+                                : ttsProvider === 'minimax'
+                                  ? 'speech-2.8-hd'
+                                  : 'tts-1 / FunAudioLLM/CosyVoice2-0.5B'
+                            }
+                            value={ttsModel}
+                            onChange={(e) => setTtsModel(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">线上音色 ID（online_voice）</label>
+                          <input
+                            className="input mono"
+                            placeholder={
+                              ttsProvider === 'dashscope'
+                                ? 'Serena / Cherry / Ethan'
+                                : ttsProvider === 'minimax'
+                                  ? 'presenter_male / female-shaonv'
+                                  : 'alloy / nova / 硅基流动完整音色ID'
+                            }
+                            value={ttsOnlineVoice}
+                            onChange={(e) => setTtsOnlineVoice(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">线上语速倍率（speed）：{ttsSpeed.toFixed(2)}x</label>
+                          <input
+                            type="range"
+                            min={0.6}
+                            max={1.6}
+                            step={0.05}
+                            value={ttsSpeed}
+                            style={{ width: '100%' }}
+                            onChange={(e) => setTtsSpeed(Number(e.target.value))}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <label className="field-label">
+                            线上 TTS API Key（写入 <span className="mono">.env</span> 的{' '}
+                            <span className="mono">{data.audio_secrets?.tts_key_env || 'D2L_TTS_API_KEY'}</span>）
+                          </label>
+                          {data.audio_secrets?.tts_key_configured && !clearTtsKey && (
+                            <button
+                              type="button"
+                              style={{
+                                border: 'none',
+                                background: 'none',
+                                color: '#DC2626',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                                padding: 0,
+                              }}
+                              onClick={() => {
+                                setClearTtsKey(true);
+                                setTtsApiKeyInput('');
+                              }}
+                            >
+                              清除独立 Key
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type={showTtsKey ? 'text' : 'password'}
+                            className="input mono"
+                            autoComplete="off"
+                            disabled={clearTtsKey}
+                            placeholder={
+                              clearTtsKey
+                                ? '已标记清除，点击保存后生效'
+                                : data.audio_secrets?.tts_key_configured
+                                  ? `已保存 ${data.audio_secrets.tts_key_masked}（留空保持不变）`
+                                  : '请输入 API Key（若与主 LLM 同域名则可留空自动复用）'
+                            }
+                            value={ttsApiKeyInput}
+                            onChange={(e) => setTtsApiKeyInput(e.target.value)}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={showTtsKey ? '隐藏密钥' : '显示密钥'}
+                            onClick={() => setShowTtsKey((v) => !v)}
+                          >
+                            {showTtsKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="field-label">段落间停顿留白（gap_ms）：{gapMs} ms</div>
+                  <input
+                    type="range"
+                    min={150}
+                    max={1200}
+                    step={30}
+                    value={gapMs}
+                    style={{ width: '100%' }}
+                    onChange={(e) => setGapMs(Number(e.target.value))}
+                  />
+                </div>
+              </Card>
+
+              {/* ASR & Alignment Card */}
+              <Card>
+                <CardHeader
+                  title="语音校核与字幕对齐（ASR / Aligner）"
+                  subtitle={
+                    asrProvider === 'local'
+                      ? '本地 Qwen3-ASR + ForcedAligner：完整术语校核与逐词毫秒对齐，用完释放显存'
+                      : asrProvider === 'disabled'
+                        ? '已关闭 ASR：免显存、零额外费用；由 FFmpeg 48kHz 采样拼接锁定段落精确时长并比例切分字幕'
+                        : '线上 ASR API：免本地 GPU 显存，支持 OpenAI Whisper / Groq / 硅基流动 / 阿里云百炼'
+                  }
+                  right={<Mic size={16} color="#2563EB" />}
+                />
+
+                {audioPingResult?.asr && (
+                  <div
+                    className="para-card"
+                    style={{
+                      marginBottom: 12,
+                      borderColor: audioPingResult.asr.ok ? '#A7F3D0' : '#FECACA',
+                      background: audioPingResult.asr.ok ? '#ECFDF5' : '#FEF2F2',
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong>{audioPingResult.asr.ok ? '✓ ASR 状态：' : '⚠ ASR 异常：'}</strong>
+                    <span className="mono">{audioPingResult.asr.detail}</span>
+                  </div>
+                )}
+
+                <div style={{ marginBottom: 12 }}>
+                  <SegmentedControl<'local' | 'online' | 'disabled'>
+                    value={asrProvider === 'local' ? 'local' : asrProvider === 'disabled' ? 'disabled' : 'online'}
+                    onChange={(mode) => {
+                      if (mode === 'local') setAsrProvider('local');
+                      else if (mode === 'disabled') setAsrProvider('disabled');
+                      else if (asrProvider === 'local' || asrProvider === 'disabled') {
+                        setAsrProvider('openai_compat');
+                      }
+                    }}
+                    options={[
+                      { value: 'local', label: '本地 Qwen3-ASR+对齐' },
+                      { value: 'online', label: '线上 ASR API' },
+                      { value: 'disabled', label: '关闭 ASR（免显存/零费）' },
+                    ]}
+                  />
+                </div>
+
+                {isOnlineAsr && (
+                  <div className="para-card" style={{ marginBottom: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>线上 ASR 协议配置</div>
+                      {clearAsrKey ? (
+                        <Badge tone="blue">保存后清除独立 Key</Badge>
+                      ) : data.audio_secrets?.asr_key_configured ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 独立 Key {data.audio_secrets.asr_key_masked}
+                        </Badge>
+                      ) : data.audio_secrets?.asr_uses_shared_key ? (
+                        <Badge tone="green">
+                          <KeyRound size={11} /> 已自动复用同域名/TTS Key
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">请配置 ASR API Key</Badge>
+                      )}
+                    </div>
+
+                    <div style={{ marginBottom: 10 }}>
+                      <SegmentedControl<Exclude<ASRProvider, 'local' | 'disabled'>>
+                        value={asrProvider as Exclude<ASRProvider, 'local' | 'disabled'>}
+                        onChange={(p) => setAsrProvider(p)}
+                        options={[
+                          { value: 'openai_compat', label: 'OpenAI 兼容 (/audio/transcriptions)' },
+                          { value: 'dashscope', label: '阿里云百炼 (Qwen3-ASR)' },
+                        ]}
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+                      <span className="card-sub" style={{ alignSelf: 'center' }}>
+                        快速填入预设：
+                      </span>
+                      {ONLINE_ASR_PRESETS.map((p) => (
+                        <Button
+                          key={p.label}
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setAsrProvider(p.provider);
+                            setAsrBaseUrl(p.baseUrl);
+                            setAsrModel(p.model);
+                          }}
+                        >
+                          {p.label}
+                        </Button>
+                      ))}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">ASR API Base URL</label>
+                          <input
+                            className="input mono"
+                            placeholder={
+                              asrProvider === 'dashscope'
+                                ? 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+                                : 'https://api.openai.com/v1'
+                            }
+                            value={asrBaseUrl}
+                            onChange={(e) => setAsrBaseUrl(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">ASR 模型 ID</label>
+                          <input
+                            className="input mono"
+                            placeholder={
+                              asrProvider === 'dashscope'
+                                ? 'qwen3-asr-flash'
+                                : 'whisper-1 / whisper-large-v3-turbo'
+                            }
+                            value={asrModel}
+                            onChange={(e) => setAsrModel(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">语言提示（可选，ISO 代码如 zh / en）</label>
+                          <input
+                            className="input mono"
+                            placeholder="留空自动识别"
+                            value={asrLanguage}
+                            onChange={(e) => setAsrLanguage(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <label className="field-label">
+                              ASR API Key（<span className="mono">{data.audio_secrets?.asr_key_env || 'D2L_ASR_API_KEY'}</span>）
+                            </label>
+                            {data.audio_secrets?.asr_key_configured && !clearAsrKey && (
+                              <button
+                                type="button"
+                                style={{
+                                  border: 'none',
+                                  background: 'none',
+                                  color: '#DC2626',
+                                  fontSize: 11,
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                }}
+                                onClick={() => {
+                                  setClearAsrKey(true);
+                                  setAsrApiKeyInput('');
+                                }}
+                              >
+                                清除
+                              </button>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <input
+                              type={showAsrKey ? 'text' : 'password'}
+                              className="input mono"
+                              autoComplete="off"
+                              disabled={clearAsrKey}
+                              placeholder={
+                                clearAsrKey
+                                  ? '已标记清除'
+                                  : data.audio_secrets?.asr_key_configured
+                                    ? `已保存 ${data.audio_secrets.asr_key_masked}`
+                                    : '同域名可留空复用 TTS/LLM Key'
+                              }
+                              value={asrApiKeyInput}
+                              onChange={(e) => setAsrApiKeyInput(e.target.value)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title={showAsrKey ? '隐藏密钥' : '显示密钥'}
+                              onClick={() => setShowAsrKey((v) => !v)}
+                            >
+                              {showAsrKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {asrProvider === 'disabled' && (
+                  <div className="card-sub">
+                    当前将跳过 ASR 术语复核与逐词对齐；若线上 TTS 偶有误读，仍可在单课工坊 Stage 3A 逐段试听并通过「纠偏 / 仅重配本段」快速修复。
+                  </div>
+                )}
+              </Card>
+
+              {/* Dual LLM Card */}
               <Card>
                 <CardHeader
                   title="大模型接口与独立 API Key 配置"
-                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（配置自动同步写入本地 .env 并立即生效）"
+                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（密钥仅写入本地 .env）"
                   right={
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                       <Button
@@ -485,7 +1164,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                         icon={<Save size={13} />}
                         onClick={() => void saveAll()}
                       >
-                        {hasUnsavedLlmChanges ? '保存模型配置*' : '保存模型配置'}
+                        {hasUnsavedLlmChanges ? '保存全部配置*' : '保存全部配置'}
                       </Button>
                       <Button
                         size="sm"
@@ -619,7 +1298,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                       }}
                     >
                       <div style={{ fontWeight: 700, fontSize: 13 }}>
-                        2. 视觉画面与动效代码模型（Stage 4：SVG / HTML 动效 / Remotion）
+                        2. 视觉画面与动效代码模型（Stage 4：SVG / HTML 动效 / Remotion / Vision QA）
                       </div>
                       {clearVisualKey ? (
                         <Badge tone="blue">保存后将复用写稿模型 Key</Badge>

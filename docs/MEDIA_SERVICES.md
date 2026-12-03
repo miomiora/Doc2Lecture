@@ -1,6 +1,13 @@
-# Doc2Lecture 零端口本地音视频引擎说明
+# Doc2Lecture 音视频引擎说明（支持本地零端口 GPU 与线上云端混编）
 
-本仓库已全面升级为**零端口进程内本地媒体运行时（`LocalMediaRuntime`）**：无需启动或维护任何后台 HTTP 微服务端口，所有音视频与渲染模块均在 `src/` 下原生实现，由 `d2l` CLI 或 `d2l ui` 在同一进程内按需调用，直接复用项目 `.venv`（Python 3.12 + CUDA）与本机 FFmpeg / Chrome / Node.js，任务结束后自动释放 GPU 显存与无头浏览器进程。
+本仓库默认采用**零端口进程内本地媒体运行时（`LocalMediaRuntime`）**：无需启动或维护任何后台 HTTP 微服务端口，所有音视频与渲染模块均在 `src/` 下原生实现，由 `d2l` CLI 或 `d2l ui` 在同一进程内按需调用。
+
+同时，针对**本地无独立显卡或显存不足**的环境，Stage 3A 的 **TTS 语音合成**与 **ASR 校核/对齐**均已支持无缝切换至**线上云端服务**（以及关闭 ASR 免显存/零额外费用模式），用户可在 Web UI「画面与声音偏好」或 `.env` 中自由混编：
+
+- **TTS (`tts.provider`)**：`local`（本地 `Qwen3-TTS-12Hz-1.7B-CustomVoice`）| `openai_compat`（OpenAI / 硅基流动 SiliconFlow / OneAPI 等 `/audio/speech`）| `dashscope`（阿里云百炼 `qwen3-tts-flash`）| `minimax`（MiniMax `t2a_v2`）
+- **ASR (`asr.provider`)**：`local`（本地 `Qwen3-ASR-0.6B` + `Qwen3-ForcedAligner-0.6B`）| `openai_compat`（OpenAI Whisper / Groq / 硅基流动 SenseVoice 等 `/audio/transcriptions`，支持 `verbose_json` 词/句级时间戳提取与自动降级）| `dashscope`（阿里云百炼 `qwen3-asr-flash`）| `disabled`（跳过 ASR 与强制对齐，由 FFmpeg 48kHz 采样拼接精确锁定段落时长并比例切分字幕）
+
+当 TTS/ASR 均未选择 `local` 时，系统**不会加载 PyTorch / Qwen3 本地权重**，也**无需下载约 5GB 的本地语音模型**，普通核显/CPU 电脑即可完整出片。
 
 ---
 

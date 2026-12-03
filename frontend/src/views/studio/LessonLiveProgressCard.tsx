@@ -163,12 +163,14 @@ export function LessonLiveProgressCard({
     subSteps.push(
       {
         code: '3A-1',
-        title: '逐段 GPU 配音',
+        title: sm?.C1?.kind === 'online' ? '逐段线上配音' : '逐段语音合成',
         detail: hasAudio
           ? `全部 ${totalP} 段 WAV 已合成（已缓存复用）`
           : rawCnt > 0
             ? `已生成 ${rawCnt} / ${totalP} 段 WAV`
-            : '正在加载 Qwen3-TTS 批量合成语音…',
+            : sm?.C1?.kind === 'online'
+              ? '正在调用线上 TTS API 合成语音…'
+              : '正在加载 Qwen3-TTS 批量合成语音…',
         engineTag: tagOf('C1', '⚙ 本地 Qwen3-TTS'),
         status: hasAudio || (!c1Running && totalP > 0 && rawCnt >= totalP) ? 'done' : isRunning ? 'running' : 'pending',
       },
@@ -176,13 +178,13 @@ export function LessonLiveProgressCard({
         code: '3A-2',
         title: '合并 / 对齐 / ASR',
         detail: hasAudio
-          ? `narration.wav + ${alignCnt} 段词级对齐完成`
+          ? `narration.wav + ${alignCnt} 段对齐完成`
           : c1Running && rawCnt >= totalP && totalP > 0
-            ? '正在合并音频、词级对齐与 ASR 校核…'
+            ? '正在合并音频、时间轴对齐与 ASR 校核…'
             : alignCnt > 0
               ? `已对齐 ${alignCnt} / ${totalP} 段`
               : '等待逐段配音完成',
-        engineTag: '⚙ 本地 Qwen3-ASR + ForcedAligner',
+        engineTag: tagOf('C1_asr', '⚙ 本地 Qwen3-ASR + ForcedAligner'),
         status: hasAudio
           ? 'done'
           : (c1Running && totalP > 0 && rawCnt >= totalP) || (alignCnt > 0 && isRunning)

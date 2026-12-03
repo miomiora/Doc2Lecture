@@ -37,8 +37,14 @@ export function Sidebar({
   lessons,
   env,
 }: SidebarProps) {
-  const gpuComp = env?.components.find((c) => c.id === 'tts' || c.id === 'align');
+  const ttsComp = env?.components.find((c) => c.id === 'tts' || c.id === 'qwen3-tts');
+  const asrComp = env?.components.find((c) => c.id === 'asr' || c.id === 'qwen3-asr+aligner');
   const allOk = env ? env.components.every((c) => c.ok) : true;
+  const usesOnlineAudio = Boolean(
+    env?.audio_mode &&
+      (env.audio_mode.tts_provider !== 'local' ||
+        (env.audio_mode.asr_provider !== 'local' && env.audio_mode.asr_provider !== 'disabled')),
+  );
 
   return (
     <aside className="sidebar">
@@ -163,14 +169,22 @@ export function Sidebar({
       <div className="engine-card">
         <div className="engine-card-top">
           <StatusDot ok={allOk} />
-          <strong>{allOk ? '本地引擎就绪' : '部分依赖待检'}</strong>
-          <Badge tone="green">零端口</Badge>
+          <strong>{allOk ? '运行时就绪' : '部分依赖待检'}</strong>
+          <Badge tone={usesOnlineAudio ? 'blue' : 'green'}>
+            {usesOnlineAudio ? '本地+线上' : '零端口'}
+          </Badge>
         </div>
-        <div className="engine-meta" title={gpuComp?.detail || ''}>
-          {gpuComp ? gpuComp.detail : env ? '本地进程直调就绪' : 'GPU 检测中…'}
+        <div className="engine-meta" title={ttsComp?.detail || ''}>
+          {ttsComp ? `TTS：${ttsComp.detail}` : env ? '进程直调就绪' : '引擎检测中…'}
         </div>
-        <div className="engine-meta">字体：Noto Sans SC</div>
-        <div className="engine-foot">跑完自动释放显存与浏览器</div>
+        {asrComp && (
+          <div className="engine-meta" title={asrComp.detail}>
+            ASR：{asrComp.detail}
+          </div>
+        )}
+        <div className="engine-foot">
+          {usesOnlineAudio ? '云端语音免显存 · 渲染本地直出' : '跑完自动释放显存与浏览器'}
+        </div>
       </div>
     </aside>
   );

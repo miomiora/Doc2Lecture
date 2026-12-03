@@ -32,7 +32,10 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 - **Stage 1 · 知识提取与课程大纲（A0~A4）**：支持多份 PDF（每份可独立设置起止页码切片）+ `.txt` / `.md` + 粘贴文本合并解析 → 全书章节识别 → 逐章知识点抽取与规范化 → 前置依赖 DAG 建图与课程大纲规划 → 独立教学审计（支持逐条采纳定向修订与一键全部修订 + 复审）。
 - **Stage 2 · 讲稿撰写与双审**：确定性拼装目标知识点、前置依赖与原书页原文 → 撰写结构化口播逐字稿 → 技术准确性与教学表达并行双审（支持手动逐段编辑与 AI 局部修订）。
 - **Stage 3 · 先音后画（Audio-First）配音对齐与分镜**：
-  - **Stage 3A（本地 GPU 配音 & 强制对齐）**：调用本地 `Qwen3-TTS-12Hz-1.7B-CustomVoice`（支持长段句级切分 + GPU Batch 批量加速推理 + 显存防爆自动降批），经 FFmpeg `-16 LUFS` 响度归一与 48kHz PCM 采样级精确拼接后，调用 `Qwen3-ASR-0.6B` 术语校核与 `Qwen3-ForcedAligner-0.6B` 生成逐词毫秒绝对时间戳；支持针对单个读偏段落**单段纠偏重配音**。
+  - **Stage 3A（支持本地 GPU / 线上云端自由切换的配音与对齐）**：
+    - **本地模式（默认）**：调用本地 `Qwen3-TTS-12Hz-1.7B-CustomVoice`（长段句级切分 + GPU Batch 加速 + 显存防爆降批）与 `Qwen3-ASR-0.6B` / `Qwen3-ForcedAligner-0.6B` 逐词毫秒对齐，跑完自动释放显存；
+    - **线上免显存模式**：本地无 GPU 或显存不足时，可在 Web UI「画面与声音偏好」或 `.env` 中一键切换 TTS（支持 **OpenAI 兼容 `/audio/speech`** 如 OpenAI / 硅基流动 SiliconFlow / OneAPI、**阿里云百炼 `qwen3-tts-flash`**、**MiniMax `t2a_v2`**）与 ASR（支持 **OpenAI 兼容 `/audio/transcriptions`** 如 Whisper / Groq / SenseVoice、**阿里云百炼 `qwen3-asr-flash`**，或直接 **关闭 ASR** 零额外费用按段落精确时间轴切分字幕），无需下载本地 5GB 模型权重；
+    - 无论本地还是线上语音，均统一经过 FFmpeg `-16 LUFS` 响度归一与 48kHz PCM 采样级精确拼接，并支持 `pronunciation_dict.json` 发音纠偏与 Stage 3A **单段纠偏重配音**。
   - **Stage 3B（Fast / Pro 双模式分镜与零漂移编译）**：基于真实语速与词级时间锚点规划镜头，由确定性 `TimelineCompiler` 编译零累积误差 `timeline.json` 与 `lesson.srt`。
 - **Stage 4 · 隔离渲染、防穿模质检与合片交付**：
   - 按 `asset_manifest.json` 并发隔离生成每个镜头的视觉代码（`svg` / `html_anim` / `remotion_motion`），渲染期自动拦截视觉页面内的全部外网请求（CDN、外链资源等），保证生成的画面资产 100% 离线自包含；
@@ -46,7 +49,7 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 
 ### 3. 零端口本地进程内架构 & 双模型独立 API Key
 - **零端口直调**：无需启动或维护任何后台音视频微服务端口；GPU 模型用完即卸载释放显存，Playwright 无头 Chrome 任务结束后自动关闭。
-- **云端 / 兼容 API 的双 LLM 分工**：课程规划、讲稿撰写与视觉代码生成默认调用外部 OpenAI 兼容 LLM API（需联网，也可指向 Ollama / vLLM 等自托管本地服务）；支持为 **「写稿与课程规划模型」（Stage 1~3）** 与 **「视觉画面与动效代码模型」（Stage 4）** 分别配置不同厂商的 Base URL、模型 ID 与独立 API Key（密钥仅保存在本地 `.env`，绝不写入 YAML 配置文件或代码库）。语音合成（TTS）、对齐（ASR/ForcedAligner）、浏览器渲染与 FFmpeg 合片则全部在本地执行。
+- **云端 / 本地自由混编架构**：课程规划、讲稿撰写与视觉代码生成默认调用外部 OpenAI 兼容 LLM API（也支持 Ollama / vLLM 等本地服务）；支持为 **「写稿与课程规划模型」（Stage 1~3）** 与 **「视觉画面与动效代码模型」（Stage 4）** 分别配置不同厂商接口与独立 API Key。**语音合成（TTS）与校核对齐（ASR）支持本地 Qwen3 GPU 与线上云端 API（OpenAI 兼容 / 阿里云百炼 / MiniMax / 关闭 ASR）按需切换**（所有密钥均仅保存在本地 `.env`，绝不写入 YAML 配置文件）。浏览器渲染与 FFmpeg 合片始终在本地执行（无 NVIDIA 显卡自动回退 CPU `libx264`）。
 - **护眼浅色白板 + 100% 开源字体 + 无底框自适应字幕**：内置暖米白（`#FAF8F5`）/ 冷白（`#F8FAFC`）/ 柔绿（`#F2F6F3`）护眼白板预设与 SIL OFL 开源字体（`Noto Sans SC` + 静态 Medium 字幕专版 + `Inter` + `JetBrains Mono`），字幕彻底去除黑底框（`BorderStyle=1`），按画布亮度自动适配深/浅墨色。
 
 ---
@@ -77,7 +80,7 @@ Doc2Lecture 将整本技术电子书（PDF 切片）、Markdown 讲义或纯文�
 ### 1. 基础环境要求
 
 - **Python 3.12** 与 [`uv`](https://docs.astral.sh/uv/) 包管理器
-- **NVIDIA GPU + CUDA**（推荐 8GB+ 显存，用于本地 Qwen3-TTS / ASR / ForcedAligner 与 NVENC 硬件编码；无 GPU 时自动回退 CPU）
+- **NVIDIA GPU + CUDA（可选）**：仅在使用**本地** Qwen3-TTS / ASR / ForcedAligner 或 NVENC 硬件编码时建议 8GB+ 显存；**无独显/显存不足可直接切换为线上 TTS/ASR（或关闭 ASR）+ CPU `libx264` 压片，无需下载本地语音模型**
 - **FFmpeg & FFprobe**（需含 `libass` 支持，加入 `PATH` 或在 `.env` 指定 `FFMPEG_PATH` / `FFPROBE_PATH`）
 - **本机 Chrome / Edge 浏览器**（Playwright 渲染与 DOM 防穿模审计直接复用本机浏览器）
 - **Node.js 20+**（Pro 模式 Remotion 动效渲染与前端二次开发需要）
