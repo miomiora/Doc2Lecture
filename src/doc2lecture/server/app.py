@@ -57,7 +57,7 @@ from doc2lecture.engine.state import (
     StepRecord,
     TaskStatus,
     compute_inputs_hash,
-    utc_now_iso,
+    local_now_iso,
 )
 from doc2lecture.gateways.llm_client import (
     FatalLLMAuthError,
@@ -775,7 +775,10 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     # -------------------------------------------------------------------------
     @app.get("/api/jobs")
     async def list_jobs() -> dict[str, Any]:
-        return {"jobs": jobs.list_recent(30)}
+        return {
+            "jobs": jobs.list_recent(30),
+            "active_jobs": [j.to_dict() for j in jobs.list_active()],
+        }
 
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str) -> dict[str, Any]:
@@ -967,8 +970,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     input_hash=a0_hash,
                     input_files=[str(p) for p in staged_paths],
                     output_files=[str(parsed_out)],
-                    start_time=utc_now_iso(),
-                    end_time=utc_now_iso(),
+                    start_time=local_now_iso(),
+                    end_time=local_now_iso(),
                 )
             },
         )
@@ -2175,6 +2178,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
 
         draft_versions = sorted(p.name for p in s2.glob("script_draft_v*.json")) if s2.exists() else []
         latest_lesson_job = jobs.latest_job_for(f"lesson:{project_id}:{lesson_id}")
+        proj_active_job = jobs.active_job_for(f"project:{project_id}")
+        bq = BatchQueueState.load(pdir)
 
         return {
             "project_id": project_id,
@@ -2245,6 +2250,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 else None
             ),
             "latest_job": latest_lesson_job.to_dict() if latest_lesson_job else None,
+            "project_active_job": (
+                proj_active_job.to_dict()
+                if proj_active_job and proj_active_job.status in ("PENDING", "RUNNING", "WAITING_QUOTA")
+                else None
+            ),
+            "batch_queue": bq.model_dump() if bq else None,
             "lesson_audit": summarize_project_audit(pdir, recent_limit=1)["by_lesson"].get(lesson_id),
             "step_models": _build_resolved_step_models(load_app_config(project_dir=pdir)),
         }

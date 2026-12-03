@@ -474,3 +474,164 @@ def test_lesson_usage_persistence_and_one_click_project_export(tmp_path: Path) -
         assert r_get_exp.json()["exported"] is True
 
 
+@pytest.mark.asyncio
+async def test_stage4_html_anim_passes_prev_code_on_repair_and_falls_back_to_svg(tmp_path: Path) -> None:
+    """Repair prompt must carry numbered previous code; persistent render errors fall back cleanly to static SVG."""
+
+    class _StubbornHtmlLLM:
+        def __init__(self) -> None:
+            self.prompts: list[tuple[str | None, str]] = []
+
+        async def complete_code(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            expected_tag: str | None = None,
+        ) -> str:
+            self.prompts.append((expected_tag, user_prompt))
+            if expected_tag == "svg":
+                return (
+                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+                    '<rect width="1920" height="1080" fill="#FAF8F5"/>'
+                    '<text x="960" y="140" fill="#1E293B" font-family="Noto Sans SC" font-size="48" text-anchor="middle">SVG Fallback</text>'
+                    "</svg>"
+                )
+            return "<!DOCTYPE html><html><body><div id='x'>Hi</div><script>window.renderAt=function(t){broken();};</script></body></html>"
+
+    class _FailingFramesOkSvgMedia:
+        async def render_html_frames(self, **kwargs: Any) -> tuple[Path, str]:
+            raise RuntimeError("ReferenceError: broken is not defined")
+
+        async def render_svg(
+            self,
+            lesson_id: str,
+            asset_id: str,
+            svg_code: str,
+            project_assets_dir: Path,
+        ) -> tuple[Path, str]:
+            out = project_assets_dir / f"{asset_id}.png"
+            out.write_bytes(b"PNG_FALLBACK")
+            return out, f"assets/{asset_id}.png"
+
+    llm = _StubbornHtmlLLM()
+    asset = AssetSpec(
+        asset_id="ASSET-015",
+        scene_ids=["SCENE-015"],
+        asset_type="html_anim",
+        title="Stubborn Anim",
+        description="Dynamic card",
+        composition="Centered",
+        duration_ms=5000,
+    )
+    produced = await _produce_single_asset(
+        lesson_id="L005",
+        asset=asset,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=tmp_path / "assets",
+        max_repair_rounds=1,
+        fps=30,
+        llm=llm,  # type: ignore[arg-type]
+        media=_FailingFramesOkSvgMedia(),  # type: ignore[arg-type]
+        force=True,
+    )
+    assert produced.render_status == "SUCCESS"
+    assert produced.asset_type == "svg"
+    assert produced.staged_timeline_source_type == "image"
+    assert produced.error_message.startswith("fallback_from_html_anim:")
+    assert "视觉渲染引擎 (Playwright/HTML 逐帧)" in produced.error_message
+    assert "8023" not in produced.error_message
+    # Second HTML attempt must include the exact error AND numbered previous source code
+    html_prompts = [p for tag, p in llm.prompts if tag == "html"]
+    assert len(html_prompts) == 2
+    assert "ReferenceError: broken is not defined" in html_prompts[1]
+    assert "8023" not in html_prompts[1]
+    assert "001: <!DOCTYPE html>" in html_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_job_manager_blocks_project_and_lesson_scope_collision(tmp_path: Path) -> None:
+    import asyncio
+    from doc2lecture.server.jobs import JobManager, JobRecord
+
+    jm = JobManager(projects_root=tmp_path)
+    gate = asyncio.Event()
+
+    async def _hold(job: JobRecord) -> dict[str, Any]:
+        await gate.wait()
+        return {"ok": True}
+
+    j_lesson = jm.submit("lesson:demo_proj:L005", "L005 · 单课运行", _hold)
+    with pytest.raises(RuntimeError, match="已有进行中"):
+        jm.submit("project:demo_proj", "demo_proj · 批量出片", _hold)
+
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert j_lesson.status == "SUCCESS"
+
+    gate2 = asyncio.Event()
+
+    async def _hold2(job: JobRecord) -> dict[str, Any]:
+        await gate2.wait()
+        return {"ok": True}
+
+    j_proj = jm.submit("project:demo_proj", "demo_proj · 批量出片", _hold2)
+    with pytest.raises(RuntimeError, match="项目级批量任务"):
+        jm.submit("lesson:demo_proj:L005", "L005 · 单课运行", _hold2)
+
+    gate2.set()
+    await asyncio.sleep(0.05)
+    assert j_proj.status == "SUCCESS"
+
+
+def test_local_timezone_timestamps_in_logs_and_state(tmp_path: Path) -> None:
+    """All runtime logs, incidents, heartbeats, and state files must use the host's local timezone."""
+    from datetime import datetime
+    import logging
+
+    from doc2lecture.engine.batch_queue import BatchQueueState
+    from doc2lecture.engine.observability import RuntimeHeartbeat, _LocalIsoFormatter, record_incident
+    from doc2lecture.engine.state import local_now_iso
+    from doc2lecture.server.jobs import JobRecord
+
+    expected_offset = datetime.now().astimezone().utcoffset()
+
+    def _assert_local_iso(ts: str) -> None:
+        dt = datetime.fromisoformat(ts)
+        assert dt.tzinfo is not None
+        assert dt.utcoffset() == expected_offset
+
+    _assert_local_iso(local_now_iso())
+
+    inc = record_incident("tz_check", "verify local tz", log_dir=tmp_path)
+    _assert_local_iso(inc["timestamp"])
+
+    hb = RuntimeHeartbeat(heartbeat_path=tmp_path / "hb.json")
+    snap = hb.build_snapshot()
+    _assert_local_iso(snap["started_at"])
+    _assert_local_iso(snap["updated_at"])
+    _assert_local_iso(snap["last_progress_at"])
+
+    q = BatchQueueState(project_id="tz_proj", lesson_ids=["L001"])
+    q.save(tmp_path)
+    _assert_local_iso(q.created_at)
+    _assert_local_iso(q.updated_at)
+
+    log_file = tmp_path / "job_tz.log"
+    rec = JobRecord(job_id="JOB-TZ01", scope_key="lesson:tz_proj:L001", title="TZ", log_file=str(log_file))
+    rec.log("hello local time")
+    _assert_local_iso(rec.updated_at)
+    assert rec.logs[-1].startswith(f"[{rec.updated_at[11:19]}] ")
+    persisted = log_file.read_text(encoding="utf-8").strip()
+    assert persisted.startswith(f"[{rec.updated_at}] hello local time")
+
+    fmt = _LocalIsoFormatter(fmt="%(asctime)s %(message)s")
+    lr = logging.LogRecord("test", logging.INFO, __file__, 1, "msg", (), None)
+    formatted_ts = fmt.formatTime(lr)
+    _assert_local_iso(formatted_ts)
+
+
+

@@ -17,7 +17,7 @@ from doc2lecture.engine.observability import (
     record_incident,
     runtime_heartbeat,
 )
-from doc2lecture.engine.state import utc_now_iso
+from doc2lecture.engine.state import local_now_iso
 
 _logger = logging.getLogger("doc2lecture.jobs")
 
@@ -44,9 +44,9 @@ class JobRecord:
     logs: list[str] = field(default_factory=list)
     result: dict[str, Any] | None = None
     error: str | None = None
-    created_at: str = field(default_factory=utc_now_iso)
-    updated_at: str = field(default_factory=utc_now_iso)
-    heartbeat_at: str = field(default_factory=utc_now_iso)
+    created_at: str = field(default_factory=local_now_iso)
+    updated_at: str = field(default_factory=local_now_iso)
+    heartbeat_at: str = field(default_factory=local_now_iso)
     finished_at: str | None = None
     log_file: str | None = None
     quota_wait: dict[str, Any] | None = None
@@ -54,16 +54,16 @@ class JobRecord:
     current_role: str = ""
 
     def touch_heartbeat(self) -> None:
-        self.heartbeat_at = utc_now_iso()
+        self.heartbeat_at = local_now_iso()
 
     def set_current_model(self, model: str, role: str = "") -> None:
         self.current_model = model
         self.current_role = role
-        self.heartbeat_at = utc_now_iso()
+        self.heartbeat_at = local_now_iso()
 
     def set_quota_wait(self, info: dict[str, Any] | None) -> None:
         self.quota_wait = info
-        self.heartbeat_at = utc_now_iso()
+        self.heartbeat_at = local_now_iso()
         if info is not None:
             if self.status == "RUNNING":
                 self.status = "WAITING_QUOTA"
@@ -73,7 +73,7 @@ class JobRecord:
         runtime_heartbeat.set_quota_wait(info)
 
     def log(self, text: str, stage: str | None = None, progress: int | None = None) -> None:
-        now = utc_now_iso()
+        now = local_now_iso()
         self.updated_at = now
         self.heartbeat_at = now
         if stage:
@@ -274,7 +274,7 @@ class JobManager:
         elif rec.status in ("PENDING", "RUNNING", "WAITING_QUOTA"):
             rec.status = "CANCELLED"
             rec.quota_wait = None
-            rec.finished_at = utc_now_iso()
+            rec.finished_at = local_now_iso()
             rec.updated_at = rec.finished_at
             rec.log("任务已取消")
             if self._active_scopes.get(rec.scope_key) == job_id:
@@ -292,6 +292,22 @@ class JobManager:
         existing = self.active_job_for(scope_key)
         if existing and existing.status in ("PENDING", "RUNNING", "WAITING_QUOTA"):
             raise RuntimeError(f"已有进行中的任务 ({existing.job_id}: {existing.title})，请等待当前步骤完成。")
+
+        pid = _extract_project_id(scope_key)
+        if pid:
+            if scope_key.startswith("project:"):
+                proj_conflicts = self.active_jobs_for_project(pid)
+                if proj_conflicts:
+                    c = proj_conflicts[0]
+                    raise RuntimeError(
+                        f"项目 {pid} 已有进行中的单课或项目任务 ({c.job_id}: {c.title})，请等待完成或先取消后再启动批量任务，避免并发读写同一课时文件。"
+                    )
+            elif scope_key.startswith("lesson:"):
+                proj_active = self.active_job_for(f"project:{pid}")
+                if proj_active and proj_active.status in ("PENDING", "RUNNING", "WAITING_QUOTA"):
+                    raise RuntimeError(
+                        f"项目 {pid} 正在运行项目级批量任务 ({proj_active.job_id}: {proj_active.title})，请等待完成或先取消后再单独运行该课时。"
+                    )
 
         jid = f"JOB-{uuid.uuid4().hex[:8].upper()}"
         log_file = self._resolve_log_file(scope_key, jid)
@@ -338,7 +354,7 @@ class JobManager:
                     details={"job_id": jid, "scope_key": scope_key, "traceback_tail": tb_tail},
                 )
             finally:
-                rec.finished_at = utc_now_iso()
+                rec.finished_at = local_now_iso()
                 rec.updated_at = rec.finished_at
                 rec.heartbeat_at = rec.finished_at
                 runtime_heartbeat.set_quota_wait(None)
