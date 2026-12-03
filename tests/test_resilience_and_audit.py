@@ -324,6 +324,31 @@ def test_web_api_health_logs_audit_and_batch_queue_endpoints(tmp_path: Path) -> 
         assert r_bq.status_code == 200
         assert r_bq.json()["batch_queue"] is None
 
+        # Persist a paused batch queue and confirm /api/jobs & /api/projects expose it immediately
+        from doc2lecture.engine.batch_queue import BatchQueueState
+
+        BatchQueueState(
+            project_id="proj_audit",
+            status="PAUSED",
+            lesson_ids=["L001", "L002"],
+            auto_resume=False,
+        ).save(pdir)
+
+        r_jobs = client.get("/api/jobs")
+        assert r_jobs.status_code == 200
+        jdata = r_jobs.json()
+        assert "queued_jobs" in jdata
+        assert len(jdata["resumable_batches"]) == 1
+        assert jdata["resumable_batches"][0]["project_id"] == "proj_audit"
+        assert jdata["resumable_batches"][0]["remaining_count"] == 2
+
+        r_projs = client.get("/api/projects")
+        assert r_projs.status_code == 200
+        pdata = r_projs.json()["projects"][0]
+        assert pdata["batch_queue"]["status"] == "PAUSED"
+        assert pdata["active_lesson_jobs"] == []
+        assert pdata["queued_jobs"] == []
+
 
 def test_lesson_usage_persistence_and_one_click_project_export(tmp_path: Path) -> None:
     import json
@@ -553,38 +578,219 @@ async def test_stage4_html_anim_passes_prev_code_on_repair_and_falls_back_to_svg
 
 
 @pytest.mark.asyncio
-async def test_job_manager_blocks_project_and_lesson_scope_collision(tmp_path: Path) -> None:
+async def test_job_manager_parallel_redraw_priority_queue_and_batch_coordination(tmp_path: Path) -> None:
     import asyncio
     from doc2lecture.server.jobs import JobManager, JobRecord
 
     jm = JobManager(projects_root=tmp_path)
-    gate = asyncio.Event()
 
-    async def _hold(job: JobRecord) -> dict[str, Any]:
-        await gate.wait()
+    # 1. Legacy non-batch project job (e.g. Stage 1) still blocks non-queued lesson submit
+    gate_s1 = asyncio.Event()
+
+    async def _hold_s1(job: JobRecord) -> dict[str, Any]:
+        await gate_s1.wait()
         return {"ok": True}
 
-    j_lesson = jm.submit("lesson:demo_proj:L005", "L005 · 单课运行", _hold)
-    with pytest.raises(RuntimeError, match="已有进行中"):
-        jm.submit("project:demo_proj", "demo_proj · 批量出片", _hold)
-
-    gate.set()
+    j_s1 = jm.submit("project:demo_proj", "demo_proj · Stage 1", _hold_s1, kind="stage1")
+    with pytest.raises(RuntimeError, match="项目级任务"):
+        jm.submit("lesson:demo_proj:L005", "L005 · 单课运行", _hold_s1, queue_if_busy=False)
+    gate_s1.set()
     await asyncio.sleep(0.05)
-    assert j_lesson.status == "SUCCESS"
+    assert j_s1.status == "SUCCESS"
 
-    gate2 = asyncio.Event()
+    # 2. Batch job running L005 allows non-conflicting L004 redraw in parallel immediately!
+    batch_l005_gate = asyncio.Event()
+    batch_l006_started = asyncio.Event()
+    batch_done_gate = asyncio.Event()
 
-    async def _hold2(job: JobRecord) -> dict[str, Any]:
-        await gate2.wait()
+    async def _batch_worker(job: JobRecord) -> dict[str, Any]:
+        await jm.acquire_batch_lesson(job, "demo_proj", "L005")
+        try:
+            await batch_l005_gate.wait()
+        finally:
+            jm.release_batch_lesson(job, "demo_proj", "L005")
+
+        await jm.acquire_batch_lesson(job, "demo_proj", "L006")
+        try:
+            batch_l006_started.set()
+            await batch_done_gate.wait()
+        finally:
+            jm.release_batch_lesson(job, "demo_proj", "L006")
         return {"ok": True}
 
-    j_proj = jm.submit("project:demo_proj", "demo_proj · 批量出片", _hold2)
-    with pytest.raises(RuntimeError, match="项目级批量任务"):
-        jm.submit("lesson:demo_proj:L005", "L005 · 单课运行", _hold2)
+    j_batch = jm.submit("project:demo_proj", "demo_proj · 批量出片", _batch_worker, kind="batch")
+    await asyncio.sleep(0.03)
+    assert j_batch.active_lesson_id == "L005"
 
-    gate2.set()
+    # L004 redraw runs immediately in parallel while batch holds L005
+    redraw_l004_ran = asyncio.Event()
+
+    async def _redraw_l004(job: JobRecord) -> dict[str, Any]:
+        redraw_l004_ran.set()
+        return {"ok": True}
+
+    j_l004 = jm.submit(
+        "lesson:demo_proj:L004",
+        "L004 · AI 重绘 ASSET-001",
+        _redraw_l004,
+        kind="redraw",
+        priority=10,
+        queue_if_busy=True,
+    )
+    await asyncio.wait_for(redraw_l004_ran.wait(), timeout=1.0)
+    await asyncio.sleep(0.03)
+    assert j_l004.status == "SUCCESS"
+    assert j_batch.status == "RUNNING"
+
+    # 3. Redraw on L005 (currently active in batch) queues cleanly instead of throwing 409!
+    redraw_l005_ran = asyncio.Event()
+
+    async def _redraw_l005(job: JobRecord) -> dict[str, Any]:
+        redraw_l005_ran.set()
+        return {"ok": True}
+
+    j_l005_q = jm.submit(
+        "lesson:demo_proj:L005",
+        "L005 · AI 重绘 ASSET-002",
+        _redraw_l005,
+        kind="redraw",
+        priority=10,
+        queue_if_busy=True,
+    )
+    assert j_l005_q.status == "QUEUED"
+    assert j_l005_q.queue_position == 1
+    assert "L005" in j_l005_q.queued_reason
+
+    # 4. Submitting a second queued job and cancelling it removes it from queue cleanly
+    j_cancel_q = jm.submit(
+        "lesson:demo_proj:L005",
+        "L005 · AI 重绘 ASSET-003",
+        _redraw_l005,
+        kind="redraw",
+        priority=5,
+        queue_if_busy=True,
+    )
+    assert j_cancel_q.status == "QUEUED"
+    assert j_cancel_q.queue_position == 2
+    jm.cancel(j_cancel_q.job_id)
+    assert j_cancel_q.status == "CANCELLED"
+    assert [q.job_id for q in jm.list_queued()] == [j_l005_q.job_id]
+
+    # 5. Start a concurrent redraw on L006 BEFORE batch reaches L006: batch must wait for it!
+    l006_gate = asyncio.Event()
+
+    async def _redraw_l006(job: JobRecord) -> dict[str, Any]:
+        await l006_gate.wait()
+        return {"ok": True}
+
+    j_l006 = jm.submit(
+        "lesson:demo_proj:L006",
+        "L006 · AI 重绘 ASSET-001",
+        _redraw_l006,
+        kind="redraw",
+        priority=10,
+        queue_if_busy=True,
+    )
+    await asyncio.sleep(0.03)
+    assert j_l006.status == "RUNNING"
+
+    # Release batch from L005 -> batch tries to acquire L006 and waits because j_l006 holds L006!
+    batch_l005_gate.set()
     await asyncio.sleep(0.05)
-    assert j_proj.status == "SUCCESS"
+    assert not batch_l006_started.is_set()
+
+    # Finish j_l006 -> batch acquires L006 AND queued j_l005_q automatically dispatches and succeeds!
+    l006_gate.set()
+    await asyncio.wait_for(redraw_l005_ran.wait(), timeout=1.0)
+    await asyncio.wait_for(batch_l006_started.wait(), timeout=1.0)
+    await asyncio.sleep(0.05)
+    assert j_l005_q.status == "SUCCESS"
+    assert j_batch.active_lesson_id == "L006"
+
+    batch_done_gate.set()
+    await asyncio.sleep(0.05)
+    assert j_batch.status == "SUCCESS"
+
+
+@pytest.mark.asyncio
+async def test_clean_shutdown_vs_user_cancel_and_media_runtime_refcount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from doc2lecture.engine.batch_queue import BatchQueueState
+    import doc2lecture.gateways.media_gateway as mg
+    from doc2lecture.server.jobs import JobManager, JobRecord
+
+    # 1. Clean restart preserves auto_resume without tripping crash counter
+    bq = BatchQueueState(
+        project_id="restart_proj",
+        status="RUNNING",
+        lesson_ids=["L001", "L002"],
+        current_lesson_id="L001",
+        auto_resume=True,
+        clean_shutdown=True,
+    )
+    for _ in range(5):
+        bq.clean_shutdown = True
+        ok, note = bq.register_clean_restart()
+        assert ok is True
+        assert bq.crash_restart_count == 0
+        assert "L001" in note
+
+    # 2. JobManager.shutdown() cancels running task WITHOUT setting cancel_requested_by_user
+    jm = JobManager(projects_root=tmp_path)
+    never = asyncio.Event()
+    saw_user_cancel: list[bool] = []
+
+    async def _worker(job: JobRecord) -> dict[str, Any]:
+        try:
+            await never.wait()
+            return {}
+        except asyncio.CancelledError:
+            saw_user_cancel.append(job.cancel_requested_by_user)
+            raise
+
+    j = jm.submit("project:restart_proj", "restart_proj · 批量出片", _worker, kind="batch")
+    await asyncio.sleep(0.03)
+    await jm.shutdown(timeout_seconds=2.0)
+    assert saw_user_cancel == [False]
+    assert j.status == "CANCELLED"
+
+    # 3. LocalMediaRuntime refcount protects shared browser pool across concurrent jobs
+    shutdown_calls = 0
+
+    async def _fake_shutdown_browser_pool() -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+
+    monkeypatch.setattr(mg, "shutdown_browser_pool", _fake_shutdown_browser_pool)
+    monkeypatch.setattr(mg, "_ACTIVE_MEDIA_RUNTIMES", 0)
+    r1 = mg.LocalMediaRuntime()
+    r2 = mg.LocalMediaRuntime()
+    await r1.close()
+    assert shutdown_calls == 0  # r2 still active!
+    await r1.close()  # idempotent
+    assert shutdown_calls == 0
+    await r2.close()
+    assert shutdown_calls == 1
+
+
+def test_single_instance_lock_prevents_duplicate_server(tmp_path: Path) -> None:
+    from doc2lecture.server.instance_lock import InstanceAlreadyRunningError, SingleInstanceLock
+
+    lock1 = SingleInstanceLock(tmp_path, host="127.0.0.1", port=18765)
+    lock2 = SingleInstanceLock(tmp_path, host="127.0.0.1", port=18765)
+    lock1.acquire(replace=False, check_port=False)
+    try:
+        assert lock1.meta_path.exists()
+        with pytest.raises(InstanceAlreadyRunningError, match="已有 Doc2Lecture Web 实例"):
+            lock2.acquire(replace=False, check_port=False)
+    finally:
+        lock1.release()
+
+    # After release, second instance can acquire cleanly
+    lock2.acquire(replace=False, check_port=False)
+    lock2.release()
 
 
 def test_local_timezone_timestamps_in_logs_and_state(tmp_path: Path) -> None:

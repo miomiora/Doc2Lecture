@@ -368,7 +368,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             bq = BatchQueueState.load(pdir)
             if not bq or not bq.auto_resume or bq.status not in ("RUNNING", "WAITING_QUOTA"):
                 continue
-            should_resume, note = bq.register_crash_recovery(max_crashes_same_lesson=3)
+            was_clean_restart = bool(bq.clean_shutdown)
+            if was_clean_restart:
+                should_resume, note = bq.register_clean_restart()
+            else:
+                should_resume, note = bq.register_crash_recovery(max_crashes_same_lesson=3)
             bq.save(pdir)
             if not should_resume:
                 record_incident(
@@ -386,9 +390,18 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 note,
                 severity="info",
                 project_id=bq.project_id,
-                details={"remaining_count": len(rem), "next_lesson": rem[0]},
+                details={
+                    "remaining_count": len(rem),
+                    "next_lesson": rem[0],
+                    "clean_restart": was_clean_restart,
+                },
             )
             pid = bq.project_id
+            job_title = (
+                f"{pid} · 重启自动续跑 ({len(rem)} 课)"
+                if was_clean_restart
+                else f"{pid} · 断点自动续跑 ({len(rem)} 课)"
+            )
 
             async def _resume_worker(job: JobRecord, _pid: str = pid, _pdir: Path = pdir, _rem: list[str] = rem, _bq: BatchQueueState = bq, _note: str = note) -> dict[str, Any]:
                 job.log(f"🔄 {_note}", stage="project_auto", progress=5)
@@ -404,7 +417,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 )
 
             try:
-                jobs.submit(f"project:{pid}", f"{pid} · 断点自动续跑 ({len(rem)} 课)", _resume_worker)
+                jobs.submit(f"project:{pid}", job_title, _resume_worker, kind="batch", priority=0, queue_if_busy=False)
             except RuntimeError:
                 pass
 
@@ -417,7 +430,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         try:
             yield
         finally:
-            await jobs.stop_heartbeat_loop()
+            await jobs.shutdown()
 
     app = FastAPI(title="Doc2Lecture Local Web Studio", version="1.0.0", lifespan=_lifespan)
 
@@ -664,7 +677,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             }
 
         try:
-            rec = jobs.submit("system:download_models", f"下载 Qwen3 本地模型 ({', '.join(targets)})", _worker)
+            rec = jobs.submit(
+                "system:download_models",
+                f"下载 Qwen3 本地模型 ({', '.join(targets)})",
+                _worker,
+                kind="system",
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -1029,11 +1047,48 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     # -------------------------------------------------------------------------
     # Jobs
     # -------------------------------------------------------------------------
+    def _list_resumable_batches() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not proj_root.exists():
+            return out
+        for child in sorted(proj_root.iterdir()):
+            if not child.is_dir() or not (child / "project_status.json").exists():
+                continue
+            bq = BatchQueueState.load(child)
+            if not bq or bq.status == "COMPLETED":
+                continue
+            pid = bq.project_id or child.name
+            if jobs.active_job_for(f"project:{pid}") is not None:
+                continue
+            rem_with_failed = bq.remaining_lessons(include_failed=True)
+            if not rem_with_failed:
+                continue
+            plan_raw = _read_json_if_exists(child / "stage1_curriculum" / "curriculum_plan.json")
+            course_title = (plan_raw or {}).get("course_title") or pid
+            out.append(
+                {
+                    "project_id": pid,
+                    "course_title": course_title,
+                    "status": bq.status,
+                    "total_count": len(bq.lesson_ids),
+                    "completed_count": len(bq.completed_lessons),
+                    "skipped_count": len(bq.skipped_lessons),
+                    "failed_count": len(bq.failed_lessons),
+                    "remaining_count": len(rem_with_failed),
+                    "current_lesson_id": bq.current_lesson_id,
+                    "halt_reason": bq.halt_reason,
+                    "updated_at": bq.updated_at,
+                }
+            )
+        return out
+
     @app.get("/api/jobs")
     async def list_jobs() -> dict[str, Any]:
         return {
-            "jobs": jobs.list_recent(30),
+            "jobs": jobs.list_recent(40),
             "active_jobs": [j.to_dict() for j in jobs.list_active()],
+            "queued_jobs": [j.to_dict() for j in jobs.list_queued()],
+            "resumable_batches": _list_resumable_batches(),
         }
 
     @app.get("/api/jobs/{job_id}")
@@ -1088,6 +1143,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     }
                 )
 
+        bq = BatchQueueState.load(pdir)
         return {
             "project_id": st.project_id,
             "course_title": course_title,
@@ -1104,6 +1160,9 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             "core_coverage": (cov_raw or {}).get("core", {}).get("coverage_rate"),
             "lessons": lessons_summary,
             "active_job": (jobs.active_job_for(f"project:{st.project_id}").to_dict() if jobs.active_job_for(f"project:{st.project_id}") else None),
+            "active_lesson_jobs": [j.to_dict() for j in jobs.active_lesson_jobs_for_project(st.project_id)],
+            "queued_jobs": [j.to_dict() for j in jobs.queued_jobs_for_project(st.project_id)],
+            "batch_queue": bq.model_dump() if bq else None,
         }
 
     @app.get("/api/projects")
@@ -1244,12 +1303,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
     @app.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str) -> dict[str, Any]:
         pdir = _project_dir(project_id)
-        running = jobs.active_jobs_for_project(project_id)
+        running = jobs.active_jobs_for_project(project_id) + jobs.queued_jobs_for_project(project_id)
         if running:
             titles = "、".join(r.title for r in running[:3])
             raise HTTPException(
                 status_code=409,
-                detail=f"项目 '{project_id}' 当前有正在运行的任务（{titles}），请先取消任务后再删除。",
+                detail=f"项目 '{project_id}' 当前有正在运行或排队中的任务（{titles}），请先取消任务后再删除。",
             )
         shutil.rmtree(pdir)
         return {"status": "ok", "deleted_project_id": project_id}
@@ -1371,6 +1430,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="队列中已无待继续或失败待重试的课时。")
         bq.status = "RUNNING"
         bq.auto_resume = True
+        bq.clean_shutdown = False
         bq.halt_reason = ""
         bq.crash_restart_count = 0
         bq.save(pdir)
@@ -1393,7 +1453,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             )
 
         try:
-            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 恢复批量出片 ({len(rem)} 课)", _worker)
+            rec = jobs.submit(
+                f"project:{project_id}",
+                f"{project_id} · 恢复批量出片 ({len(rem)} 课)",
+                _worker,
+                kind="batch",
+                priority=0,
+                queue_if_busy=False,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -1494,6 +1561,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         total = max(1, len(lesson_ids))
         span = max(1, 100 - progress_start)
 
+        job.kind = "batch"
         bq = existing_queue or BatchQueueState(
             project_id=project_id,
             status="RUNNING",
@@ -1504,6 +1572,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         )
         bq.status = "RUNNING"
         bq.auto_resume = True
+        bq.clean_shutdown = False
         bq.halt_reason = ""
         bq.save(pdir)
 
@@ -1520,6 +1589,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     reason = f"本地磁盘剩余空间不足（仅剩 {free_gb:.2f} GB < 2.0 GB），已自动熔断暂停批量队列。"
                     bq.status = "HALTED"
                     bq.auto_resume = False
+                    bq.clean_shutdown = False
                     bq.halt_reason = reason
                     bq.save(pdir)
                     record_incident("disk_space_low", reason, severity="critical", project_id=project_id, lesson_id=lid)
@@ -1530,6 +1600,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 if ProjectStatus.load(pdir).execution_mode == "semi_auto":
                     bq.status = "PAUSED"
                     bq.auto_resume = False
+                    bq.clean_shutdown = False
                     bq.current_lesson_id = None
                     bq.save(pdir)
                     job.log(
@@ -1546,30 +1617,31 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         "message": f"已按切换后的半自动模式暂停（已完成 {len(delivered)} 节新出片，待续课时：{lid}）。",
                     }
 
-                video_file = ldir / "stage4_production" / "delivery" / "lesson.mp4"
-                if not force and video_file.exists():
-                    skipped_delivered.append(lid)
-                    bq.mark_lesson_skipped(lid)
-                    bq.save(pdir)
-                    job.log(f"[{idx}/{total}] {lid} 已有成片，自动跳过", stage="project_auto", progress=min(99, base_p + per_lesson))
-                    continue
-
-                bq.mark_lesson_started(lid)
-                bq.save(pdir)
-
-                # Reload live config per lesson so mid-batch Web Settings changes take effect immediately
-                cfg = load_app_config(project_dir=pdir)
-                llm = OpenAICompatClient(cfg.llm)
-                media.tts_config = cfg.tts
-                media.asr_config = cfg.asr
-                media.llm_config = cfg.llm
-
-                ls = LessonStatus.load_or_create(project_id, lid, ldir)
-                ls.execution_mode = "auto"
-                ls.storyboard_mode = sb_mode
-                ls.save(ldir)
-
+                await jobs.acquire_batch_lesson(job, project_id, lid)
                 try:
+                    video_file = ldir / "stage4_production" / "delivery" / "lesson.mp4"
+                    if not force and video_file.exists():
+                        skipped_delivered.append(lid)
+                        bq.mark_lesson_skipped(lid)
+                        bq.save(pdir)
+                        job.log(f"[{idx}/{total}] {lid} 已有成片，自动跳过", stage="project_auto", progress=min(99, base_p + per_lesson))
+                        continue
+
+                    bq.mark_lesson_started(lid)
+                    bq.save(pdir)
+
+                    # Reload live config per lesson so mid-batch Web Settings changes take effect immediately
+                    cfg = load_app_config(project_dir=pdir)
+                    llm = OpenAICompatClient(cfg.llm)
+                    media.tts_config = cfg.tts
+                    media.asr_config = cfg.asr
+                    media.llm_config = cfg.llm
+
+                    ls = LessonStatus.load_or_create(project_id, lid, ldir)
+                    ls.execution_mode = "auto"
+                    ls.storyboard_mode = sb_mode
+                    ls.save(ldir)
+
                     # Stage 2
                     has_s2 = (ldir / "stage2_script" / "script_final.json").exists()
                     if force or not has_s2:
@@ -1586,6 +1658,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
                         bq.status = "PAUSED"
                         bq.auto_resume = False
+                        bq.clean_shutdown = False
                         bq.current_lesson_id = None
                         bq.save(pdir)
                         job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 2 完成后暂停等待审校", stage="stage2")
@@ -1622,6 +1695,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     if ProjectStatus.load(pdir).execution_mode == "semi_auto" or ls.execution_mode == "semi_auto":
                         bq.status = "PAUSED"
                         bq.auto_resume = False
+                        bq.clean_shutdown = False
                         bq.current_lesson_id = None
                         bq.save(pdir)
                         job.log(f"⏸ 已切换为半自动步进，在 {lid} Stage 3 完成后暂停等待审校", stage="stage3")
@@ -1661,20 +1735,18 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         progress=min(99, base_p + per_lesson),
                     )
                 except asyncio.CancelledError:
-                    bq.status = "PAUSED"
-                    bq.auto_resume = False
-                    bq.current_lesson_id = None
-                    bq.save(pdir)
                     raise
                 except FatalLLMAuthError as auth_exc:
                     bq.status = "HALTED"
                     bq.auto_resume = False
+                    bq.clean_shutdown = False
                     bq.halt_reason = str(auth_exc)
                     bq.save(pdir)
                     raise
                 except QuotaWaitExhaustedError as q_exc:
                     bq.status = "PAUSED"
                     bq.auto_resume = True
+                    bq.clean_shutdown = False
                     bq.halt_reason = str(q_exc)
                     bq.save(pdir)
                     raise
@@ -1700,14 +1772,30 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     if len(lesson_ids) == 1:
                         bq.status = "COMPLETED_WITH_ERRORS"
                         bq.auto_resume = False
+                        bq.clean_shutdown = False
                         bq.save(pdir)
                         raise
                     continue
+                finally:
+                    jobs.release_batch_lesson(job, project_id, lid)
+        except asyncio.CancelledError:
+            if job.cancel_requested_by_user:
+                bq.status = "PAUSED"
+                bq.auto_resume = False
+                bq.clean_shutdown = False
+                bq.current_lesson_id = None
+            else:
+                bq.status = "RUNNING"
+                bq.auto_resume = True
+                bq.clean_shutdown = True
+            bq.save(pdir)
+            raise
         finally:
             await media.close()
 
         bq.status = "COMPLETED_WITH_ERRORS" if (failed_map or bq.failed_lessons) else "COMPLETED"
         bq.auto_resume = False
+        bq.clean_shutdown = False
         bq.current_lesson_id = None
         bq.save(pdir)
 
@@ -1787,7 +1875,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         try:
             st_now = ProjectStatus.load(pdir)
             title = f"{project_id} · 全自动规划与出片" if st_now.execution_mode == "auto" else f"{project_id} · Stage 1 课程规划"
-            rec = jobs.submit(f"project:{project_id}", title, _worker)
+            rec = jobs.submit(f"project:{project_id}", title, _worker, kind="stage1", priority=0, queue_if_busy=False)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -1826,7 +1914,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             )
 
         try:
-            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 全自动出片 ({len(target_ids)} 课)", _worker)
+            rec = jobs.submit(
+                f"project:{project_id}",
+                f"{project_id} · 全自动出片 ({len(target_ids)} 课)",
+                _worker,
+                kind="batch",
+                priority=0,
+                queue_if_busy=False,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -2193,7 +2288,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             }
 
         try:
-            rec = jobs.submit(f"project:{project_id}", f"{project_id} · 按建议 {req.issue_id} 局部修订大纲", _worker)
+            rec = jobs.submit(
+                f"project:{project_id}",
+                f"{project_id} · 按建议 {req.issue_id} 局部修订大纲",
+                _worker,
+                kind="stage1",
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -2292,6 +2392,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 f"project:{project_id}",
                 f"{project_id} · 一键全部修订 ({len(open_issues)} 条) + A4 复审",
                 _worker,
+                kind="stage1",
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2340,7 +2441,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             }
 
         try:
-            rec = jobs.submit(f"project:{project_id}", f"{project_id} · A4 重新独立复审大纲", _worker)
+            rec = jobs.submit(
+                f"project:{project_id}",
+                f"{project_id} · A4 重新独立复审大纲",
+                _worker,
+                kind="stage1",
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -2397,7 +2503,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 ]
                 prev_file = next((c for c in preview_candidates if c.exists()), None)
                 a["preview_url"] = (
-                    f"/api/projects/{project_id}/lessons/{lesson_id}/media/asset/{prev_file.relative_to(s4 / 'assets').as_posix()}"
+                    f"/api/projects/{project_id}/lessons/{lesson_id}/media/asset/{prev_file.relative_to(s4 / 'assets').as_posix()}?t={int(prev_file.stat().st_mtime)}"
                     if prev_file
                     else None
                 )
@@ -2528,6 +2634,9 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 if jobs.active_job_for(f"lesson:{project_id}:{lesson_id}")
                 else None
             ),
+            "queued_jobs": [
+                j.to_dict() for j in jobs.queued_jobs_for_scope(f"lesson:{project_id}:{lesson_id}")
+            ],
             "latest_job": latest_lesson_job.to_dict() if latest_lesson_job else None,
             "project_active_job": (
                 proj_active_job.to_dict()
@@ -2849,7 +2958,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 if req.action == "run_all" and ls.execution_mode == "auto"
                 else f"{lesson_id} · {req.action}"
             )
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", job_label, _worker)
+            rec = jobs.submit(
+                f"lesson:{project_id}:{lesson_id}",
+                job_label,
+                _worker,
+                kind="lesson",
+                priority=5,
+                queue_if_busy=True,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -2917,7 +3033,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             return {"version": revised.version, "message": f"讲稿已按意见修订至 v{revised.version}"}
 
         try:
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · AI 局部修订讲稿", _worker)
+            rec = jobs.submit(
+                f"lesson:{project_id}:{lesson_id}",
+                f"{lesson_id} · AI 局部修订讲稿",
+                _worker,
+                kind="lesson",
+                priority=8,
+                queue_if_busy=True,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -3008,7 +3131,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 await media.close()
 
         try:
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · 重配 {req.paragraph_id}", _worker)
+            rec = jobs.submit(
+                f"lesson:{project_id}:{lesson_id}",
+                f"{lesson_id} · 重配 {req.paragraph_id}",
+                _worker,
+                kind="lesson",
+                priority=8,
+                queue_if_busy=True,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -3128,14 +3258,29 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         lesson_id, asset_id, req.code, dur_s, spec.title, spec.remotion_style, spec.width, spec.height, cfg.video.fps, assets_dir
                     )
                 if req.recompose:
-                    job.log("单镜渲染成功，正在增量重新合成 MP4（复用其余已渲染镜头）...", stage="stage4")
-                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=False)
+                    job.log("单镜渲染成功，正在增量重新合成 MP4（复用其余已渲染镜头）...", stage="stage4", progress=70)
+                    await run_stage4_production(
+                        pdir,
+                        lesson_id,
+                        cfg,
+                        llm,
+                        media,
+                        force=False,
+                        on_progress=lambda m, pct=None: job.log(m, stage="stage4", progress=pct),
+                    )
                 return {"asset_id": asset_id, "message": f"资产 {asset_id} 源码已保存并完成重绘合成！"}
             finally:
                 await media.close()
 
         try:
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · 手改源码重绘 {asset_id}", _worker)
+            rec = jobs.submit(
+                f"lesson:{project_id}:{lesson_id}",
+                f"{lesson_id} · 手改源码重绘 {asset_id}",
+                _worker,
+                kind="redraw",
+                priority=10,
+                queue_if_busy=True,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()
@@ -3199,20 +3344,36 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         media=media,
                         force=True,
                         enable_vision_qa=cfg.pipeline.enable_vision_qa,
+                        on_status=lambda m: job.log(m, stage="stage4"),
                         enable_deterministic_card_templates=False,
                     )
                 if produced.render_status != "SUCCESS":
                     raise RuntimeError(f"单镜重绘失败：{produced.error_message}")
 
                 if req.recompose:
-                    job.log("单镜重绘成功，正在增量重新合成 MP4...", stage="stage4")
-                    await run_stage4_production(pdir, lesson_id, cfg, llm, media, force=False)
+                    job.log("单镜重绘成功，正在增量重新合成 MP4...", stage="stage4", progress=70)
+                    await run_stage4_production(
+                        pdir,
+                        lesson_id,
+                        cfg,
+                        llm,
+                        media,
+                        force=False,
+                        on_progress=lambda m, pct=None: job.log(m, stage="stage4", progress=pct),
+                    )
                 return {"asset_id": asset_id, "message": f"单镜 {asset_id} 已按修改意见重绘并增量合片完成！"}
             finally:
                 await media.close()
 
         try:
-            rec = jobs.submit(f"lesson:{project_id}:{lesson_id}", f"{lesson_id} · AI 重绘 {asset_id}", _worker)
+            rec = jobs.submit(
+                f"lesson:{project_id}:{lesson_id}",
+                f"{lesson_id} · AI 重绘 {asset_id}",
+                _worker,
+                kind="redraw",
+                priority=10,
+                queue_if_busy=True,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rec.to_dict()

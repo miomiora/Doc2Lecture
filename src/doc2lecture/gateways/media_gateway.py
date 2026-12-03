@@ -14,7 +14,9 @@ import asyncio
 import json
 import os
 import shutil
+import threading
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,32 @@ def _try_parse_json(text: str) -> Any:
     return None
 
 
+_LOOP_MOTION_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_LOOP_AUDIO_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_RUNTIME_REF_LOCK = threading.Lock()
+_ACTIVE_MEDIA_RUNTIMES = 0
+
+
+def _get_global_motion_lock() -> asyncio.Lock:
+    """Process-wide Remotion CLI serial lock bound to the active event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _LOOP_MOTION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_MOTION_LOCKS[loop] = lock
+    return lock
+
+
+def _get_global_audio_lock() -> asyncio.Lock:
+    """Process-wide local GPU TTS/ASR lock bound to the active event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _LOOP_AUDIO_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_AUDIO_LOCKS[loop] = lock
+    return lock
+
+
 class LocalMediaRuntime:
     """Zero-port media execution runtime (supports both local GPU Qwen3 and online cloud TTS/ASR)."""
 
@@ -84,14 +112,26 @@ class LocalMediaRuntime:
         asr_config: ASRConfig | None = None,
         llm_config: LLMConfig | None = None,
     ) -> None:
+        global _ACTIVE_MEDIA_RUNTIMES
         self.config = config or MediaServicesConfig()
         self.tts_config = tts_config or TTSConfig()
         self.asr_config = asr_config or ASRConfig()
         self.llm_config = llm_config
-        self._motion_lock = asyncio.Lock()
+        self._closed = False
+        with _RUNTIME_REF_LOCK:
+            _ACTIVE_MEDIA_RUNTIMES += 1
 
     async def close(self) -> None:
-        """Release browser pool and any resident local GPU model weights cleanly."""
+        """Release browser pool and any resident local GPU model weights once all concurrent runtimes finish."""
+        global _ACTIVE_MEDIA_RUNTIMES
+        should_release_shared = False
+        with _RUNTIME_REF_LOCK:
+            if not self._closed:
+                self._closed = True
+                _ACTIVE_MEDIA_RUNTIMES = max(0, _ACTIVE_MEDIA_RUNTIMES - 1)
+                should_release_shared = _ACTIVE_MEDIA_RUNTIMES == 0
+        if not should_release_shared:
+            return
         await shutdown_browser_pool()
         if self.tts_config.is_local():
             try:
@@ -256,25 +296,32 @@ class LocalMediaRuntime:
             if self.asr_config.is_local()
             else ("asr:disabled" if self.asr_config.is_disabled() else f"online:{self.asr_config.provider}:{self.asr_config.resolve_model()}")
         )
-        with runtime_heartbeat.track_inflight(
-            f"audio-{uuid.uuid4().hex[:8]}",
-            "audio",
-            f"TTS/ASR · {lesson_id} ({len(paragraphs)}段)",
-            scope_key=scope_key,
-            model=f"{tts_tag}+{asr_tag}",
-        ):
-            raw_manifest, raw_verify, raw_alignments = await run_local_audio_pipeline(
-                lesson_id=lesson_id,
-                script_items=script_items,
-                work_dir=archive_dir,
-                voice_id=voice_id,
-                gap_ms=gap_ms,
-                reuse_raw=reuse_raw,
-                unload_after=True,
-                tts_config=self.tts_config,
-                asr_config=self.asr_config,
-                llm_config=self.llm_config,
-            )
+        async def _run_audio() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            with runtime_heartbeat.track_inflight(
+                f"audio-{uuid.uuid4().hex[:8]}",
+                "audio",
+                f"TTS/ASR · {lesson_id} ({len(paragraphs)}段)",
+                scope_key=scope_key,
+                model=f"{tts_tag}+{asr_tag}",
+            ):
+                return await run_local_audio_pipeline(
+                    lesson_id=lesson_id,
+                    script_items=script_items,
+                    work_dir=archive_dir,
+                    voice_id=voice_id,
+                    gap_ms=gap_ms,
+                    reuse_raw=reuse_raw,
+                    unload_after=True,
+                    tts_config=self.tts_config,
+                    asr_config=self.asr_config,
+                    llm_config=self.llm_config,
+                )
+
+        if self.tts_config.is_local() or self.asr_config.is_local():
+            async with _get_global_audio_lock():
+                raw_manifest, raw_verify, raw_alignments = await _run_audio()
+        else:
+            raw_manifest, raw_verify, raw_alignments = await _run_audio()
 
         norm_paras = [
             AudioParagraphItem(
@@ -543,7 +590,7 @@ class LocalMediaRuntime:
 
         job = get_active_job()
         scope_key = getattr(job, "scope_key", "") if job is not None else ""
-        async with self._motion_lock:
+        async with _get_global_motion_lock():
             with runtime_heartbeat.track_inflight(
                 f"remotion-{uuid.uuid4().hex[:8]}",
                 "render",

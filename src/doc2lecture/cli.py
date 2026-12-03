@@ -497,8 +497,14 @@ def cmd_ui(
     port: Annotated[int, typer.Option("--port", "-p", help="本地 Web 界面端口")] = 8765,
     projects_root: Annotated[Path, typer.Option("--projects-root", help="课程项目根目录")] = Path("projects"),
     open_browser: Annotated[bool, typer.Option("--open/--no-open", help="启动后自动打开默认浏览器")] = True,
+    replace: Annotated[
+        bool,
+        typer.Option("--replace", help="若检测到已有实例在运行，自动优雅关闭旧实例并接管端口（批量进度将自动续跑）"),
+    ] = False,
 ) -> None:
     """启动单进程本地 Web 课程生产工坊（React TSX 界面 + 零端口进程内本地引擎）。"""
+    import os
+    import socket
     import threading
     import time
     import webbrowser
@@ -506,13 +512,26 @@ def cmd_ui(
     import uvicorn
 
     from doc2lecture.server.app import create_web_app
+    from doc2lecture.server.instance_lock import (
+        EXIT_CODE_ALREADY_RUNNING,
+        InstanceAlreadyRunningError,
+        SingleInstanceLock,
+    )
+
+    instance_lock = SingleInstanceLock(projects_root, host=host, port=port)
+    try:
+        instance_lock.acquire(replace=replace, check_port=True)
+    except InstanceAlreadyRunningError as exc:
+        console.print(Panel(f"[red]{exc}[/red]", title="阻止重复启动 Doc2Lecture Web 服务"))
+        raise typer.Exit(code=EXIT_CODE_ALREADY_RUNNING)
 
     url = f"http://{host}:{port}"
     console.print(
         Panel(
             f"本地 Web 工坊地址：[bold cyan]{url}[/bold cyan]\n"
             f"项目目录：{projects_root.resolve()}\n"
-            "架构模式：单进程 Web + 零端口进程内音视频引擎（按 Ctrl+C 停止）",
+            f"进程 PID：[bold]{os.getpid()}[/bold]（已启用单实例独占锁，重启后将自动续跑未完成批量队列）\n"
+            "架构模式：单进程 Web + 零端口进程内音视频引擎（按 Ctrl+C 优雅停止）",
             title="Doc2Lecture 本地知识网课工坊",
         )
     )
@@ -527,8 +546,38 @@ def cmd_ui(
 
         threading.Thread(target=_open_soon, daemon=True).start()
 
-    web_app = create_web_app(projects_root=projects_root)
-    uvicorn.run(web_app, host=host, port=port, log_level="info")
+    bound_sock: socket.socket | None = None
+    try:
+        web_app = create_web_app(projects_root=projects_root)
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE") and ":" not in host:
+            # Enforce kernel-level exclusive port ownership on Windows (overrides uvicorn's SO_REUSEADDR)
+            bound_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            bound_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                bound_sock.bind((host, port))
+                bound_sock.listen(128)
+            except OSError as exc:
+                bound_sock.close()
+                bound_sock = None
+                console.print(
+                    Panel(
+                        f"[red]端口 {host}:{port} 独占绑定失败（可能已有旧进程占用）：{exc}[/red]",
+                        title="端口冲突",
+                    )
+                )
+                raise typer.Exit(code=EXIT_CODE_ALREADY_RUNNING)
+            config = uvicorn.Config(web_app, host=host, port=port, log_level="info")
+            server = uvicorn.Server(config)
+            server.run(sockets=[bound_sock])
+        else:
+            uvicorn.run(web_app, host=host, port=port, log_level="info")
+    finally:
+        if bound_sock is not None:
+            try:
+                bound_sock.close()
+            except OSError:
+                pass
+        instance_lock.release()
 
 
 @app.command("watch")

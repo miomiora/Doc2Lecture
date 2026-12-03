@@ -42,6 +42,7 @@ class BatchQueueState(BaseModel):
     failed_lessons: dict[str, BatchLessonFailure] = Field(default_factory=dict)
     current_lesson_id: str | None = None
     auto_resume: bool = True
+    clean_shutdown: bool = False
     halt_reason: str = ""
     crash_restart_count: int = 0
     last_crash_lesson_id: str = ""
@@ -106,6 +107,18 @@ class BatchQueueState(BaseModel):
         if self.current_lesson_id == lesson_id:
             self.current_lesson_id = None
         return rec
+
+    def register_clean_restart(self) -> tuple[bool, str]:
+        """Called on startup when resuming a queue interrupted by an intentional app restart (Ctrl+C / --replace)."""
+        self.clean_shutdown = False
+        rem = self.remaining_lessons(include_failed=False)
+        if not rem:
+            self.status = "COMPLETED_WITH_ERRORS" if self.failed_lessons else "COMPLETED"
+            self.auto_resume = False
+            self.current_lesson_id = None
+            return False, "队列已无剩余待产课时。"
+        cur = self.current_lesson_id or rem[0]
+        return True, f"检测到重启前有未完成的批量任务，已自动续跑剩余 {len(rem)} 节课时（继续：{cur}）。"
 
     def register_crash_recovery(self, max_crashes_same_lesson: int = 3) -> tuple[bool, str]:
         """Called on server startup when auto-resuming a previously interrupted RUNNING queue.

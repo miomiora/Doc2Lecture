@@ -176,6 +176,9 @@ def run_watchdog_loop(
                 if exit_code == 0:
                     _emit("[Watchdog] d2l ui 正常退出（exit=0），守护结束。")
                     return 0
+                if exit_code == 3:
+                    _emit("[Watchdog] ⛔ 检测到已有另一个 Doc2Lecture Web 实例在运行（端口或目录锁冲突），停止守护以避免重复启动。")
+                    return 3
                 tail = tail_file_lines(server_log_path, 30)
                 record_incident(
                     "process_crash",
