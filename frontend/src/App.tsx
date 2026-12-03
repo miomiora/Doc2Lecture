@@ -54,14 +54,6 @@ function AppShell() {
     }
   }, [toast]);
 
-  useEffect(() => {
-    void refreshProjects();
-    void refreshEnv(false);
-    return () => {
-      stopPollerRef.current?.();
-    };
-  }, [refreshProjects, refreshEnv]);
-
   // Keep sidebar lessons synced with selected project
   useEffect(() => {
     if (!currentProjectId) {
@@ -114,6 +106,32 @@ function AppShell() {
     },
     [refreshProjects, toast],
   );
+
+  useEffect(() => {
+    void refreshProjects();
+    void refreshEnv(false);
+    // Auto-attach global job banner to any active backend job on page load / refresh
+    void (async () => {
+      try {
+        const res = await apiRequest<{ jobs?: JobRecord[]; active_jobs?: JobRecord[] }>('/api/jobs');
+        const activeList =
+          res.active_jobs && res.active_jobs.length > 0
+            ? res.active_jobs
+            : (res.jobs || []).filter(
+                (j) =>
+                  j.status === 'RUNNING' || j.status === 'PENDING' || j.status === 'WAITING_QUOTA',
+              );
+        if (activeList.length > 0) {
+          trackJob(activeList[0]);
+        }
+      } catch {
+        // ignore initial jobs check failure quietly
+      }
+    })();
+    return () => {
+      stopPollerRef.current?.();
+    };
+  }, [refreshProjects, refreshEnv, trackJob]);
 
   const cancelJob = useCallback(
     async (jobId: string) => {

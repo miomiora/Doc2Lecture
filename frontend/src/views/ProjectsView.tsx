@@ -531,8 +531,17 @@ export function ProjectsView({
                     }}
                   >
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{p.course_title}</div>
-                    {p.active_job && (p.active_job.status === 'RUNNING' || p.active_job.status === 'PENDING') ? (
-                      <Badge tone="blue">⏳ Stage 1 运行中</Badge>
+                    {p.active_job &&
+                    (p.active_job.status === 'RUNNING' ||
+                      p.active_job.status === 'PENDING' ||
+                      p.active_job.status === 'WAITING_QUOTA') ? (
+                      <Badge tone={p.active_job.status === 'WAITING_QUOTA' ? 'amber' : 'blue'}>
+                        {p.active_job.status === 'WAITING_QUOTA'
+                          ? '⏸ 额度冷却等待中'
+                          : p.active_job.stage === 'stage1'
+                            ? '⏳ Stage 1 运行中'
+                            : `⏳ ${p.active_job.title}`}
+                      </Badge>
                     ) : isAllDone ? (
                       <Badge tone="green">✓ 全部 {p.lesson_count} 课已出片</Badge>
                     ) : p.lesson_count > 0 && !p.curriculum_approved ? (
@@ -631,7 +640,9 @@ export function ProjectsView({
                       title="删除此课程项目"
                       disabled={Boolean(
                         p.active_job &&
-                          (p.active_job.status === 'RUNNING' || p.active_job.status === 'PENDING'),
+                          (p.active_job.status === 'RUNNING' ||
+                            p.active_job.status === 'PENDING' ||
+                            p.active_job.status === 'WAITING_QUOTA'),
                       )}
                       icon={<Trash2 size={13} color="#DC2626" />}
                       onClick={() => setDeleteTarget(p)}

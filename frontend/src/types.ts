@@ -628,6 +628,8 @@ export interface LessonDetail {
   };
   active_job?: JobRecord | null;
   latest_job?: JobRecord | null;
+  project_active_job?: JobRecord | null;
+  batch_queue?: BatchQueueState | null;
   lesson_audit?: (AuditBucket & { by_step?: Record<string, AuditBucket> }) | null;
   step_models?: Record<string, StepModelBinding>;
 }

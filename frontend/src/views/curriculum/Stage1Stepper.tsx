@@ -119,9 +119,7 @@ export function Stage1Stepper({
   const st = computeStage1Statuses(detail, liveJob);
   const isFailed = Boolean(liveJob && liveJob.status === 'FAILED');
   const isCancelled = Boolean(liveJob && liveJob.status === 'CANCELLED');
-  const isSubJob = Boolean(
-    liveJob && (liveJob.stage === 'a4_revise' || liveJob.stage === 'a4_reaudit'),
-  );
+  const isStage1Job = Boolean(liveJob && (!liveJob.stage || liveJob.stage === 'stage1'));
   const displayPct =
     st.isRunning && typeof liveJob?.progress === 'number'
       ? liveJob.progress
@@ -253,9 +251,9 @@ export function Stage1Stepper({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 13, fontWeight: 700 }}>
                   {st.isRunning
-                    ? isSubJob
-                      ? `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
-                      : `Stage 1 正在后台执行（${displayPct}% · 已耗时 ${elapsedSec}s）· 点击下方任意阶段卡片可随时查看对应产物`
+                    ? isStage1Job
+                      ? `Stage 1 正在后台执行（${displayPct}% · 已耗时 ${elapsedSec}s）· 点击下方任意阶段卡片可随时查看对应产物`
+                      : `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
                     : isFailed
                       ? '任务执行中断（已完成步骤已缓存，可直接断点续跑）'
                       : '任务已手动取消（已完成步骤已缓存）'}

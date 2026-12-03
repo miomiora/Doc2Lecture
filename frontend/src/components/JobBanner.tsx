@@ -11,6 +11,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { formatLocalTime } from '../api/client';
 import type { JobRecord } from '../types';
 import { Button } from './Button';
 
@@ -44,7 +45,7 @@ export function JobBanner({ job, onDismiss, onCancel }: JobBannerProps) {
   const liveModelPrefix =
     liveModelName.startsWith('local:') ? '⚙ 本地' : liveModelName ? '🤖 LLM' : '';
   const summaryMsg = isWaitingQuota && job.quota_wait
-    ? `额度冷却等待中（第 ${job.quota_wait.attempt} 次探活 · 预计 ${job.quota_wait.next_probe_at.slice(11, 19)} UTC 探测恢复）`
+    ? `额度冷却等待中（第 ${job.quota_wait.attempt} 次探活 · 预计 ${formatLocalTime(job.quota_wait.next_probe_at)} 探测恢复）`
     : (job.result && typeof job.result.message === 'string' && job.result.message) ||
       job.error ||
       latestLog ||

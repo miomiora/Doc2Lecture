@@ -5,9 +5,11 @@ import {
   CheckCircle2,
   Clock,
   Loader2,
+  Play,
   Square,
   Terminal,
 } from 'lucide-react';
+import { formatLocalDateTime } from '../../api/client';
 import { Badge, Button, Card, ProgressBar } from '../../components';
 import type { JobRecord, LessonDetail } from '../../types';
 
@@ -15,6 +17,8 @@ export interface LessonLiveProgressCardProps {
   detail: LessonDetail;
   liveJob: JobRecord | null;
   onCancelJob: (jobId: string) => void;
+  onRetryFailed?: () => void;
+  disableRetry?: boolean;
 }
 
 function StepBadge({ status }: { status: 'done' | 'running' | 'failed' | 'pending' }) {
@@ -34,6 +38,8 @@ export function LessonLiveProgressCard({
   detail,
   liveJob,
   onCancelJob,
+  onRetryFailed,
+  disableRetry = false,
 }: LessonLiveProgressCardProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [heartbeatAgeSec, setHeartbeatAgeSec] = useState<number | null>(null);
@@ -335,7 +341,7 @@ export function LessonLiveProgressCard({
           </div>
         </div>
 
-        {isRunning && (
+        {isRunning ? (
           <Button
             size="sm"
             variant="danger"
@@ -344,7 +350,22 @@ export function LessonLiveProgressCard({
           >
             取消任务
           </Button>
-        )}
+        ) : (isFailed || isCancelled) && onRetryFailed ? (
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={disableRetry}
+            icon={<Play size={12} />}
+            title={
+              disableRetry
+                ? '当前项目级批量任务正在运行，请等待完成或先取消批量任务后再重试本课'
+                : '从断点续跑本课（已成功渲染的镜头与配音将自动缓存复用，仅重跑失败镜头）'
+            }
+            onClick={onRetryFailed}
+          >
+            断点续跑（复用已渲染镜头）
+          </Button>
+        ) : null}
       </div>
 
       {/* Quota Cooldown Banner */}
@@ -362,7 +383,7 @@ export function LessonLiveProgressCard({
             ⏸ 模型额度/限流冷却挂机中（窗口恢复后将自动从断点续跑，无需重启）
           </div>
           <div className="mono" style={{ fontSize: 12, color: '#78350F' }}>
-            模型：{quotaWait.model || '-'} · 第 {quotaWait.attempt} 次等待（本轮间隔 {quotaWait.wait_seconds}s，下次探活 {quotaWait.next_probe_at}）
+            模型：{quotaWait.model || '-'} · 第 {quotaWait.attempt} 次等待（本轮间隔 {quotaWait.wait_seconds}s，下次探活 {formatLocalDateTime(quotaWait.next_probe_at)}）
           </div>
           <div className="card-sub" style={{ marginTop: 2 }}>
             触发原因：{quotaWait.reason}

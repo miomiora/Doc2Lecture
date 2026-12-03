@@ -7,7 +7,7 @@ import {
   FolderOpen,
   RefreshCw,
 } from 'lucide-react';
-import { apiRequest, formatDurationMs } from '../api/client';
+import { apiRequest, formatDurationMs, formatLocalDateTime } from '../api/client';
 import type {
   LessonUsageReport,
   ProjectAuditSummary,
@@ -638,7 +638,7 @@ export function ProjectExportModal({
                 </div>
                 <div>
                   <strong>导出时间：</strong>
-                  {manifest.exported_at} · 新复制 {manifest.copied_count} 节 / 复用未变 {manifest.reused_count} 节 ·
+                  {formatLocalDateTime(manifest.exported_at)} · 新复制 {manifest.copied_count} 节 / 复用未变 {manifest.reused_count} 节 ·
                   项目总计 {fmtTok(manifest.project_totals.total_tokens)} tokens（{manifest.project_totals.calls} 次调用）
                 </div>
               </div>

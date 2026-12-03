@@ -96,7 +96,7 @@ export function StudioView({
         onProjectDetailLoaded(projDetail);
         setDetail(lessonDetail);
 
-        const aj = lessonDetail.active_job;
+        const aj = lessonDetail.active_job || lessonDetail.project_active_job;
         if (
           aj &&
           (aj.status === 'RUNNING' || aj.status === 'PENDING' || aj.status === 'WAITING_QUOTA') &&
@@ -130,9 +130,30 @@ export function StudioView({
   );
 
   const lessonScopeKey = effectivePid && effectiveLid ? `lesson:${effectivePid}:${effectiveLid}` : '';
+  const projectScopeKey = effectivePid ? `project:${effectivePid}` : '';
+  const projectActiveJob: JobRecord | null =
+    (activeGlobalJob &&
+    activeGlobalJob.scope_key === projectScopeKey &&
+    (activeGlobalJob.status === 'RUNNING' ||
+      activeGlobalJob.status === 'PENDING' ||
+      activeGlobalJob.status === 'WAITING_QUOTA')
+      ? activeGlobalJob
+      : null) ||
+    (detail?.project_active_job &&
+    (detail.project_active_job.status === 'RUNNING' ||
+      detail.project_active_job.status === 'PENDING' ||
+      detail.project_active_job.status === 'WAITING_QUOTA')
+      ? detail.project_active_job
+      : null);
+  const isBatchProducingThisLesson = Boolean(
+    projectActiveJob &&
+      effectiveLid &&
+      detail?.batch_queue?.current_lesson_id === effectiveLid,
+  );
   const lessonLiveJob =
     (activeGlobalJob && activeGlobalJob.scope_key === lessonScopeKey ? activeGlobalJob : null) ||
     detail?.active_job ||
+    (isBatchProducingThisLesson ? projectActiveJob : null) ||
     detail?.latest_job ||
     null;
   const isLessonRunning = Boolean(
@@ -598,10 +619,70 @@ export function StudioView({
               }}
             />
 
+            {projectActiveJob && !isBatchProducingThisLesson && (
+              <Card
+                style={{
+                  marginBottom: 14,
+                  padding: '11px 14px',
+                  borderColor: projectActiveJob.status === 'WAITING_QUOTA' ? '#F59E0B' : '#93C5FD',
+                  background: projectActiveJob.status === 'WAITING_QUOTA' ? '#FFFBEB' : '#EFF6FF',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>
+                      ⚡ 后台批量生产仍在正常运行（未堵塞）：{projectActiveJob.title}
+                    </div>
+                    <div className="mono card-sub" style={{ marginTop: 2 }}>
+                      当前正在处理：
+                      {detail.batch_queue?.current_lesson_id || projectActiveJob.stage || '队列任务'} ·
+                      状态：{projectActiveJob.status} · 最新日志：
+                      {projectActiveJob.logs?.[projectActiveJob.logs.length - 1] ||
+                        projectActiveJob.message ||
+                        '运行中…'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {detail.batch_queue?.current_lesson_id && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() =>
+                          onSelectTarget(detail.project_id, detail.batch_queue!.current_lesson_id!)
+                        }
+                      >
+                        查看当前生产课时 ({detail.batch_queue.current_lesson_id}) →
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      onClick={() =>
+                        onNavigate('curriculum', { projectId: detail.project_id })
+                      }
+                    >
+                      查看批量队列
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            )}
+
             <LessonLiveProgressCard
               detail={detail}
               liveJob={lessonLiveJob}
               onCancelJob={onCancelJob}
+              disableRetry={Boolean(projectActiveJob && !isBatchProducingThisLesson)}
+              onRetryFailed={() =>
+                void runAction(flags?.stage3_done ? 'run_stage4' : 'run_all', false, true)
+              }
             />
 
             {activeTab === 'stage2' && (
