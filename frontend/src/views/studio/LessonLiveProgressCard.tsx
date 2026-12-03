@@ -45,6 +45,7 @@ export function LessonLiveProgressCard({
   const [heartbeatAgeSec, setHeartbeatAgeSec] = useState<number | null>(null);
 
   const isWaitingQuota = Boolean(liveJob && liveJob.status === 'WAITING_QUOTA');
+  const isQueued = Boolean(liveJob && liveJob.status === 'QUEUED');
   const isRunning = Boolean(
     liveJob &&
       (liveJob.status === 'RUNNING' ||
@@ -74,7 +75,53 @@ export function LessonLiveProgressCard({
     return () => window.clearInterval(timer);
   }, [isRunning, liveJob?.created_at, liveJob?.heartbeat_at, liveJob?.updated_at]);
 
-  if (!liveJob || (!isRunning && !isFailed && !isCancelled)) return null;
+  if (!liveJob || (!isRunning && !isQueued && !isFailed && !isCancelled)) return null;
+
+  if (isQueued) {
+    return (
+      <Card
+        style={{
+          marginBottom: 18,
+          borderColor: '#F59E0B',
+          borderWidth: 1.5,
+          background: '#FFFBEB',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Clock size={17} color="#D97706" />
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 700, fontSize: 14 }}>
+                  排队等待中（第 {liveJob.queue_position ?? 1} 位）：{liveJob.title}
+                </span>
+                <Badge tone="amber">QUEUED</Badge>
+              </div>
+              <div className="mono card-sub" style={{ marginTop: 2 }}>
+                {liveJob.queued_reason || '等待前序任务释放后自动开始执行…'}
+              </div>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Square size={12} />}
+            onClick={() => onCancelJob(liveJob.job_id)}
+          >
+            取消排队
+          </Button>
+        </div>
+      </Card>
+    );
+  }
 
   const la = detail.live_artifacts;
   const curStage = liveJob.stage || detail.lesson_status.current_stage || '';

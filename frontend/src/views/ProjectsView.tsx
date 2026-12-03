@@ -9,6 +9,7 @@ import {
   FileText,
   FolderPlus,
   Pause,
+  Play,
   Plus,
   Trash2,
   UploadCloud,
@@ -56,6 +57,7 @@ export interface ProjectsViewProps {
   onRefreshEnv: (pingLlm?: boolean) => Promise<EnvHealth | null | void>;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
   onTrackJob: (job: JobRecord, onDone?: () => void) => void;
+  onResumeBatch?: (projectId: string) => void;
   onProjectDeleted: (projectId: string) => void;
 }
 
@@ -66,6 +68,7 @@ export function ProjectsView({
   onRefreshEnv,
   onNavigate,
   onTrackJob,
+  onResumeBatch,
   onProjectDeleted,
 }: ProjectsViewProps) {
   const { toast } = useToast();
@@ -532,6 +535,28 @@ export function ProjectsView({
                 .slice(0, 3)
                 .join(' + ');
 
+              const isProjectRunning = Boolean(
+                p.active_job &&
+                  (p.active_job.status === 'RUNNING' ||
+                    p.active_job.status === 'PENDING' ||
+                    p.active_job.status === 'WAITING_QUOTA'),
+              );
+              const activeLessonJobs = p.active_lesson_jobs || [];
+              const queuedProjectJobs = p.queued_jobs || [];
+              const bq = p.batch_queue || null;
+              const bqFailedCount = bq ? Object.keys(bq.failed_lessons || {}).length : 0;
+              const bqDoneCount = bq
+                ? (bq.completed_lessons?.length || 0) + (bq.skipped_lessons?.length || 0)
+                : 0;
+              const hasResumableBatch = Boolean(
+                !isProjectRunning &&
+                  bq &&
+                  bq.status !== 'COMPLETED' &&
+                  bq.lesson_ids.length > bqDoneCount,
+              );
+              const liveLessonId =
+                p.active_job?.active_lesson_id || bq?.current_lesson_id || '';
+
               return (
                 <Card key={p.project_id}>
                   <div
@@ -541,31 +566,43 @@ export function ProjectsView({
                       justifyContent: 'space-between',
                       gap: 8,
                       marginBottom: 10,
+                      flexWrap: 'wrap',
                     }}
                   >
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{p.course_title}</div>
-                    {p.active_job &&
-                    (p.active_job.status === 'RUNNING' ||
-                      p.active_job.status === 'PENDING' ||
-                      p.active_job.status === 'WAITING_QUOTA') ? (
-                      <Badge tone={p.active_job.status === 'WAITING_QUOTA' ? 'amber' : 'blue'}>
-                        {p.active_job.status === 'WAITING_QUOTA'
-                          ? '⏸ 额度冷却等待中'
-                          : p.active_job.stage === 'stage1'
-                            ? '⏳ Stage 1 运行中'
-                            : `⏳ ${p.active_job.title}`}
-                      </Badge>
-                    ) : isAllDone ? (
-                      <Badge tone="green">✓ 全部 {p.lesson_count} 课已出片</Badge>
-                    ) : p.lesson_count > 0 && !p.curriculum_approved ? (
-                      <Badge tone="amber">待人工审批大纲</Badge>
-                    ) : p.lesson_count > 0 ? (
-                      <Badge tone="green">
-                        ✓ 已出片 {p.delivered_count} / {p.lesson_count} 课
-                      </Badge>
-                    ) : (
-                      <Badge tone="gray">已解析 · 待规划 Stage 1</Badge>
-                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {isProjectRunning && p.active_job ? (
+                        <Badge tone={p.active_job.status === 'WAITING_QUOTA' ? 'amber' : 'blue'}>
+                          {p.active_job.status === 'WAITING_QUOTA'
+                            ? '⏸ 额度冷却等待中'
+                            : p.active_job.stage === 'stage1'
+                              ? '⏳ Stage 1 运行中'
+                              : liveLessonId
+                                ? `⏳ 批量出片中 · ${liveLessonId}`
+                                : `⏳ ${p.active_job.title}`}
+                        </Badge>
+                      ) : hasResumableBatch && bq ? (
+                        <Badge tone="amber">📦 批量队列：{bq.status}</Badge>
+                      ) : isAllDone ? (
+                        <Badge tone="green">✓ 全部 {p.lesson_count} 课已出片</Badge>
+                      ) : p.lesson_count > 0 && !p.curriculum_approved ? (
+                        <Badge tone="amber">待人工审批大纲</Badge>
+                      ) : p.lesson_count > 0 ? (
+                        <Badge tone="green">
+                          ✓ 已出片 {p.delivered_count} / {p.lesson_count} 课
+                        </Badge>
+                      ) : (
+                        <Badge tone="gray">已解析 · 待规划 Stage 1</Badge>
+                      )}
+                      {activeLessonJobs.length > 0 && (
+                        <Badge tone="green">
+                          🎨 单课并行中 ({activeLessonJobs[0].lesson_id || activeLessonJobs.length})
+                        </Badge>
+                      )}
+                      {queuedProjectJobs.length > 0 && (
+                        <Badge tone="amber">🕒 排队 {queuedProjectJobs.length}</Badge>
+                      )}
+                    </div>
                   </div>
 
                   <div className="card-sub" style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -582,6 +619,76 @@ export function ProjectsView({
                       tone={isAllDone ? 'green' : p.curriculum_approved ? 'blue' : 'amber'}
                     />
                   </div>
+
+                  {isProjectRunning && p.active_job && (
+                    <div
+                      className="para-card"
+                      style={{
+                        marginBottom: 10,
+                        padding: '8px 12px',
+                        background: p.active_job.status === 'WAITING_QUOTA' ? '#FFFBEB' : '#EFF6FF',
+                        borderColor: p.active_job.status === 'WAITING_QUOTA' ? '#FCD34D' : '#BFDBFE',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 0, flex: 1 }}>
+                        {p.active_job.message || p.active_job.title}
+                      </div>
+                      {liveLessonId && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() =>
+                            onNavigate('studio', { projectId: p.project_id, lessonId: liveLessonId })
+                          }
+                        >
+                          查看 {liveLessonId} →
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {hasResumableBatch && bq && (
+                    <div
+                      className="para-card"
+                      style={{
+                        marginBottom: 10,
+                        padding: '8px 12px',
+                        background: '#FFFBEB',
+                        borderColor: '#FCD34D',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: '#92400E' }}>
+                          📦 批量队列未完成（{bq.status}）
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: '#78350F' }}>
+                          已处理 {bqDoneCount}/{bq.lesson_ids.length} 课 · 剩余{' '}
+                          {bq.lesson_ids.length - bqDoneCount} 课
+                          {bqFailedCount > 0 ? `（含 ${bqFailedCount} 节失败待重试）` : ''}
+                        </div>
+                      </div>
+                      {onResumeBatch && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Play size={12} />}
+                          onClick={() => onResumeBatch(p.project_id)}
+                        >
+                          断点续跑批量
+                        </Button>
+                      )}
+                    </div>
+                  )}
 
                   {p.lessons.slice(0, 2).map((l) => (
                     <div
@@ -652,10 +759,9 @@ export function ProjectsView({
                       variant="ghost"
                       title="删除此课程项目"
                       disabled={Boolean(
-                        p.active_job &&
-                          (p.active_job.status === 'RUNNING' ||
-                            p.active_job.status === 'PENDING' ||
-                            p.active_job.status === 'WAITING_QUOTA'),
+                        isProjectRunning ||
+                          activeLessonJobs.length > 0 ||
+                          queuedProjectJobs.length > 0,
                       )}
                       icon={<Trash2 size={13} color="#DC2626" />}
                       onClick={() => setDeleteTarget(p)}

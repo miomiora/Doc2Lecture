@@ -41,6 +41,9 @@ export interface CurriculumViewProps {
   projectId: string | null;
   projects: ProjectSummary[];
   activeGlobalJob: JobRecord | null;
+  activeJobs?: JobRecord[];
+  queuedJobs?: JobRecord[];
+  jobEventTick?: number;
   onSelectProject: (projectId: string | null) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
   onNavigate: (view: ViewKey, opts?: { projectId?: string; lessonId?: string }) => void;
@@ -52,6 +55,9 @@ export function CurriculumView({
   projectId,
   projects,
   activeGlobalJob,
+  activeJobs = [],
+  queuedJobs: _queuedJobs = [],
+  jobEventTick = 0,
   onSelectProject,
   onProjectDetailLoaded,
   onNavigate,
@@ -173,6 +179,7 @@ export function CurriculumView({
 
   const scopeKey = effectivePid ? `project:${effectivePid}` : '';
   const projectLiveJob: JobRecord | null =
+    activeJobs.find((j) => j.scope_key === scopeKey) ||
     (activeGlobalJob && activeGlobalJob.scope_key === scopeKey ? activeGlobalJob : null) ||
     detail?.active_job ||
     detail?.latest_job ||
@@ -184,6 +191,13 @@ export function CurriculumView({
         projectLiveJob.status === 'PENDING' ||
         projectLiveJob.status === 'WAITING_QUOTA'),
   );
+
+  // Auto-refresh when a tracked or background job finishes
+  useEffect(() => {
+    if (jobEventTick > 0 && effectivePid) {
+      void loadDetail(true);
+    }
+  }, [jobEventTick, effectivePid, loadDetail]);
 
   // Gentle 5-second background polling ONLY while Stage 1 is running
   useEffect(() => {

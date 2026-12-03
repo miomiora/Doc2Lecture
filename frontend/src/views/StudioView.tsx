@@ -31,6 +31,9 @@ export interface StudioViewProps {
   lessonId: string | null;
   projects: ProjectSummary[];
   activeGlobalJob: JobRecord | null;
+  activeJobs?: JobRecord[];
+  queuedJobs?: JobRecord[];
+  jobEventTick?: number;
   onSelectProject: (projectId: string | null) => void;
   onSelectTarget: (projectId: string, lessonId: string) => void;
   onProjectDetailLoaded: (detail: ProjectDetail) => void;
@@ -44,6 +47,9 @@ export function StudioView({
   lessonId,
   projects,
   activeGlobalJob,
+  activeJobs = [],
+  queuedJobs = [],
+  jobEventTick = 0,
   onSelectProject,
   onSelectTarget,
   onProjectDetailLoaded,
@@ -132,6 +138,7 @@ export function StudioView({
   const lessonScopeKey = effectivePid && effectiveLid ? `lesson:${effectivePid}:${effectiveLid}` : '';
   const projectScopeKey = effectivePid ? `project:${effectivePid}` : '';
   const projectActiveJob: JobRecord | null =
+    activeJobs.find((j) => j.scope_key === projectScopeKey) ||
     (activeGlobalJob &&
     activeGlobalJob.scope_key === projectScopeKey &&
     (activeGlobalJob.status === 'RUNNING' ||
@@ -145,14 +152,29 @@ export function StudioView({
       detail.project_active_job.status === 'WAITING_QUOTA')
       ? detail.project_active_job
       : null);
+  const batchCurrentLessonId =
+    projectActiveJob?.active_lesson_id || detail?.batch_queue?.current_lesson_id || '';
   const isBatchProducingThisLesson = Boolean(
-    projectActiveJob &&
-      effectiveLid &&
-      detail?.batch_queue?.current_lesson_id === effectiveLid,
+    projectActiveJob && effectiveLid && batchCurrentLessonId === effectiveLid,
   );
-  const lessonLiveJob =
-    (activeGlobalJob && activeGlobalJob.scope_key === lessonScopeKey ? activeGlobalJob : null) ||
+  const lessonActiveJob: JobRecord | null =
+    activeJobs.find((j) => j.scope_key === lessonScopeKey) ||
+    (activeGlobalJob &&
+    activeGlobalJob.scope_key === lessonScopeKey &&
+    (activeGlobalJob.status === 'RUNNING' ||
+      activeGlobalJob.status === 'PENDING' ||
+      activeGlobalJob.status === 'WAITING_QUOTA')
+      ? activeGlobalJob
+      : null) ||
     detail?.active_job ||
+    null;
+  const lessonQueuedJobs: JobRecord[] =
+    queuedJobs.filter((j) => j.scope_key === lessonScopeKey).length > 0
+      ? queuedJobs.filter((j) => j.scope_key === lessonScopeKey)
+      : detail?.queued_jobs || [];
+  const lessonLiveJob =
+    lessonActiveJob ||
+    lessonQueuedJobs[0] ||
     (isBatchProducingThisLesson ? projectActiveJob : null) ||
     detail?.latest_job ||
     null;
@@ -162,6 +184,13 @@ export function StudioView({
         lessonLiveJob.status === 'PENDING' ||
         lessonLiveJob.status === 'WAITING_QUOTA'),
   );
+
+  // Auto-refresh lesson detail whenever any background job (e.g. parallel redraw) completes
+  useEffect(() => {
+    if (jobEventTick > 0 && effectivePid && effectiveLid) {
+      void loadLesson(true);
+    }
+  }, [jobEventTick, effectivePid, effectiveLid, loadLesson]);
 
   useEffect(() => {
     attachedJobIdRef.current = null;
@@ -247,7 +276,14 @@ export function StudioView({
         },
       );
       attachedJobIdRef.current = job.job_id;
-      toast(`任务已启动：${job.title}`, 'info');
+      if (job.status === 'QUEUED') {
+        toast(
+          `已加入任务队列（第 ${job.queue_position ?? 1} 位）：${job.queued_reason || job.title}`,
+          'amber',
+        );
+      } else {
+        toast(`任务已启动：${job.title}`, 'info');
+      }
       onTrackJob(job, () => {
         setUserPickedTab(false);
         void loadLesson(true);
@@ -639,11 +675,11 @@ export function StudioView({
                 >
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 13 }}>
-                      ⚡ 后台批量生产仍在正常运行（未堵塞）：{projectActiveJob.title}
+                      ⚡ 后台批量出片正在运行：{projectActiveJob.title}（本课可随时直接单镜重绘或加入队列）
                     </div>
                     <div className="mono card-sub" style={{ marginTop: 2 }}>
-                      当前正在处理：
-                      {detail.batch_queue?.current_lesson_id || projectActiveJob.stage || '队列任务'} ·
+                      批量当前课时：
+                      {batchCurrentLessonId || projectActiveJob.stage || '队列任务'} ·
                       状态：{projectActiveJob.status} · 最新日志：
                       {projectActiveJob.logs?.[projectActiveJob.logs.length - 1] ||
                         projectActiveJob.message ||
@@ -651,15 +687,15 @@ export function StudioView({
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    {detail.batch_queue?.current_lesson_id && (
+                    {batchCurrentLessonId && (
                       <Button
                         size="sm"
                         variant="primary"
                         onClick={() =>
-                          onSelectTarget(detail.project_id, detail.batch_queue!.current_lesson_id!)
+                          onSelectTarget(detail.project_id, batchCurrentLessonId)
                         }
                       >
-                        查看当前生产课时 ({detail.batch_queue.current_lesson_id}) →
+                        查看当前生产课时 ({batchCurrentLessonId}) →
                       </Button>
                     )}
                     <Button
@@ -679,7 +715,7 @@ export function StudioView({
               detail={detail}
               liveJob={lessonLiveJob}
               onCancelJob={onCancelJob}
-              disableRetry={Boolean(projectActiveJob && !isBatchProducingThisLesson)}
+              disableRetry={isBatchProducingThisLesson}
               onRetryFailed={() =>
                 void runAction(flags?.stage3_done ? 'run_stage4' : 'run_all', false, true)
               }
@@ -712,6 +748,7 @@ export function StudioView({
               <Stage4ProductionPanel
                 detail={detail}
                 isRunning={isLessonRunning}
+                queuedJobs={lessonQueuedJobs}
                 onReload={() => loadLesson(true)}
                 onRunAction={(act, force) => runAction(act, force)}
                 onSwitchStoryboardMode={(targetMode) =>

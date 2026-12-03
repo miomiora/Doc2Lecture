@@ -6,6 +6,7 @@ export type TTSProvider = 'local' | 'openai_compat' | 'dashscope' | 'minimax';
 export type ASRProvider = 'local' | 'openai_compat' | 'dashscope' | 'disabled';
 export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high' | 'max';
 export type JobStatus =
+  | 'QUEUED'
   | 'PENDING'
   | 'RUNNING'
   | 'WAITING_QUOTA'
@@ -218,6 +219,13 @@ export interface JobRecord {
   scope_key: string;
   title: string;
   status: JobStatus;
+  kind?: string;
+  project_id?: string;
+  lesson_id?: string;
+  active_lesson_id?: string;
+  priority?: number;
+  queued_reason?: string;
+  queue_position?: number | null;
   stage?: string;
   progress?: number | null;
   message?: string;
@@ -235,6 +243,27 @@ export interface JobRecord {
   logs: string[];
   result?: Record<string, unknown> | null;
   error?: string | null;
+}
+
+export interface ResumableBatchSummary {
+  project_id: string;
+  course_title: string;
+  status: string;
+  total_count: number;
+  completed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  remaining_count: number;
+  current_lesson_id?: string | null;
+  halt_reason?: string;
+  updated_at?: string;
+}
+
+export interface JobsSnapshotResponse {
+  jobs: JobRecord[];
+  active_jobs: JobRecord[];
+  queued_jobs: JobRecord[];
+  resumable_batches: ResumableBatchSummary[];
 }
 
 export interface SourceFileSummary {
@@ -274,6 +303,9 @@ export interface ProjectSummary {
   core_coverage?: number | null;
   lessons: ProjectLessonSummary[];
   active_job?: JobRecord | null;
+  active_lesson_jobs?: JobRecord[];
+  queued_jobs?: JobRecord[];
+  batch_queue?: BatchQueueState | null;
   latest_job?: JobRecord | null;
 }
 
@@ -643,6 +675,7 @@ export interface LessonDetail {
     srt_text: string;
   };
   active_job?: JobRecord | null;
+  queued_jobs?: JobRecord[];
   latest_job?: JobRecord | null;
   project_active_job?: JobRecord | null;
   batch_queue?: BatchQueueState | null;

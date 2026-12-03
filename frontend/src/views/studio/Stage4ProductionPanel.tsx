@@ -17,6 +17,7 @@ type SpeedRate = '1.0' | '1.25' | '1.5';
 export interface Stage4ProductionPanelProps {
   detail: LessonDetail;
   isRunning?: boolean;
+  queuedJobs?: JobRecord[];
   onReload: () => Promise<void>;
   onRunAction: (action: 'run_stage4', force?: boolean) => Promise<void>;
   onSwitchStoryboardMode?: (targetMode: StoryboardMode) => Promise<void>;
@@ -26,6 +27,7 @@ export interface Stage4ProductionPanelProps {
 export function Stage4ProductionPanel({
   detail,
   isRunning = false,
+  queuedJobs = [],
   onReload,
   onRunAction,
   onSwitchStoryboardMode,
@@ -135,7 +137,14 @@ export function Stage4ProductionPanel({
         },
       );
       setCodeModalOpen(false);
-      toast(`已提交手改源码重绘 ${selectedAsset.asset_id} 并增量合片`, 'info');
+      if (job.status === 'QUEUED') {
+        toast(
+          `已加入任务队列（第 ${job.queue_position ?? 1} 位）：${job.queued_reason || `等待手改源码重绘 ${selectedAsset.asset_id}`}`,
+          'amber',
+        );
+      } else {
+        toast(`已开始手改源码重绘 ${selectedAsset.asset_id}（完成后自动增量合片并刷新）`, 'info');
+      }
       onTrackJob(job, () => void onReload());
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -160,7 +169,14 @@ export function Stage4ProductionPanel({
         },
       );
       setRedrawFeedback('');
-      toast(`已提交 AI 单镜重绘 ${selectedAsset.asset_id}（复用其余已渲染镜头）`, 'info');
+      if (job.status === 'QUEUED') {
+        toast(
+          `已加入任务队列（第 ${job.queue_position ?? 1} 位）：${job.queued_reason || `等待重绘 ${selectedAsset.asset_id}`}`,
+          'amber',
+        );
+      } else {
+        toast(`已开始 AI 单镜重绘 ${selectedAsset.asset_id}（与后台批量任务独立并行，完成后自动刷新）`, 'info');
+      }
       onTrackJob(job, () => void onReload());
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -393,7 +409,14 @@ export function Stage4ProductionPanel({
                     value={redrawFeedback}
                     onChange={(e) => setRedrawFeedback(e.target.value)}
                   />
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                    {queuedJobs.length > 0 ? (
+                      <Badge tone="amber">🕒 本课有 {queuedJobs.length} 个重绘/任务排队中</Badge>
+                    ) : (
+                      <span className="card-sub" style={{ fontSize: 11 }}>
+                        批量出片运行中也可直接提交，非当前生产课将独立并行执行
+                      </span>
+                    )}
                     <Button
                       variant="primary"
                       size="sm"

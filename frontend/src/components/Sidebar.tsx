@@ -2,6 +2,7 @@ import {
   CheckCircle2,
   Clapperboard,
   FolderKanban,
+  Layers,
   ListChecks,
   Play,
   SlidersHorizontal,
@@ -18,6 +19,11 @@ export interface SidebarProps {
   onSelectProject: (projectId: string | null) => void;
   lessons: ProjectLessonSummary[];
   env: EnvHealth | null;
+  activeJobCount?: number;
+  queuedJobCount?: number;
+  resumableBatchCount?: number;
+  taskCenterOpen?: boolean;
+  onToggleTaskCenter?: () => void;
 }
 
 const NAV_ITEMS: Array<{ key: ViewKey; label: string; icon: typeof FolderKanban }> = [
@@ -36,6 +42,11 @@ export function Sidebar({
   onSelectProject,
   lessons,
   env,
+  activeJobCount = 0,
+  queuedJobCount = 0,
+  resumableBatchCount = 0,
+  taskCenterOpen = false,
+  onToggleTaskCenter,
 }: SidebarProps) {
   const ttsComp = env?.components.find((c) => c.id === 'tts' || c.id === 'qwen3-tts');
   const asrComp = env?.components.find((c) => c.id === 'asr' || c.id === 'qwen3-asr+aligner');
@@ -165,6 +176,32 @@ export function Sidebar({
           </div>
         ) : null}
       </div>
+
+      {onToggleTaskCenter && (
+        <button
+          type="button"
+          className={`nav-item ${taskCenterOpen ? 'active' : ''}`.trim()}
+          style={{
+            marginBottom: 8,
+            justifyContent: 'space-between',
+            border: '1px solid var(--border-subtle)',
+            background: activeJobCount > 0 ? 'var(--bg-highlight)' : undefined,
+          }}
+          onClick={onToggleTaskCenter}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Layers size={15} />
+            <span>任务队列中心</span>
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {activeJobCount > 0 && <Badge tone="blue">{activeJobCount} 运行</Badge>}
+            {queuedJobCount > 0 && <Badge tone="amber">{queuedJobCount} 排队</Badge>}
+            {activeJobCount === 0 && queuedJobCount === 0 && resumableBatchCount > 0 && (
+              <Badge tone="amber">{resumableBatchCount} 待续</Badge>
+            )}
+          </span>
+        </button>
+      )}
 
       <div className="engine-card">
         <div className="engine-card-top">
