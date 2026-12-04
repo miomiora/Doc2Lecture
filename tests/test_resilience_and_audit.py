@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -864,6 +865,9 @@ async def test_llm_client_hot_reload_and_client_pool_reuse(
             self.closed = True
 
     monkeypatch.setattr("doc2lecture.gateways.llm_client.AsyncOpenAI", _FakeAsyncOpenAI)
+    for k in list(os.environ.keys()):
+        if k.startswith(("D2L_LLM_", "D2L_VISUAL_LLM_")):
+            monkeypatch.delenv(k, raising=False)
 
     live_cfg = [
         LLMConfig(
@@ -950,6 +954,9 @@ async def test_llm_quota_cooldown_wakes_immediately_on_config_change(
             return None
 
     monkeypatch.setattr("doc2lecture.gateways.llm_client.AsyncOpenAI", _FakeAsyncOpenAI)
+    for k in list(os.environ.keys()):
+        if k.startswith(("D2L_LLM_", "D2L_VISUAL_LLM_")):
+            monkeypatch.delenv(k, raising=False)
 
     live_cfg = [
         LLMConfig(
