@@ -371,6 +371,156 @@ _LAYOUT_AUDIT_JS = """
     }
   }
 
+  function getDomChain(el) {
+    const chain = [];
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      chain.push(cur);
+      cur = cur.parentElement;
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  function elementPaintLayer(el) {
+    const st = window.getComputedStyle(el);
+    const pos = st.position || 'static';
+    const isPositioned = pos !== 'static';
+    const rawZ = st.zIndex;
+    const hasIntZ = Boolean(rawZ && rawZ !== 'auto' && !Number.isNaN(parseInt(rawZ, 10)));
+    const zVal = hasIntZ ? parseInt(rawZ, 10) : 0;
+    let flexOrGridZ = false;
+    if (!isPositioned && hasIntZ && el.parentElement) {
+      const pDisp = window.getComputedStyle(el.parentElement).display || '';
+      if (pDisp.includes('flex') || pDisp.includes('grid')) {
+        flexOrGridZ = true;
+      }
+    }
+    const createsSC =
+      ((isPositioned || flexOrGridZ) && hasIntZ) ||
+      parseFloat(st.opacity) < 1 ||
+      (st.transform && st.transform !== 'none') ||
+      (st.filter && st.filter !== 'none') ||
+      st.isolation === 'isolate' ||
+      pos === 'fixed' ||
+      pos === 'sticky';
+    if ((isPositioned || flexOrGridZ) && hasIntZ) {
+      if (zVal < 0) return { rank: 1, z: zVal, sc: true };
+      if (zVal > 0) return { rank: 4, z: zVal, sc: true };
+      return { rank: 3, z: 0, sc: true };
+    }
+    if (isPositioned || createsSC) {
+      return { rank: 3, z: 0, sc: createsSC };
+    }
+    return { rank: 2, z: 0, sc: false };
+  }
+
+  function isPaintedAbove(a, b) {
+    if (!a || !b || a === b) return false;
+    if (b.contains(a)) return true;
+    if (a.contains(b)) return false;
+
+    const chainA = getDomChain(a);
+    const chainB = getDomChain(b);
+    let lcaIdx = 0;
+    const minLen = Math.min(chainA.length, chainB.length);
+    for (let i = 0; i < minLen; i++) {
+      if (chainA[i] === chainB[i]) {
+        lcaIdx = i;
+      } else {
+        break;
+      }
+    }
+    let scIdx = 0;
+    for (let i = lcaIdx; i >= 0; i--) {
+      if (i === 0 || elementPaintLayer(chainA[i]).sc) {
+        scIdx = i;
+        break;
+      }
+    }
+    function findRep(chain) {
+      for (let i = scIdx + 1; i < chain.length; i++) {
+        const info = elementPaintLayer(chain[i]);
+        if (info.sc || info.rank !== 2) {
+          return { el: chain[i], info };
+        }
+      }
+      const fallback = chain[Math.min(lcaIdx + 1, chain.length - 1)];
+      return { el: fallback, info: elementPaintLayer(fallback) };
+    }
+    const repA = findRep(chainA);
+    const repB = findRep(chainB);
+    if (repA.info.rank !== repB.info.rank) {
+      return repA.info.rank > repB.info.rank;
+    }
+    if (repA.info.z !== repB.info.z) {
+      return repA.info.z > repB.info.z;
+    }
+    return Boolean(b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  const opaqueSvgShields = [];
+  const shieldCandidates = document.body.querySelectorAll('svg rect, svg circle, svg ellipse, svg polygon');
+  for (const el of shieldCandidates) {
+    if (el.closest && el.closest('defs, marker')) continue;
+    const op = effectiveOpacity(el);
+    if (op < 0.85) continue;
+    const st = window.getComputedStyle(el);
+    const rawFill = (st.fill || '').trim();
+    if (!rawFill || rawFill === 'none' || rawFill === 'transparent') continue;
+    let fillOpaque = false;
+    if (rawFill.startsWith('url(')) {
+      fillOpaque = true;
+    } else {
+      const parsedFill = parseRgba(rawFill);
+      fillOpaque = Boolean(parsedFill && parsedFill.a >= 0.85);
+    }
+    if (!fillOpaque) continue;
+    const sr = el.getBoundingClientRect();
+    if (sr.width < 12 || sr.height < 12) continue;
+    if (sr.width >= width * 0.92 && sr.height >= height * 0.92) continue;
+    opaqueSvgShields.push({ el, r: sr });
+  }
+
+  function isConnectorOccludedByOpaqueShield(shape, tb, vx, vy) {
+    // 1. HTML text inside an opaque card/pill painted strictly above the SVG connector layer
+    if (!tb.isSvgText) {
+      let cur = tb.parent;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const st = window.getComputedStyle(cur);
+        const bg = parseRgba(st.backgroundColor);
+        const hasOpaqueBg =
+          Boolean(bg && bg.a >= 0.85) ||
+          Boolean(st.backgroundImage && st.backgroundImage !== 'none');
+        if (hasOpaqueBg && effectiveOpacity(cur) >= 0.85) {
+          const br = cur.getBoundingClientRect();
+          if (
+            !(br.width >= width * 0.92 && br.height >= height * 0.92) &&
+            vx >= br.left && vx <= br.right &&
+            vy >= br.top && vy <= br.bottom &&
+            isPaintedAbove(cur, shape)
+          ) {
+            return true;
+          }
+        }
+        cur = cur.parentElement;
+      }
+    }
+    // 2. Opaque SVG pill/card painted strictly after the connector and strictly before the text
+    for (const sh of opaqueSvgShields) {
+      if (sh.el === shape) continue;
+      if (
+        vx >= sh.r.left && vx <= sh.r.right &&
+        vy >= sh.r.top && vy <= sh.r.bottom &&
+        isPaintedAbove(sh.el, shape) &&
+        isPaintedAbove(tb.parent, sh.el)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const svgShapes = document.body.querySelectorAll('svg path, svg line, svg circle, svg ellipse');
   for (const shape of svgShapes) {
     if (shape.closest && shape.closest('defs, marker')) continue;
@@ -403,7 +553,10 @@ _LAYOUT_AUDIT_JS = """
           vx > tb.r.left + padX && vx < tb.r.right - padX &&
           vy > tb.r.top + padY && vy < tb.r.bottom - padY
         ) {
-          return `SVG connector/ring (${ownerLabel(shape)}) pierces directly through visible text "${tb.txt}" (${ownerLabel(tb.parent)}) at (x=${Math.round(vx)}, y=${Math.round(vy)}). Route connectors outside text boxes and keep rings below the header band.`;
+          if (isConnectorOccludedByOpaqueShield(shape, tb, vx, vy)) {
+            continue;
+          }
+          return `SVG connector/ring (${ownerLabel(shape)}) pierces directly through visible text "${tb.txt}" (${ownerLabel(tb.parent)}) at (x=${Math.round(vx)}, y=${Math.round(vy)}). Route connectors outside text boxes, place connector <svg> behind opaque cards (z-index: 1 vs card z-index: 5), and keep rings below the header band.`;
         }
       }
     }
