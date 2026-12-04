@@ -204,173 +204,6 @@ _LAYOUT_AUDIT_JS = """
     return hasBg || hasBorder;
   }
 
-  if (!document.body) return null;
-
-  const textBoxes = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    const txt = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
-    if (!txt) continue;
-    const parent = node.parentElement;
-    if (!parent) continue;
-    const tag = parent.tagName.toLowerCase();
-    if (['script', 'style', 'title', 'desc', 'defs'].includes(tag)) continue;
-    if (parent.closest && parent.closest('defs')) continue;
-    const op = effectiveOpacity(parent);
-    if (op < 0.18) continue;
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const r = range.getBoundingClientRect();
-    if (r.width < 6 || r.height < 8) continue;
-
-    if (r.right > width - 4 || r.left < 4 || r.bottom > height - 4 || r.top < 4) {
-      return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds safe ${width}x${height} viewport.`;
-    }
-
-    if (r.bottom > subtitleSafeTop) {
-      return `Subtitle safe-zone intrusion: visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) reaches y=${Math.round(r.bottom)} > ${subtitleSafeTop}px. Keep all text above y=${subtitleSafeTop}.`;
-    }
-
-    const isSvgText = parent.namespaceURI === 'http://www.w3.org/2000/svg';
-    if (!isSvgText && op >= 0.65) {
-      const fg = parseRgba(window.getComputedStyle(parent).color);
-      const bg = nearestOpaqueBg(parent);
-      if (fg && bg) {
-        const cr = contrastRatio(fg, bg);
-        if (cr < 2.1) {
-          return `Low-contrast unreadable text "${txt.slice(0, 24)}" (${ownerLabel(parent)}): contrast ratio ${cr.toFixed(2)} < 2.1 between text and its container background. Ensure dark text on light fills or white text on dark fills.`;
-        }
-      }
-    }
-
-    if (!isSvgText && op >= 0.5) {
-      const fsOv = parseFloat(window.getComputedStyle(parent).fontSize) || 16;
-      const vTol = Math.max(8, Math.round(fsOv * 0.7));
-      let boxEl = parent;
-      while (boxEl && boxEl !== document.body && boxEl !== document.documentElement) {
-        const st = window.getComputedStyle(boxEl);
-        if (hasVisualBox(boxEl, st)) {
-          const br = boxEl.getBoundingClientRect();
-          if (br.width < width * 0.85 && br.height < height * 0.85 && br.width > 20 && br.height > 16) {
-            if (r.left < br.left - 8 || r.right > br.right + 8 || r.top < br.top - vTol || r.bottom > br.bottom + vTol) {
-              return `Text "${txt.slice(0, 24)}" overflows its container ${ownerLabel(boxEl)} (text rect x=${Math.round(r.left)}..${Math.round(r.right)}, y=${Math.round(r.top)}..${Math.round(r.bottom)} vs box x=${Math.round(br.left)}..${Math.round(br.right)}, y=${Math.round(br.top)}..${Math.round(br.bottom)}). Increase card width/padding or shorten copy.`;
-            }
-          }
-          break;
-        }
-        boxEl = boxEl.parentElement;
-      }
-    }
-
-    const stParent = window.getComputedStyle(parent);
-    const fontSize = parseFloat(stParent.fontSize) || 16;
-    const rawLh = parseFloat(stParent.lineHeight);
-    const lineHeight = Number.isFinite(rawLh) ? rawLh : fontSize * 1.25;
-    let blockEl = parent;
-    if (!isSvgText) {
-      while (blockEl && blockEl !== document.body && window.getComputedStyle(blockEl).display === 'inline') {
-        blockEl = blockEl.parentElement || blockEl;
-      }
-    }
-    const blockRect = blockEl.getBoundingClientRect();
-    const withinLeading =
-      !isSvgText &&
-      r.left >= blockRect.left - 4 &&
-      r.right <= blockRect.right + 4 &&
-      r.top >= blockRect.top - fontSize * 0.4 &&
-      r.bottom <= blockRect.bottom + fontSize * 0.4;
-    const svgTextEl = isSvgText && parent.closest ? parent.closest('text') : null;
-    textBoxes.push({
-      parent,
-      blockEl,
-      blockRect,
-      withinLeading,
-      svgTextEl,
-      txt: txt.slice(0, 24),
-      r,
-      fontSize,
-      lineHeight,
-      area: r.width * r.height,
-      op,
-      isSvgText,
-    });
-  }
-
-  for (let i = 0; i < textBoxes.length; i++) {
-    for (let j = i + 1; j < textBoxes.length; j++) {
-      const a = textBoxes[i], b = textBoxes[j];
-      if (a.parent === b.parent || a.parent.contains(b.parent) || b.parent.contains(a.parent)) continue;
-      // Multi-line SVG <tspan> siblings inside the same <text> with normal vertical line spacing
-      // have overlapping Range boxes under Noto Sans SC (~1.45em ascent+descent) even when glyphs are clean.
-      if (a.isSvgText && b.isSvgText && a.svgTextEl && a.svgTextEl === b.svgTextEl) {
-        const aCy = (a.r.top + a.r.bottom) / 2;
-        const bCy = (b.r.top + b.r.bottom) / 2;
-        const minFs = Math.min(a.fontSize, b.fontSize);
-        if (Math.abs(aCy - bCy) >= minFs * 0.9) continue;
-      }
-      // Noto Sans SC Range metrics (~1.45em ascent+descent) extend 3-4px outside a tight line-height box.
-      // When two HTML text nodes live in distinct, strictly non-overlapping block boxes, stay within normal
-      // font-leading bounds, and have healthy line-height >= 0.98em, their visible glyphs do not collide.
-      if (
-        !a.isSvgText &&
-        !b.isSvgText &&
-        a.withinLeading &&
-        b.withinLeading &&
-        a.blockEl !== b.blockEl &&
-        !a.blockEl.contains(b.blockEl) &&
-        !b.blockEl.contains(a.blockEl)
-      ) {
-        const boxesDisjoint =
-          a.blockRect.bottom <= b.blockRect.top + 1 ||
-          b.blockRect.bottom <= a.blockRect.top + 1 ||
-          a.blockRect.right <= b.blockRect.left + 1 ||
-          b.blockRect.right <= a.blockRect.left + 1;
-        const healthyLineHeights =
-          a.lineHeight >= a.fontSize * 0.98 && b.lineHeight >= b.fontSize * 0.98;
-        if (boxesDisjoint && healthyLineHeights) continue;
-      }
-      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
-      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
-      if (ix <= 4 || iy <= 4) continue;
-      const inter = ix * iy;
-      const minArea = Math.min(a.area, b.area);
-      if (inter / minArea >= 0.18) {
-        return `Visible text collision (${Math.round((inter / minArea) * 100)}% overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Avoid overlapping watermarks/cards and use Flexbox gap.`;
-      }
-    }
-  }
-
-  const htmlBoxes = [];
-  const allEls = document.body.querySelectorAll('div, section, article, span, p, aside, header, li');
-  for (const el of allEls) {
-    if (el.namespaceURI === 'http://www.w3.org/2000/svg') continue;
-    const op = effectiveOpacity(el);
-    if (op < 0.45) continue;
-    const st = window.getComputedStyle(el);
-    if (!hasVisualBox(el, st)) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 36 || r.height < 20) continue;
-    if (r.width > width * 0.78 || r.height > height * 0.72) continue;
-    if (r.height <= 12 || r.width <= 12) continue;
-    if (!(el.textContent || '').trim()) continue;
-    htmlBoxes.push({ el, r, area: r.width * r.height });
-  }
-  for (let i = 0; i < htmlBoxes.length; i++) {
-    for (let j = i + 1; j < htmlBoxes.length; j++) {
-      const a = htmlBoxes[i], b = htmlBoxes[j];
-      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
-      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
-      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
-      if (ix <= 10 || iy <= 10) continue;
-      const inter = ix * iy;
-      const minArea = Math.min(a.area, b.area);
-      if (inter / minArea >= 0.12) {
-        return `Card/badge box collision (${Math.round((inter / minArea) * 100)}% overlap) between ${ownerLabel(a.el)} (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}, w=${Math.round(a.r.width)}, h=${Math.round(a.r.height)}) and ${ownerLabel(b.el)} (x=${Math.round(b.r.left)}, y=${Math.round(b.r.top)}). Separate header badges and cards with explicit vertical/horizontal spacing.`;
-      }
-    }
-  }
-
   function getDomChain(el) {
     const chain = [];
     let cur = el;
@@ -457,6 +290,241 @@ _LAYOUT_AUDIT_JS = """
       return repA.info.z > repB.info.z;
     }
     return Boolean(b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  function isCoveredByIntraCardOpaqueMask(lowerEl, lowerRect, upperEl) {
+    let cur = upperEl;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const host = cur.parentElement;
+      if (host && host !== document.body && host !== document.documentElement && host.contains(lowerEl) && !cur.contains(lowerEl)) {
+        const st = window.getComputedStyle(cur);
+        const bg = parseRgba(st.backgroundColor);
+        const isOpaque = Boolean(bg && bg.a >= 0.85) || Boolean(st.backgroundImage && st.backgroundImage !== 'none');
+        if (st.position === 'absolute' && isOpaque && effectiveOpacity(cur) >= 0.85 && isPaintedAbove(cur, lowerEl)) {
+          const hr = host.getBoundingClientRect();
+          if (hr.width < width * 0.72 && hr.height < height * 0.72) {
+            const mr = cur.getBoundingClientRect();
+            const coversLower =
+              mr.left <= lowerRect.left + 2 &&
+              mr.right >= lowerRect.right - 2 &&
+              mr.top <= lowerRect.top + 2 &&
+              mr.bottom >= lowerRect.bottom - 2;
+            if (coversLower) return true;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function clippedVisibleRect(el, rect) {
+    let left = rect.left, right = rect.right, top = rect.top, bottom = rect.bottom;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      const ovX = st.overflowX || st.overflow || '';
+      const ovY = st.overflowY || st.overflow || '';
+      if (ovX === 'hidden' || ovX === 'clip' || ovY === 'hidden' || ovY === 'clip') {
+        const cr = cur.getBoundingClientRect();
+        if (cr.width < width * 0.92 || cr.height < height * 0.92) {
+          if (ovX === 'hidden' || ovX === 'clip') {
+            left = Math.max(left, cr.left);
+            right = Math.min(right, cr.right);
+          }
+          if (ovY === 'hidden' || ovY === 'clip') {
+            top = Math.max(top, cr.top);
+            bottom = Math.min(bottom, cr.bottom);
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return { left, right, top, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  }
+
+  if (!document.body) return null;
+
+  const textBoxes = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const txt = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+    if (!txt) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = parent.tagName.toLowerCase();
+    if (['script', 'style', 'title', 'desc', 'defs'].includes(tag)) continue;
+    if (parent.closest && parent.closest('defs')) continue;
+    const op = effectiveOpacity(parent);
+    if (op < 0.18) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const r = range.getBoundingClientRect();
+    if (r.width < 6 || r.height < 8) continue;
+
+    if (r.right > width - 4 || r.left < 4 || r.bottom > height - 4 || r.top < 4) {
+      return `Off-screen visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) at rect(x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}, h=${Math.round(r.height)}) exceeds safe ${width}x${height} viewport.`;
+    }
+
+    if (r.bottom > subtitleSafeTop) {
+      return `Subtitle safe-zone intrusion: visible text "${txt.slice(0, 24)}" (${ownerLabel(parent)}) reaches y=${Math.round(r.bottom)} > ${subtitleSafeTop}px. Keep all text above y=${subtitleSafeTop}.`;
+    }
+
+    const isSvgText = parent.namespaceURI === 'http://www.w3.org/2000/svg';
+    if (!isSvgText && op >= 0.65) {
+      const fg = parseRgba(window.getComputedStyle(parent).color);
+      const bg = nearestOpaqueBg(parent);
+      if (fg && bg) {
+        const cr = contrastRatio(fg, bg);
+        if (cr < 2.1) {
+          return `Low-contrast unreadable text "${txt.slice(0, 24)}" (${ownerLabel(parent)}): contrast ratio ${cr.toFixed(2)} < 2.1 between text and its container background. Ensure dark text on light fills or white text on dark fills.`;
+        }
+      }
+    }
+
+    if (!isSvgText && op >= 0.5) {
+      const fsOv = parseFloat(window.getComputedStyle(parent).fontSize) || 16;
+      const vTol = Math.max(8, Math.round(fsOv * 0.7));
+      let boxEl = parent;
+      while (boxEl && boxEl !== document.body && boxEl !== document.documentElement) {
+        const st = window.getComputedStyle(boxEl);
+        if (hasVisualBox(boxEl, st)) {
+          const br = boxEl.getBoundingClientRect();
+          if (br.width < width * 0.85 && br.height < height * 0.85 && br.width > 20 && br.height > 16) {
+            if (r.left < br.left - 8 || r.right > br.right + 8 || r.top < br.top - vTol || r.bottom > br.bottom + vTol) {
+              return `Text "${txt.slice(0, 24)}" overflows its container ${ownerLabel(boxEl)} (text rect x=${Math.round(r.left)}..${Math.round(r.right)}, y=${Math.round(r.top)}..${Math.round(r.bottom)} vs box x=${Math.round(br.left)}..${Math.round(br.right)}, y=${Math.round(br.top)}..${Math.round(br.bottom)}). Increase card width/padding or shorten copy.`;
+            }
+          }
+          break;
+        }
+        boxEl = boxEl.parentElement;
+      }
+    }
+
+    const stParent = window.getComputedStyle(parent);
+    const fontSize = parseFloat(stParent.fontSize) || 16;
+    const rawLh = parseFloat(stParent.lineHeight);
+    const lineHeight = Number.isFinite(rawLh) ? rawLh : fontSize * 1.25;
+    let blockEl = parent;
+    if (!isSvgText) {
+      while (blockEl && blockEl !== document.body && window.getComputedStyle(blockEl).display === 'inline') {
+        blockEl = blockEl.parentElement || blockEl;
+      }
+    }
+    const blockRect = blockEl.getBoundingClientRect();
+    const withinLeading =
+      !isSvgText &&
+      r.left >= blockRect.left - 4 &&
+      r.right <= blockRect.right + 4 &&
+      r.top >= blockRect.top - fontSize * 0.4 &&
+      r.bottom <= blockRect.bottom + fontSize * 0.4;
+    const svgTextEl = isSvgText && parent.closest ? parent.closest('text') : null;
+    const visR = isSvgText ? r : clippedVisibleRect(parent, r);
+    textBoxes.push({
+      parent,
+      blockEl,
+      blockRect,
+      withinLeading,
+      svgTextEl,
+      txt: txt.slice(0, 24),
+      r,
+      visR,
+      visArea: visR.width * visR.height,
+      fontSize,
+      lineHeight,
+      area: r.width * r.height,
+      op,
+      isSvgText,
+    });
+  }
+
+  for (let i = 0; i < textBoxes.length; i++) {
+    for (let j = i + 1; j < textBoxes.length; j++) {
+      const a = textBoxes[i], b = textBoxes[j];
+      if (a.parent === b.parent || a.parent.contains(b.parent) || b.parent.contains(a.parent)) continue;
+      if (a.visR.width < 4 || a.visR.height < 4 || b.visR.width < 4 || b.visR.height < 4) continue;
+      // Multi-line SVG <tspan> siblings inside the same <text> with normal vertical line spacing
+      // have overlapping Range boxes under Noto Sans SC (~1.45em ascent+descent) even when glyphs are clean.
+      if (a.isSvgText && b.isSvgText && a.svgTextEl && a.svgTextEl === b.svgTextEl) {
+        const aCy = (a.r.top + a.r.bottom) / 2;
+        const bCy = (b.r.top + b.r.bottom) / 2;
+        const minFs = Math.min(a.fontSize, b.fontSize);
+        if (Math.abs(aCy - bCy) >= minFs * 0.9) continue;
+      }
+      // Noto Sans SC Range metrics (~1.45em ascent+descent) extend 3-4px outside a tight line-height box.
+      // When two HTML text nodes live in distinct, strictly non-overlapping block boxes, stay within normal
+      // font-leading bounds, and have healthy line-height >= 0.98em, their visible glyphs do not collide.
+      if (
+        !a.isSvgText &&
+        !b.isSvgText &&
+        a.withinLeading &&
+        b.withinLeading &&
+        a.blockEl !== b.blockEl &&
+        !a.blockEl.contains(b.blockEl) &&
+        !b.blockEl.contains(a.blockEl)
+      ) {
+        const boxesDisjoint =
+          a.blockRect.bottom <= b.blockRect.top + 1 ||
+          b.blockRect.bottom <= a.blockRect.top + 1 ||
+          a.blockRect.right <= b.blockRect.left + 1 ||
+          b.blockRect.right <= a.blockRect.left + 1;
+        const healthyLineHeights =
+          a.lineHeight >= a.fontSize * 0.98 && b.lineHeight >= b.fontSize * 0.98;
+        if (boxesDisjoint && healthyLineHeights) continue;
+      }
+      const ix = Math.max(0, Math.min(a.visR.right, b.visR.right) - Math.max(a.visR.left, b.visR.left));
+      const iy = Math.max(0, Math.min(a.visR.bottom, b.visR.bottom) - Math.max(a.visR.top, b.visR.top));
+      if (ix <= 4 || iy <= 4) continue;
+      const inter = ix * iy;
+      const minArea = Math.min(a.visArea, b.visArea);
+      if (inter / minArea >= 0.18) {
+        if (
+          (!a.isSvgText && !b.isSvgText) &&
+          (isCoveredByIntraCardOpaqueMask(a.parent, a.visR, b.parent) ||
+            isCoveredByIntraCardOpaqueMask(b.parent, b.visR, a.parent))
+        ) {
+          continue;
+        }
+        return `Visible text collision (${Math.round((inter / minArea) * 100)}% overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Avoid overlapping watermarks/cards and use Flexbox gap.`;
+      }
+    }
+  }
+
+  const htmlBoxes = [];
+  const allEls = document.body.querySelectorAll('div, section, article, span, p, aside, header, li');
+  for (const el of allEls) {
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+    const op = effectiveOpacity(el);
+    if (op < 0.45) continue;
+    const st = window.getComputedStyle(el);
+    if (!hasVisualBox(el, st)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 36 || r.height < 20) continue;
+    if (r.width > width * 0.78 || r.height > height * 0.72) continue;
+    if (r.height <= 12 || r.width <= 12) continue;
+    if (!(el.textContent || '').trim()) continue;
+    htmlBoxes.push({ el, r, area: r.width * r.height });
+  }
+  for (let i = 0; i < htmlBoxes.length; i++) {
+    for (let j = i + 1; j < htmlBoxes.length; j++) {
+      const a = htmlBoxes[i], b = htmlBoxes[j];
+      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
+      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
+      if (ix <= 10 || iy <= 10) continue;
+      const inter = ix * iy;
+      const minArea = Math.min(a.area, b.area);
+      if (inter / minArea >= 0.12) {
+        if (
+          isCoveredByIntraCardOpaqueMask(a.el, a.r, b.el) ||
+          isCoveredByIntraCardOpaqueMask(b.el, b.r, a.el)
+        ) {
+          continue;
+        }
+        return `Card/badge box collision (${Math.round((inter / minArea) * 100)}% overlap) between ${ownerLabel(a.el)} (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}, w=${Math.round(a.r.width)}, h=${Math.round(a.r.height)}) and ${ownerLabel(b.el)} (x=${Math.round(b.r.left)}, y=${Math.round(b.r.top)}). Separate header badges and cards with explicit vertical/horizontal spacing.`;
+      }
+    }
   }
 
   const opaqueSvgShields = [];

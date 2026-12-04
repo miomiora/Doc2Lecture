@@ -456,6 +456,27 @@ async def test_layout_audit_respects_opaque_card_and_svg_pill_occlusion_while_ca
             await render_html_to_png(bad_html_overlay, tmp_path / "bad_overlay.png", check_layout=True)
         with pytest.raises(ValueError, match="pierces directly through visible text"):
             await render_svg_to_png(bad_svg_on_top, tmp_path / "bad_svg_top.png", check_layout=True)
+
+        # 5. Intra-card opaque cover mask (e.g. Werewolf role card covered by opaque "身份牌遮挡") -> MUST PASS
+        ok_cover_card = tmp_path / "ok_cover_card.html"
+        ok_cover_card.write_text(
+            """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+            *{box-sizing:border-box}
+            html,body{margin:0;width:1920px;height:1080px;background:#FAF8F5;position:relative;font-family:'Noto Sans SC',sans-serif;}
+            .seat{position:absolute;left:700px;top:360px;width:220px;padding:18px;background:#FFFFFF;border:1.5px solid #E2E8F0;border-radius:16px;display:flex;flex-direction:column;align-items:center;gap:8px;}
+            .s-role{padding:4px 14px;border-radius:8px;background:#FEF2F2;color:#DC2626;border:1.5px solid #FECACA;font-size:20px;}
+            .s-cover{position:absolute;inset:0;border-radius:16px;background:#F1F5F9;border:2px dashed #CBD5E1;display:flex;align-items:center;justify-content:center;font-size:20px;color:#475569;z-index:6;}
+            </style></head><body>
+            <div class="seat" id="seat1">
+              <div style="font-size:22px;color:#1E293B;">玩家 2</div>
+              <div class="s-role">狼人</div>
+              <div class="s-cover" id="cover1">身份牌遮挡</div>
+            </div>
+            </body></html>""",
+            encoding="utf-8",
+        )
+        r5 = await render_html_to_png(ok_cover_card, tmp_path / "ok_cover_card.png", check_layout=True)
+        assert r5["status"] == "ok"
     finally:
         await shutdown_browser_pool()
 
