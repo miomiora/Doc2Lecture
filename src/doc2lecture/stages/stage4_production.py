@@ -458,12 +458,15 @@ async def _produce_single_asset(
                 svg_code = await _call_code_llm(SVG_VISUAL_CODER_SYSTEM, fb_prompt, "svg")
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
-            except Exception:
+            except Exception as exc:
+                fb_code_err = f"保底静态 SVG 生成异常（{type(exc).__name__}）：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} 保底静态 SVG 第 {fb_attempt + 1} 次 LLM 失败：{str(exc)[:120]}")
                 return None
             fb_prev_code = svg_code
             st_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
             if st_errs:
                 fb_code_err = "静态 SVG 校验未通过：\n- " + "\n- ".join(st_errs)
+                _say(f"⚠ [D1] {asset.asset_id} 保底静态 SVG 第 {fb_attempt + 1} 次静态校验未通过：{st_errs[0][:120]}")
                 continue
             svg_file.write_text(svg_code, encoding="utf-8")
             try:
@@ -491,6 +494,8 @@ async def _produce_single_asset(
                 )
             except Exception as exc:
                 fb_code_err = f"视觉渲染引擎 (Playwright/SVG) 渲染失败：{exc}"
+                _say(f"⚠ [D1] {asset.asset_id} 保底静态 SVG 第 {fb_attempt + 1} 次渲染/质检失败：{str(exc)[:140]}")
+        _say(f"⚠ [D1] {asset.asset_id} 静态白板 SVG 保底亦未通过：{fb_code_err[:140]}")
         return None
 
     # -------------------------------------------------------------------------
