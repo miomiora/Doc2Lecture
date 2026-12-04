@@ -249,14 +249,14 @@ ReasoningEffort = Literal["auto", "none", "low", "medium", "high", "max"]
 _VALID_REASONING_EFFORTS: set[str] = {"auto", "none", "low", "medium", "high", "max"}
 
 DEFAULT_ROLE_MAX_TOKENS: dict[str, int] = {
-    "book_analyst": 16384,
-    "curriculum_architect": 32768,
-    "curriculum_auditor": 8192,
-    "script_writer": 16384,
-    "script_auditor": 4096,
-    "storyboard_designer": 16384,
-    "visual_coder": 16384,
-    "visual_qa": 4096,
+    "book_analyst": 131072,
+    "curriculum_architect": 131072,
+    "curriculum_auditor": 131072,
+    "script_writer": 131072,
+    "script_auditor": 131072,
+    "storyboard_designer": 131072,
+    "visual_coder": 131072,
+    "visual_qa": 131072,
 }
 
 
@@ -280,13 +280,13 @@ class LLMConfig(BaseModel):
     visual_api_key: str | None = None
     role_models: dict[str, str | None] = Field(default_factory=dict)
     # Per-role reasoning/thinking intensity ("auto" | "none" | "low" | "medium" | "high" | "max").
-    # Default "low" prevents DeepSeek-V4 (default high) and MiniMax-M3.1-Flash (default max) from
-    # burning 20k-40k hidden reasoning tokens on routine code/JSON generation.
-    reasoning_effort: ReasoningEffort = "low"
+    # Default "none" disables hidden thinking on providers that support it (e.g. DeepSeek thinking=disabled,
+    # Qwen enable_thinking=false) to save 70-80% output tokens while auto-clamping to "low" on adaptive-only models.
+    reasoning_effort: ReasoningEffort = "none"
     role_reasoning_effort: dict[str, ReasoningEffort | None] = Field(default_factory=dict)
     role_max_tokens: dict[str, int | None] = Field(default_factory=dict)
     temperature: float = 0.2
-    max_tokens: int = 32768
+    max_tokens: int = 131072
     timeout_seconds: float = 240.0
     max_retries: int = 2
     transient_max_retries: int = 4
@@ -367,13 +367,6 @@ class LLMConfig(BaseModel):
             vis_eff = self.role_reasoning_effort.get("visual_coder")
             if vis_eff is not None:
                 return _normalize_reasoning_effort(vis_eff)
-        # Global one-shot curriculum planning benefits from higher reasoning when user hasn't explicitly overridden it
-        if (
-            role == "curriculum_architect"
-            and "reasoning_effort" not in self.model_fields_set
-            and not os.environ.get("D2L_LLM_REASONING_EFFORT", "").strip()
-        ):
-            return "high"
         return _normalize_reasoning_effort(self.reasoning_effort)
 
     def max_tokens_for_role(self, role: str) -> int:
@@ -730,6 +723,13 @@ def _load_app_config_unlocked(
     combined_env = {**os.environ, **proj_env}
     if _get_env("D2L_LLM_REASONING_EFFORT").lower() in _VALID_REASONING_EFFORTS:
         llm_data["reasoning_effort"] = _get_env("D2L_LLM_REASONING_EFFORT").lower()
+    if _get_env("D2L_LLM_MAX_TOKENS"):
+        try:
+            parsed_mt = int(_get_env("D2L_LLM_MAX_TOKENS"))
+            if parsed_mt >= 1024:
+                llm_data["max_tokens"] = min(262144, parsed_mt)
+        except ValueError:
+            pass
     for env_k, env_v in combined_env.items():
         if env_k.startswith("D2L_LLM_MODEL_") and env_v.strip():
             role_name = env_k[len("D2L_LLM_MODEL_") :].lower()

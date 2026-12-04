@@ -58,39 +58,52 @@ class _TinySchema(BaseModel):
 
 
 def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
-    for k in ("D2L_LLM_REASONING_EFFORT", "D2L_LLM_REASONING_EFFORT_VISUAL_CODER"):
+    for k in (
+        "D2L_LLM_REASONING_EFFORT",
+        "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+        "D2L_LLM_MAX_TOKENS",
+    ):
         monkeypatch.delenv(k, raising=False)
 
-    # Default LLMConfig: curriculum_architect gets high (one-shot per book), routine roles get low
-    cfg = LLMConfig(max_tokens=65536)
-    assert cfg.reasoning_effort_for_role("curriculum_architect") == "high"
-    assert cfg.reasoning_effort_for_role("visual_coder") == "low"
-    assert cfg.reasoning_effort_for_role("script_auditor") == "low"
-    assert cfg.reasoning_effort_for_role("book_analyst") == "low"
+    # Default LLMConfig: reasoning defaults to "none" (cost-saving) and max_tokens defaults to 128K (no truncation)
+    cfg = LLMConfig()
+    assert cfg.reasoning_effort_for_role("curriculum_architect") == "none"
+    assert cfg.reasoning_effort_for_role("visual_coder") == "none"
+    assert cfg.reasoning_effort_for_role("script_auditor") == "none"
+    assert cfg.reasoning_effort_for_role("book_analyst") == "none"
 
-    # Per-role token caps prevent runaway 40k-token responses even when global max_tokens=65536
-    assert cfg.max_tokens_for_role("visual_coder") == 16384
-    assert cfg.max_tokens_for_role("script_auditor") == 4096
-    assert cfg.max_tokens_for_role("curriculum_architect") == 32768
+    assert cfg.max_tokens == 131072
+    assert cfg.max_tokens_for_role("visual_coder") == 131072
+    assert cfg.max_tokens_for_role("script_auditor") == 131072
+    assert cfg.max_tokens_for_role("curriculum_architect") == 131072
+
+    # Explicit global or per-role max_tokens overrides are respected
+    cfg_capped = LLMConfig(max_tokens=65536, role_max_tokens={"script_auditor": 8192})
+    assert cfg_capped.max_tokens_for_role("visual_coder") == 65536
+    assert cfg_capped.max_tokens_for_role("script_auditor") == 8192
 
     # Explicit global override applies uniformly unless role-overridden
-    cfg_none = LLMConfig(reasoning_effort="none", role_reasoning_effort={"visual_coder": "low"})
-    assert cfg_none.reasoning_effort_for_role("script_writer") == "none"
-    assert cfg_none.reasoning_effort_for_role("curriculum_architect") == "none"
-    assert cfg_none.reasoning_effort_for_role("visual_coder") == "low"
-    assert cfg_none.reasoning_effort_for_role("visual_qa") == "low"
+    cfg_mixed = LLMConfig(reasoning_effort="none", role_reasoning_effort={"visual_coder": "low"})
+    assert cfg_mixed.reasoning_effort_for_role("script_writer") == "none"
+    assert cfg_mixed.reasoning_effort_for_role("curriculum_architect") == "none"
+    assert cfg_mixed.reasoning_effort_for_role("visual_coder") == "low"
+    assert cfg_mixed.reasoning_effort_for_role("visual_qa") == "low"
 
     cfg_auto = LLMConfig(reasoning_effort="auto")
     assert cfg_auto.reasoning_effort_for_role("visual_coder") is None
 
     # Vendor-specific kwargs mapping
+    # DeepSeek "none" sends thinking=disabled without conflicting reasoning_effort
     assert _build_reasoning_kwargs("https://api.deepseek.com", "deepseek-flash", "none") == {
-        "reasoning_effort": "none",
         "extra_body": {"thinking": {"type": "disabled"}},
     }
     assert _build_reasoning_kwargs("https://api.deepseek.com", "deepseek-flash", "low") == {
         "reasoning_effort": "low",
         "extra_body": {"thinking": {"type": "enabled"}},
+    }
+    # DashScope / Qwen disables thinking via enable_thinking=False
+    assert _build_reasoning_kwargs("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max", "none") == {
+        "extra_body": {"enable_thinking": False},
     }
     # MiniMax M3.1-Flash rejects "none" with HTTP 400 -> auto-clamped to "low"
     assert _build_reasoning_kwargs("https://api.minimax.cn/v1", "MiniMax-M3.1-Flash", "none") == {
@@ -162,7 +175,7 @@ async def test_llm_client_reasoning_tokens_compact_schema_and_400_fallback(
     assert res.ok is True
     assert seen_kwargs[0]["reasoning_effort"] == "low"
     assert seen_kwargs[0]["extra_body"] == {"thinking": {"type": "enabled"}}
-    assert seen_kwargs[0]["max_tokens"] == 4096
+    assert seen_kwargs[0]["max_tokens"] == 65536
     # Schema must be compact (no pretty-printed indent=2 newlines inside schema JSON)
     sys_msg = seen_kwargs[0]["messages"][0]["content"]
     assert '\n  "properties"' not in sys_msg
@@ -537,7 +550,9 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
         "D2L_LLM_MODEL_VISUAL_CODER",
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+        "D2L_LLM_MAX_TOKENS",
     ):
+        monkeypatch.setenv(k, "")
         monkeypatch.delenv(k, raising=False)
 
     app = create_web_app(projects_root=proj_root)
@@ -551,6 +566,7 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
             "llm_book_analyst_model": "deepseek-flash",
             "llm_reasoning_effort": "low",
             "llm_visual_reasoning_effort": "none",
+            "llm_max_tokens": 131072,
             "unified_script_audit": True,
             "enable_deterministic_card_templates": True,
             "stage4_cache_warmup": True,
@@ -562,6 +578,80 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
     assert loaded.llm.model_for_role("curriculum_architect") == "deepseek-v4-pro"
     assert loaded.llm.reasoning_effort_for_role("script_writer") == "low"
     assert loaded.llm.reasoning_effort_for_role("visual_coder") == "none"
+    assert loaded.llm.max_tokens == 131072
+    assert loaded.llm.max_tokens_for_role("visual_coder") == 131072
     assert loaded.pipeline.unified_script_audit is True
     assert loaded.pipeline.enable_deterministic_card_templates is True
     assert loaded.pipeline.stage4_cache_warmup is True
+
+
+@pytest.mark.asyncio
+async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinking_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """128K max_tokens auto-steps down cleanly when a provider enforces 8K (non-thinking) or 64K (thinking)."""
+    import httpx
+    from openai import BadRequestError
+
+    for k in (
+        "D2L_LLM_REASONING_EFFORT",
+        "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+        "D2L_LLM_MAX_TOKENS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    live_cfg = [
+        LLMConfig(
+            base_url="https://api.deepseek.com",
+            api_key="sk-ds-test",
+            default_model="deepseek-flash",
+            reasoning_effort="none",
+            max_tokens=131072,
+        )
+    ]
+    client = OpenAICompatClient(live_cfg[0], config_loader=lambda: live_cfg[0])
+    seen: list[tuple[int, dict[str, Any]]] = []
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        mt = int(kwargs["max_tokens"])
+        eb = dict(kwargs.get("extra_body") or {})
+        seen.append((mt, eb))
+        thinking_type = (eb.get("thinking") or {}).get("type")
+        if thinking_type == "disabled" and mt > 8192:
+            req = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+            resp = httpx.Response(400, request=req)
+            raise BadRequestError(
+                "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]",
+                response=resp,
+                body={},
+            )
+        if thinking_type == "enabled" and mt > 65536:
+            req = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+            resp = httpx.Response(400, request=req)
+            raise BadRequestError("max_tokens too large", response=resp, body={})
+        return SimpleNamespace(
+            model="deepseek-flash",
+            choices=[SimpleNamespace(message=SimpleNamespace(content="<svg>ok</svg>"))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create)
+
+    # 1. Non-thinking mode: tries 131072 -> parses [1, 8192] -> succeeds at 8192 -> next call starts directly at 8192!
+    out1 = await client.complete_code("visual_coder", "sys", "usr1", expected_tag="svg")
+    out2 = await client.complete_code("visual_coder", "sys", "usr2", expected_tag="svg")
+    assert out1 == "<svg>ok</svg>" and out2 == "<svg>ok</svg>"
+    assert [m for m, _ in seen] == [131072, 8192, 8192]
+    assert all("reasoning_effort" not in eb for _, eb in seen)
+
+    # 2. Switch live to thinking=enabled ("low"): separate ceiling bucket tries 131072 -> ladder steps down to 65536!
+    live_cfg[0] = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-ds-test",
+        default_model="deepseek-flash",
+        reasoning_effort="low",
+        max_tokens=131072,
+    )
+    out3 = await client.complete_code("visual_coder", "sys", "usr3", expected_tag="svg")
+    assert out3 == "<svg>ok</svg>"
+    assert [m for m, _ in seen[3:]] == [131072, 65536]

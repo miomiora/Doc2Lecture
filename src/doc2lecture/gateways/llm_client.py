@@ -218,6 +218,32 @@ def _extract_usage_tokens(resp: Any) -> tuple[int, int, int, int, int]:
     return prompt_t, comp_t, total_t, cached_t, reasoning_t
 
 
+_MAX_TOKENS_FALLBACK_LADDER: tuple[int, ...] = (65536, 32768, 16384, 8192, 4096)
+_MAX_TOKENS_RANGE_RE = re.compile(r"\[\s*\d+\s*,\s*(\d{3,7})\s*\]")
+_MAX_TOKENS_UPPER_RE = re.compile(
+    r"(?:<=|at\s+most|maximum(?:\s+value|\s+allowed|\s+is)?|max(?:imum)?\s+(?:is|of|limit)|exceeds?(?:\s+the)?\s+(?:maximum|limit)(?:\s+of)?|less\s+than\s+or\s+equal\s+to|must\s+be\s+<=)\s*(\d{3,7})",
+    re.IGNORECASE,
+)
+
+
+def _next_lower_max_tokens(error_text: str, current_max_tokens: int) -> int | None:
+    """Derive a safe lower max_tokens cap from a provider 400/422 error message or fallback ladder."""
+    cur = int(current_max_tokens)
+    for rx in (_MAX_TOKENS_RANGE_RE, _MAX_TOKENS_UPPER_RE):
+        m = rx.search(error_text or "")
+        if m:
+            try:
+                parsed = int(m.group(1))
+                if 1024 <= parsed < cur:
+                    return parsed
+            except ValueError:
+                pass
+    for tier in _MAX_TOKENS_FALLBACK_LADDER:
+        if tier < cur:
+            return tier
+    return None
+
+
 def _build_reasoning_kwargs(base_url: str, model: str, effort: str | None) -> dict[str, Any]:
     """Build vendor-aware reasoning/thinking control kwargs for OpenAI-compatible Chat Completions."""
     eff = (effort or "").strip().lower()
@@ -228,8 +254,8 @@ def _build_reasoning_kwargs(base_url: str, model: str, effort: str | None) -> di
 
     if "deepseek.com" in url_low or "deepseek" in mod_low:
         if eff == "none":
+            # DeepSeek docs: omit reasoning_effort when explicitly disabling thinking to avoid parameter conflicts.
             return {
-                "reasoning_effort": "none",
                 "extra_body": {"thinking": {"type": "disabled"}},
             }
         # DeepSeek V4 supports low / high / max (medium maps to high upstream)
@@ -238,6 +264,11 @@ def _build_reasoning_kwargs(base_url: str, model: str, effort: str | None) -> di
             "reasoning_effort": ds_eff,
             "extra_body": {"thinking": {"type": "enabled"}},
         }
+
+    if "dashscope" in url_low or "qwen" in mod_low:
+        if eff == "none":
+            return {"extra_body": {"enable_thinking": False}}
+        return {"extra_body": {"enable_thinking": True}, "reasoning_effort": eff}
 
     if "minimax" in url_low or "minimax" in mod_low:
         # MiniMax-M3.1-Flash requires adaptive thinking and rejects "none"/disabled with HTTP 400;
@@ -930,12 +961,14 @@ class OpenAICompatClient:
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
                 )
 
-        for _reload_round in range(8):
+        for _reload_round in range(12):
             cfg = self._resolve_live_config(role)
             model = cfg.model_for_role(role)
             base_url = cfg.resolve_base_url_for_role(role)
             r_key = f"{base_url}|{model}"
-            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(r_key, 10**9))
+            effort = cfg.reasoning_effort_for_role(role)
+            mt_key = f"{r_key}|{effort or 'auto'}"
+            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(mt_key, 10**9))
             kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": [
@@ -948,22 +981,23 @@ class OpenAICompatClient:
                 "temperature": cfg.temperature,
                 "max_tokens": max_tok,
             }
-            effort = cfg.reasoning_effort_for_role(role)
             if effort and self._reasoning_param_supported.get(r_key, True):
                 kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
             try:
-                try:
-                    resp = await self._execute_completion(role=role, model=model, cfg=cfg, kwargs=kwargs)
-                except APIStatusError as exc:
-                    if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
-                        self._reasoning_param_supported[r_key] = False
-                        kwargs.pop("reasoning_effort", None)
-                        kwargs.pop("extra_body", None)
-                        resp = await self._execute_completion(role=role, model=model, cfg=cfg, kwargs=kwargs)
-                    else:
-                        raise
+                resp = await self._execute_completion(role=role, model=model, cfg=cfg, kwargs=kwargs)
             except _ConfigReloadRetry:
                 continue
+            except APIStatusError as exc:
+                err_low = str(exc).lower()
+                if exc.status_code in (400, 422) and "max_tokens" in err_low:
+                    lower_cap = _next_lower_max_tokens(str(exc), max_tok)
+                    if lower_cap is not None:
+                        self._max_tokens_cap_map[mt_key] = lower_cap
+                        continue
+                if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
+                    self._reasoning_param_supported[r_key] = False
+                    continue
+                raise
             raw = resp.choices[0].message.content or "{}"
             return response_model.model_validate_json(extract_json_payload(raw))
         raise RuntimeError(f"[{role}] Vision structured call exceeded live config reload retries.")
@@ -978,7 +1012,7 @@ class OpenAICompatClient:
         reasoning_override: str | None = None,
     ) -> str:
         cur_reasoning_override = reasoning_override
-        for _reload_round in range(8):
+        for _reload_round in range(12):
             cfg = self._resolve_live_config(role)
             eff_model = model or cfg.model_for_role(role)
             base_url = cfg.resolve_base_url_for_role(role)
@@ -988,7 +1022,8 @@ class OpenAICompatClient:
             use_json_fmt = want_json and json_supported and cfg.structured_mode != "prompt_only"
             effort = cur_reasoning_override if cur_reasoning_override is not None else cfg.reasoning_effort_for_role(role)
             apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
-            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(r_key, 10**9))
+            mt_key = f"{r_key}|{effort or 'auto'}"
+            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(mt_key, 10**9))
 
             kwargs: dict[str, Any] = {
                 "model": eff_model,
@@ -1011,9 +1046,11 @@ class OpenAICompatClient:
                 continue
             except APIStatusError as exc:
                 err_low = str(exc).lower()
-                if exc.status_code in (400, 422) and max_tok > 32768 and "max_tokens" in err_low:
-                    self._max_tokens_cap_map[r_key] = 32768
-                    continue
+                if exc.status_code in (400, 422) and "max_tokens" in err_low:
+                    lower_cap = _next_lower_max_tokens(str(exc), max_tok)
+                    if lower_cap is not None:
+                        self._max_tokens_cap_map[mt_key] = lower_cap
+                        continue
                 # Graceful downgrade if a provider rejects disabling thinking ("none") or rejects reasoning_effort/thinking altogether
                 if apply_reasoning and exc.status_code in (400, 422) and "response_format" not in err_low and "json_object" not in err_low:
                     if effort == "none" and any(tok in err_low for tok in ("adaptive", "cannot disable", "thinking", "must be enabled")):

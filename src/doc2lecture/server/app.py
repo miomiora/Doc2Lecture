@@ -327,6 +327,7 @@ class UpdateSettingsRequest(BaseModel):
     clear_visual_api_key: bool = False
     llm_reasoning_effort: ReasoningEffort | None = None
     llm_visual_reasoning_effort: ReasoningEffort | None = None
+    llm_max_tokens: int | None = None
     pronunciation_terms: dict[str, str] | None = None
 
 
@@ -837,6 +838,10 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 req.llm_visual_reasoning_effort
             )
             dotenv_updates["D2L_LLM_REASONING_EFFORT_VISUAL_CODER"] = req.llm_visual_reasoning_effort
+        if req.llm_max_tokens is not None:
+            clamped_mt = max(1024, min(262144, int(req.llm_max_tokens)))
+            raw_cfg.setdefault("llm", {})["max_tokens"] = clamped_mt
+            dotenv_updates["D2L_LLM_MAX_TOKENS"] = str(clamped_mt)
 
         # Online / Local TTS config sync
         trimmed_tts_url = req.tts_base_url.strip() if req.tts_base_url is not None else None
@@ -957,6 +962,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                     p_cfg["llm"].setdefault("role_reasoning_effort", {})["visual_coder"] = (
                                         req.llm_visual_reasoning_effort
                                     )
+                                if req.llm_max_tokens is not None:
+                                    p_cfg["llm"]["max_tokens"] = raw_cfg["llm"]["max_tokens"]
                                 if roles_to_clear or trimmed_base_url or trimmed_default_model:
                                     p_roles = p_cfg["llm"].setdefault("role_models", {})
                                     for role_name, role_val in list(p_roles.items()):
