@@ -1034,5 +1034,125 @@ def test_make_live_llm_config_loader_caches_and_reloads_on_project_yaml_change(
     assert third.resolve_base_url() == "https://api.two.example/v1"
 
 
+def test_is_cuda_oom_or_gpu_fatal_error_classification() -> None:
+    from doc2lecture.engine.batch_queue import is_cuda_oom_or_gpu_fatal_error
+
+    class AcceleratorError(RuntimeError):
+        pass
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    assert is_cuda_oom_or_gpu_fatal_error(AcceleratorError("CUDA error: out of memory")) is True
+    assert is_cuda_oom_or_gpu_fatal_error(
+        RuntimeError("CUDA error: CUBLAS_STATUS_INTERNAL_ERROR when calling cublasGemmEx")
+    ) is True
+    assert is_cuda_oom_or_gpu_fatal_error(OutOfMemoryError("allocation failed")) is True
+
+    # Chained __cause__ should also be detected
+    outer = RuntimeError("Stage 3 audio pipeline failed")
+    outer.__cause__ = AcceleratorError("cudaErrorMemoryAllocation: out of memory")
+    assert is_cuda_oom_or_gpu_fatal_error(outer) is True
+
+    # Ordinary lesson errors must NOT trigger GPU circuit breaker
+    assert is_cuda_oom_or_gpu_fatal_error(ValueError("Asset not found")) is False
+    assert is_cuda_oom_or_gpu_fatal_error(RuntimeError("Layout collision check failed")) is False
+
+
+def test_batch_queue_halts_immediately_on_cuda_oom_without_burning_next_lessons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Stage 3 hits CUDA OOM on L001, batch queue must HALT immediately and never run Stage 2 on L002/L003."""
+    import time as _time
+    from fastapi.testclient import TestClient
+    from doc2lecture.engine.batch_queue import BatchQueueState
+    from doc2lecture.engine.state import ProjectStatus
+    from doc2lecture.schemas.stage1 import CurriculumChapter, CurriculumModule, CurriculumPlan, LessonPlanItem
+    from doc2lecture.server.app import create_web_app
+
+    class AcceleratorError(RuntimeError):
+        pass
+
+    monkeypatch.setenv("D2L_DISABLE_AUTO_RESUME", "1")
+    monkeypatch.setattr("doc2lecture.engine.observability.get_logs_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr("doc2lecture.server.app.get_logs_dir", lambda: tmp_path / "logs")
+
+    pdir = tmp_path / "oom_demo"
+    (pdir / "stage1_curriculum").mkdir(parents=True)
+    ProjectStatus(project_id="oom_demo", current_stage="curriculum_approved", curriculum_approved=True).save(pdir)
+    plan = CurriculumPlan(
+        course_id="oom_demo",
+        course_title="OOM Guard Demo",
+        source_book="demo.pdf",
+        modules=[
+            CurriculumModule(
+                module_id="MOD-001",
+                module_title="Mod 1",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-001",
+                        chapter_title="Ch 1",
+                        lessons=[
+                            LessonPlanItem(lesson_id="L001", lesson_title="Lesson 1"),
+                            LessonPlanItem(lesson_id="L002", lesson_title="Lesson 2"),
+                            LessonPlanItem(lesson_id="L003", lesson_title="Lesson 3"),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    (pdir / "stage1_curriculum" / "curriculum_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+
+    stage2_called: list[str] = []
+
+    async def _fake_stage2(project_dir: Path, lesson_id: str, *args: Any, **kwargs: Any) -> Any:
+        stage2_called.append(lesson_id)
+        s2_dir = project_dir / "lessons" / lesson_id / "stage2_script"
+        s2_dir.mkdir(parents=True, exist_ok=True)
+        (s2_dir / "script_final.json").write_text("{}", encoding="utf-8")
+        return None
+
+    async def _oom_stage3(project_dir: Path, lesson_id: str, *args: Any, **kwargs: Any) -> Any:
+        raise AcceleratorError("CUDA error: out of memory\nSearch for cudaErrorMemoryAllocation")
+
+    monkeypatch.setattr("doc2lecture.server.app.run_stage2_script", _fake_stage2)
+    monkeypatch.setattr("doc2lecture.server.app.run_stage3_audio_and_storyboard", _oom_stage3)
+
+    app = create_web_app(projects_root=tmp_path)
+    with TestClient(app) as client:
+        resp = client.post("/api/projects/oom_demo/produce", json={"lessons": ["L001", "L002", "L003"]})
+        assert resp.status_code == 200
+        job_id = resp.json()["job_id"]
+
+        deadline = _time.monotonic() + 5.0
+        final_job: dict[str, Any] = {}
+        while _time.monotonic() < deadline:
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("FAILED", "SUCCESS", "CANCELLED"):
+                break
+            _time.sleep(0.05)
+
+        assert final_job["status"] == "FAILED"
+        # Critical invariant: L002 and L003 NEVER ran Stage 2 (zero wasted LLM tokens!)
+        assert stage2_called == ["L001"]
+
+        bq = BatchQueueState.load(pdir)
+        assert bq is not None
+        assert bq.status == "HALTED"
+        assert bq.auto_resume is False
+        assert bq.current_lesson_id == "L001"
+        assert "L001" not in bq.failed_lessons
+        assert bq.remaining_lessons(include_failed=False) == ["L001", "L002", "L003"]
+        assert "CUDA" in bq.halt_reason
+
+        logs_r = client.get("/api/logs/recent")
+        assert logs_r.status_code == 200
+        assert any(inc["category"] == "gpu_cuda_oom" for inc in logs_r.json()["incidents"])
+
+
+
 
 

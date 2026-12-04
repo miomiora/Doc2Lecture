@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -164,3 +166,60 @@ def check_min_disk_space_gb(target_path: Path, min_free_gb: float = 2.0) -> tupl
     usage = shutil.disk_usage(probe)
     free_gb = round(usage.free / (1024 ** 3), 2)
     return free_gb >= min_free_gb, free_gb
+
+
+_GPU_FATAL_MARKERS = (
+    "cuda out of memory",
+    "cuda error: out of memory",
+    "cudaerrormemoryallocation",
+    "cuda error:",
+    "cublas_status_",
+    "cudnn_status_",
+    "hip out of memory",
+    "mps backend out of memory",
+)
+_GPU_CONTEXT_TOKENS = ("cuda", "cudnn", "cublas", "gpu", "vram", "mps", "hip", "accelerator")
+
+
+def is_cuda_oom_or_gpu_fatal_error(exc: BaseException) -> bool:
+    """Detect process-wide GPU/CUDA OOM or poisoned CUDA runtime errors that must halt batch queues."""
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    hops = 0
+    while cur is not None and id(cur) not in visited and hops < 8:
+        visited.add(id(cur))
+        hops += 1
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if cls_name == "outofmemoryerror":
+            return True
+        if any(marker in msg for marker in _GPU_FATAL_MARKERS):
+            return True
+        if "out of memory" in msg and (
+            "accelerator" in cls_name or any(tok in msg for tok in _GPU_CONTEXT_TOKENS)
+        ):
+            return True
+        if cls_name == "acceleratorerror" and any(tok in msg for tok in ("cuda", "gpu", "memory", "cublas", "cudnn")):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def try_release_gpu_memory() -> None:
+    """Best-effort unload of already-imported local TTS/ASR GPU engines and PyTorch CUDA cache."""
+    for mod_name, attr in (("tts_service.app", "tts_engine"), ("asr_service.app", "asr_engine")):
+        mod = sys.modules.get(mod_name)
+        engine = getattr(mod, attr, None) if mod is not None else None
+        if engine is not None and hasattr(engine, "unload"):
+            try:
+                engine.unload()
+            except Exception:
+                pass
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass

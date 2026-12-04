@@ -41,7 +41,12 @@ from doc2lecture.config import (
     notify_config_changed,
     upsert_dotenv_file,
 )
-from doc2lecture.engine.batch_queue import BatchQueueState, check_min_disk_space_gb
+from doc2lecture.engine.batch_queue import (
+    BatchQueueState,
+    check_min_disk_space_gb,
+    is_cuda_oom_or_gpu_fatal_error,
+    try_release_gpu_memory,
+)
 from doc2lecture.engine.exporter import export_project_production
 from doc2lecture.engine.gates import (
     GateError,
@@ -1773,6 +1778,33 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     bq.save(pdir)
                     raise
                 except Exception as lesson_exc:
+                    if is_cuda_oom_or_gpu_fatal_error(lesson_exc):
+                        # System-level GPU/CUDA circuit breaker: halt queue immediately instead of
+                        # isolating lesson-by-lesson and burning LLM tokens on all remaining lessons.
+                        try_release_gpu_memory()
+                        first_line = (str(lesson_exc).splitlines()[0] if str(lesson_exc) else "").strip()[:180]
+                        reason = (
+                            f"课时 {lid} 触发本地 GPU / CUDA 严重异常（{type(lesson_exc).__name__}: {first_line}），"
+                            "已自动熔断暂停批量队列以防后续课时继续空转消耗 LLM Token。"
+                            "建议重启 d2l ui 释放显存，或在「设置」中将 TTS/ASR 切换为线上服务后继续断点生产。"
+                        )
+                        bq.status = "HALTED"
+                        bq.auto_resume = False
+                        bq.clean_shutdown = False
+                        bq.halt_reason = reason
+                        bq.current_lesson_id = lid
+                        bq.save(pdir)
+                        record_incident(
+                            "gpu_cuda_oom",
+                            reason,
+                            severity="critical",
+                            project_id=project_id,
+                            lesson_id=lid,
+                            details={"error_type": type(lesson_exc).__name__, "error": str(lesson_exc)[:400]},
+                        )
+                        job.log(f"⛔ {reason}", stage="project_auto", progress=base_p)
+                        raise RuntimeError(reason) from lesson_exc
+
                     # L1 Per-lesson failure isolation: record failure & keep producing remaining lessons!
                     err_txt = f"{type(lesson_exc).__name__}: {lesson_exc}"
                     failed_map[lid] = err_txt
