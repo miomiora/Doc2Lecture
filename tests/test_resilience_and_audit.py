@@ -840,4 +840,199 @@ def test_local_timezone_timestamps_in_logs_and_state(tmp_path: Path) -> None:
     _assert_local_iso(formatted_ts)
 
 
+@pytest.mark.asyncio
+async def test_llm_client_hot_reload_and_client_pool_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing LLMConfig between calls swaps model/endpoint/key/effort live while reusing pooled clients."""
+    created_clients: list[dict[str, Any]] = []
+    call_log: list[dict[str, Any]] = []
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, *, api_key: str, base_url: str, timeout: Any, max_retries: int = 0) -> None:
+            self.api_key = api_key
+            self.base_url = base_url
+            self.closed = False
+            created_clients.append({"api_key": api_key, "base_url": base_url, "inst": self})
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs: Any) -> Any:
+            call_log.append({"api_key": self.api_key, "base_url": self.base_url, **kwargs})
+            return _fake_chat_response("<svg>ok</svg>", model=str(kwargs["model"]), pt=120, ct=40)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr("doc2lecture.gateways.llm_client.AsyncOpenAI", _FakeAsyncOpenAI)
+
+    live_cfg = [
+        LLMConfig(
+            base_url="https://api.deepseek.com",
+            api_key="sk-old",
+            default_model="deepseek-v4-pro",
+            role_models={"visual_coder": "deepseek-flash"},
+            reasoning_effort="low",
+        )
+    ]
+    client = OpenAICompatClient(live_cfg[0], config_loader=lambda: live_cfg[0])
+    assert len(created_clients) == 1
+
+    # Call 1 & Call 2 with identical config reuse the exact same pooled client
+    with audit_context(project_dir=tmp_path, stage="stage4", step_id="D1_render_assets", lesson_id="L001"):
+        await client.complete_code("visual_coder", "sys", "usr1", expected_tag="svg")
+        await client.complete_code("visual_coder", "sys", "usr2", expected_tag="svg")
+    assert len(created_clients) == 1
+    assert call_log[0]["model"] == "deepseek-flash"
+    assert call_log[0]["api_key"] == "sk-old"
+    assert call_log[0]["reasoning_effort"] == "low"
+
+    # Hot-switch provider, model, key, and reasoning_effort mid-run
+    live_cfg[0] = LLMConfig(
+        base_url="https://api.minimax.cn/v1",
+        api_key="sk-new",
+        default_model="MiniMax-M3.1-Flash",
+        role_models={"visual_coder": "MiniMax-M3.1-Flash"},
+        reasoning_effort="high",
+    )
+    with audit_context(project_dir=tmp_path, stage="stage4", step_id="D1_render_assets", lesson_id="L001"):
+        await client.complete_code("visual_coder", "sys", "usr3", expected_tag="svg")
+
+    assert len(created_clients) == 2
+    assert call_log[2]["base_url"] == "https://api.minimax.cn/v1"
+    assert call_log[2]["api_key"] == "sk-new"
+    assert call_log[2]["model"] == "MiniMax-M3.1-Flash"
+    assert call_log[2]["reasoning_effort"] == "high"
+    assert "extra_body" not in call_log[2]
+
+    # Switching back reuses the first cached client instead of creating a third one
+    live_cfg[0] = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-old",
+        default_model="deepseek-v4-pro",
+        role_models={"visual_coder": "deepseek-flash"},
+        reasoning_effort="none",
+    )
+    await client.complete_code("visual_coder", "sys", "usr4", expected_tag="svg")
+    assert len(created_clients) == 2
+    assert call_log[3]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+@pytest.mark.asyncio
+async def test_llm_quota_cooldown_wakes_immediately_on_config_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When stuck in a 900s 402/429 cooldown, saving new LLM config wakes immediately and retries on new route."""
+    import asyncio
+    import time as _time
+    from openai import APIStatusError
+    from doc2lecture.config import notify_config_changed
+
+    seen_calls: list[tuple[str, str, str]] = []
+    entered_cooldown = asyncio.Event()
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, *, api_key: str, base_url: str, timeout: Any, max_retries: int = 0) -> None:
+            self.api_key = api_key
+            self.base_url = base_url
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs: Any) -> Any:
+            model = str(kwargs["model"])
+            seen_calls.append((self.base_url, self.api_key, model))
+            if self.api_key == "sk-empty-balance":
+                entered_cooldown.set()
+                req = httpx.Request("POST", f"{self.base_url}/chat/completions")
+                resp = httpx.Response(402, request=req)
+                raise APIStatusError("Error code: 402 - Insufficient Balance", response=resp, body={})
+            return _fake_chat_response("<svg>recovered-on-new-key</svg>", model=model, pt=80, ct=30)
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("doc2lecture.gateways.llm_client.AsyncOpenAI", _FakeAsyncOpenAI)
+
+    live_cfg = [
+        LLMConfig(
+            base_url="https://api.deepseek.com",
+            api_key="sk-empty-balance",
+            default_model="deepseek-v4-pro",
+            quota_cooldown_initial_seconds=900.0,
+            quota_cooldown_max_seconds=900.0,
+            quota_max_wait_seconds=7200.0,
+        )
+    ]
+    client = OpenAICompatClient(live_cfg[0], config_loader=lambda: live_cfg[0])
+
+    async def _switch_config_soon() -> None:
+        await asyncio.wait_for(entered_cooldown.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        live_cfg[0] = LLMConfig(
+            base_url="https://api.backup.example/v1",
+            api_key="sk-fresh-key",
+            default_model="backup-pro",
+            quota_cooldown_initial_seconds=900.0,
+            quota_cooldown_max_seconds=900.0,
+            quota_max_wait_seconds=7200.0,
+        )
+        notify_config_changed()
+
+    t0 = _time.monotonic()
+    with audit_context(project_dir=tmp_path, stage="stage2", step_id="B2_script_and_audit", lesson_id="L083"):
+        # Run TWO concurrent callers hitting the same 402 lock to verify BOTH wake up and switch!
+        switcher = asyncio.create_task(_switch_config_soon())
+        r1, r2 = await asyncio.gather(
+            client.complete_code("script_writer", "sys", "usr1", expected_tag="svg"),
+            client.complete_code("script_writer", "sys", "usr2", expected_tag="svg"),
+        )
+        await switcher
+
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 3.0, f"Expected immediate wake-up instead of 900s cooldown, took {elapsed:.2f}s"
+    assert r1 == "<svg>recovered-on-new-key</svg>"
+    assert r2 == "<svg>recovered-on-new-key</svg>"
+    # Ensure no 1-token probe was ever sent to the dead endpoint and both succeeded on the new provider
+    assert any(c == ("https://api.backup.example/v1", "sk-fresh-key", "backup-pro") for c in seen_calls)
+    assert sum(1 for c in seen_calls if c[1] == "sk-fresh-key") == 2
+
+
+def test_make_live_llm_config_loader_caches_and_reloads_on_project_yaml_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time as _time
+    import yaml
+    from doc2lecture.config import make_live_llm_config_loader
+
+    # Isolate from repo .env / configs and clear process LLM env vars
+    monkeypatch.setattr("doc2lecture.config.get_repo_root", lambda: tmp_path)
+    for k in list(os.environ.keys()):
+        if k.startswith(("D2L_LLM_", "D2L_VISUAL_LLM_")):
+            monkeypatch.delenv(k, raising=False)
+
+    pdir = tmp_path / "proj_live"
+    pdir.mkdir()
+    cfg_file = pdir / "config.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump({"llm": {"base_url": "https://api.one.example/v1", "default_model": "model-v1"}}),
+        encoding="utf-8",
+    )
+
+    loader = make_live_llm_config_loader(project_dir=pdir)
+    first = loader()
+    second = loader()
+    assert first is second  # Cached without re-parsing when unchanged
+    assert first.default_model == "model-v1"
+
+    _time.sleep(0.02)
+    cfg_file.write_text(
+        yaml.safe_dump({"llm": {"base_url": "https://api.two.example/v1", "default_model": "model-v2"}}),
+        encoding="utf-8",
+    )
+    third = loader()
+    assert third is not first
+    assert third.default_model == "model-v2"
+    assert third.resolve_base_url() == "https://api.two.example/v1"
+
+
+
 

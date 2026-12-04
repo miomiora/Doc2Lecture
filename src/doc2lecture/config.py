@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import threading
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -14,6 +18,119 @@ from pydantic import BaseModel, ConfigDict, Field
 # Tracks values previously loaded from .env by this module so manual edits to .env
 # hot-reload cleanly without ever clobbering shell-exported or test-monkeypatched env vars.
 _DOTENV_MANAGED_VALUES: dict[str, str] = {}
+
+# Process-wide lock & monotonic generation bus for atomic settings writes and live LLM config hot-reload.
+_CONFIG_LOCK = threading.RLock()
+_CONFIG_GENERATION: int = 0
+_CONFIG_WAITERS: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+_LLM_ENV_PREFIXES = ("D2L_LLM_", "D2L_VISUAL_LLM_")
+
+
+@contextmanager
+def config_write_lock() -> Iterator[None]:
+    """Serialize multi-file settings writes (.env + YAML) against concurrent live config reloads."""
+    with _CONFIG_LOCK:
+        yield
+
+
+def get_config_generation() -> int:
+    with _CONFIG_LOCK:
+        return _CONFIG_GENERATION
+
+
+def notify_config_changed() -> int:
+    """Increment config generation and immediately wake any coroutines waiting on config changes."""
+    global _CONFIG_GENERATION
+    with _CONFIG_LOCK:
+        _CONFIG_GENERATION += 1
+        gen = _CONFIG_GENERATION
+        waiters = list(_CONFIG_WAITERS)
+    for loop, ev in waiters:
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(ev.set)
+        except Exception:
+            pass
+    return gen
+
+
+@contextmanager
+def watch_config_changes() -> Iterator[asyncio.Event]:
+    """Subscribe the current asyncio loop to immediate config-change wake-ups."""
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    entry = (loop, ev)
+    with _CONFIG_LOCK:
+        _CONFIG_WAITERS.add(entry)
+    try:
+        yield ev
+    finally:
+        with _CONFIG_LOCK:
+            _CONFIG_WAITERS.discard(entry)
+
+
+def _stat_sig(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def config_files_fingerprint(
+    project_dir: Path | None = None,
+    explicit_config_path: Path | None = None,
+) -> tuple[Any, ...]:
+    """Cheap stat + generation + LLM-env fingerprint to detect config edits without re-parsing YAML."""
+    repo_root = get_repo_root()
+    with _CONFIG_LOCK:
+        gen = _CONFIG_GENERATION
+        env_sig = tuple(
+            sorted(
+                (k, v)
+                for k, v in os.environ.items()
+                if k.startswith(_LLM_ENV_PREFIXES) or k == "OPENAI_API_KEY"
+            )
+        )
+    return (
+        gen,
+        _stat_sig(repo_root / ".env"),
+        _stat_sig(repo_root / "configs" / "default_config.yaml"),
+        _stat_sig(project_dir / ".env") if project_dir else None,
+        _stat_sig(project_dir / "config.yaml") if project_dir else None,
+        _stat_sig(explicit_config_path),
+        env_sig,
+    )
+
+
+def make_live_llm_config_loader(
+    project_dir: Path | None = None,
+    explicit_config_path: Path | None = None,
+) -> Callable[[], LLMConfig]:
+    """Return a cached callable that reloads LLMConfig only when config files, env, or generation change."""
+    cache_lock = threading.Lock()
+    cached_fp: list[Any] = [None]
+    cached_cfg: list[LLMConfig | None] = [None]
+
+    def _load() -> LLMConfig:
+        fp = config_files_fingerprint(project_dir=project_dir, explicit_config_path=explicit_config_path)
+        with cache_lock:
+            if cached_cfg[0] is not None and cached_fp[0] == fp:
+                return cached_cfg[0]
+        with _CONFIG_LOCK:
+            fresh_llm = load_app_config(
+                project_dir=project_dir,
+                explicit_config_path=explicit_config_path,
+            ).llm
+            fp_after = config_files_fingerprint(project_dir=project_dir, explicit_config_path=explicit_config_path)
+        with cache_lock:
+            cached_fp[0] = fp_after
+            cached_cfg[0] = fresh_llm
+        return fresh_llm
+
+    return _load
 
 
 def _parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
@@ -84,44 +201,45 @@ def _format_dotenv_value(value: str) -> str:
 
 def upsert_dotenv_file(dotenv_path: Path, updates: dict[str, str | None]) -> None:
     """Update or remove keys in .env and sync os.environ immediately (no server restart needed)."""
-    existing_lines = dotenv_path.read_text(encoding="utf-8").splitlines() if dotenv_path.exists() else []
-    remaining = dict(updates)
-    handled: set[str] = set()
-    new_lines: list[str] = []
+    with _CONFIG_LOCK:
+        existing_lines = dotenv_path.read_text(encoding="utf-8").splitlines() if dotenv_path.exists() else []
+        remaining = dict(updates)
+        handled: set[str] = set()
+        new_lines: list[str] = []
 
-    for raw_line in existing_lines:
-        stripped = raw_line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            k = stripped.split("=", 1)[0].strip()
-            if k in handled:
-                # Deduplicate repeated entries for updated keys
-                continue
-            if k in remaining:
-                handled.add(k)
-                val = remaining.pop(k)
-                if val is None or val.strip() == "":
-                    os.environ.pop(k, None)
-                    _DOTENV_MANAGED_VALUES.pop(k, None)
+        for raw_line in existing_lines:
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k in handled:
+                    # Deduplicate repeated entries for updated keys
                     continue
-                cleaned = val.strip()
-                new_lines.append(f"{k}={_format_dotenv_value(cleaned)}")
-                os.environ[k] = cleaned
-                _DOTENV_MANAGED_VALUES[k] = cleaned
+                if k in remaining:
+                    handled.add(k)
+                    val = remaining.pop(k)
+                    if val is None or val.strip() == "":
+                        os.environ.pop(k, None)
+                        _DOTENV_MANAGED_VALUES.pop(k, None)
+                        continue
+                    cleaned = val.strip()
+                    new_lines.append(f"{k}={_format_dotenv_value(cleaned)}")
+                    os.environ[k] = cleaned
+                    _DOTENV_MANAGED_VALUES[k] = cleaned
+                    continue
+            new_lines.append(raw_line)
+
+        for k, val in remaining.items():
+            if val is None or val.strip() == "":
+                os.environ.pop(k, None)
+                _DOTENV_MANAGED_VALUES.pop(k, None)
                 continue
-        new_lines.append(raw_line)
+            cleaned = val.strip()
+            new_lines.append(f"{k}={_format_dotenv_value(cleaned)}")
+            os.environ[k] = cleaned
+            _DOTENV_MANAGED_VALUES[k] = cleaned
 
-    for k, val in remaining.items():
-        if val is None or val.strip() == "":
-            os.environ.pop(k, None)
-            _DOTENV_MANAGED_VALUES.pop(k, None)
-            continue
-        cleaned = val.strip()
-        new_lines.append(f"{k}={_format_dotenv_value(cleaned)}")
-        os.environ[k] = cleaned
-        _DOTENV_MANAGED_VALUES[k] = cleaned
-
-    dotenv_path.parent.mkdir(parents=True, exist_ok=True)
-    dotenv_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+        dotenv_path.parent.mkdir(parents=True, exist_ok=True)
+        dotenv_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
 
 
 VISUAL_LLM_ROLES = {"visual_coder", "visual_qa"}
@@ -563,6 +681,17 @@ def get_repo_root() -> Path:
 
 
 def load_app_config(
+    project_dir: Path | None = None,
+    explicit_config_path: Path | None = None,
+) -> AppConfig:
+    with _CONFIG_LOCK:
+        return _load_app_config_unlocked(
+            project_dir=project_dir,
+            explicit_config_path=explicit_config_path,
+        )
+
+
+def _load_app_config_unlocked(
     project_dir: Path | None = None,
     explicit_config_path: Path | None = None,
 ) -> AppConfig:

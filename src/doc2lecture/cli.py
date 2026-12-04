@@ -17,7 +17,12 @@ from doc2lecture.compilers.pdf_parser import (
     parse_source_documents,
     slice_pdf_book,
 )
-from doc2lecture.config import AppConfig, get_repo_root, load_app_config
+from doc2lecture.config import (
+    AppConfig,
+    get_repo_root,
+    load_app_config,
+    make_live_llm_config_loader,
+)
 from doc2lecture.engine.state import LessonStatus, ProjectStatus, StepRecord, TaskStatus, compute_inputs_hash, local_now_iso
 from doc2lecture.gateways.llm_client import OpenAICompatClient
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
@@ -44,9 +49,20 @@ def _resolve_project_dir(project_id: str, projects_root: Path) -> Path:
     return pdir
 
 
-def _build_gateways(cfg: AppConfig) -> tuple[OpenAICompatClient, MediaServiceGateway]:
+def _build_gateways(
+    cfg: AppConfig,
+    *,
+    project_dir: Path | None = None,
+    explicit_config_path: Path | None = None,
+) -> tuple[OpenAICompatClient, MediaServiceGateway]:
     return (
-        OpenAICompatClient(cfg.llm),
+        OpenAICompatClient(
+            cfg.llm,
+            config_loader=make_live_llm_config_loader(
+                project_dir=project_dir,
+                explicit_config_path=explicit_config_path,
+            ),
+        ),
         MediaServiceGateway(
             cfg.media_services,
             tts_config=cfg.tts,
@@ -84,7 +100,7 @@ def check_env(
                 console.print(f"[green]✓ {model_id} 下载完成[/green]")
 
     cfg = load_app_config(explicit_config_path=config_path)
-    llm, media = _build_gateways(cfg)
+    llm, media = _build_gateways(cfg, explicit_config_path=config_path)
 
     async def _probe() -> tuple[tuple[bool, str], dict[str, tuple[bool, str]]]:
         llm_res = await llm.ping() if ping_llm else (bool(cfg.llm.resolve_api_key()), f"Base URL: {cfg.llm.resolve_base_url()} | Model: {cfg.llm.model_for_role('default')}")
@@ -254,7 +270,7 @@ def cmd_stage1(
     """阶段 1：全书结构识别 -> 逐章知识点提取 -> 课程体系与依赖图规划 -> 独立质量审计。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
-    llm, _ = _build_gateways(cfg)
+    llm, _ = _build_gateways(cfg, project_dir=pdir)
     ch_filter = {c.strip() for c in chapters.split(",") if c.strip()} if chapters else None
 
     plan, coverage, audit = asyncio.run(
@@ -322,7 +338,7 @@ def cmd_stage2(
     """阶段 2：确定性拼装资料包 -> 编写承上启下口播讲稿 -> 技术/教学双审并行校验与局部修订。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
-    llm, _ = _build_gateways(cfg)
+    llm, _ = _build_gateways(cfg, project_dir=pdir)
 
     _, script, audit = asyncio.run(run_stage2_script(pdir, lesson, cfg, llm, force=force))
     script_md = pdir / "lessons" / lesson / "stage2_script" / "script_final.md"
@@ -348,7 +364,7 @@ def cmd_stage3(
     """阶段 3（先音后画）：本地 GPU 配音与词级对齐 -> 分镜设计 -> 编译毫秒时间轴与 SRT。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
-    llm, media = _build_gateways(cfg)
+    llm, media = _build_gateways(cfg, project_dir=pdir)
 
     async def _run() -> Any:
         try:
@@ -386,7 +402,7 @@ def cmd_stage4(
     """阶段 4：单资产渲染与防穿模质检 -> 本地 FFmpeg 合成 MP4 -> 媒体质检与关键帧抽帧交付。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
-    llm, media = _build_gateways(cfg)
+    llm, media = _build_gateways(cfg, project_dir=pdir)
 
     async def _run() -> Any:
         try:
@@ -419,7 +435,7 @@ def cmd_run_lesson(
     """串联执行单节课完整流水线（Stage 2 -> Stage 3 -> Stage 4），零端口进程内直调，跑完自动释放显存与浏览器。"""
     pdir = _resolve_project_dir(project_id, projects_root)
     cfg = load_app_config(project_dir=pdir)
-    llm, media = _build_gateways(cfg)
+    llm, media = _build_gateways(cfg, project_dir=pdir)
 
     async def _run_all() -> None:
         try:

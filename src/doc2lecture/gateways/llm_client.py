@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from datetime import timedelta
+import hashlib
 import json
 import logging
 import random
@@ -27,7 +29,7 @@ from openai import (
 )
 from pydantic import BaseModel, ValidationError
 
-from doc2lecture.config import LLMConfig
+from doc2lecture.config import LLMConfig, watch_config_changes
 from doc2lecture.engine.observability import (
     append_llm_audit,
     get_active_job,
@@ -76,6 +78,14 @@ class FatalLLMAuthError(RuntimeError):
 
 class QuotaWaitExhaustedError(RuntimeError):
     """Raised when continuous quota cooldown exceeded configured maximum wait duration."""
+
+
+class _ConfigReloadRetry(Exception):
+    """Internal control-flow signal: live LLM config changed mid-retry/cooldown, rebuild request."""
+
+
+def _secret_hash(secret: str) -> str:
+    return hashlib.sha256((secret or "").encode("utf-8")).hexdigest()[:16]
 
 
 def extract_json_payload(raw_text: str) -> str:
@@ -270,6 +280,58 @@ async def _sleep_cancellable(seconds: float) -> None:
         runtime_heartbeat.mark_progress()
 
 
+async def _sleep_or_wake_on_config_change(
+    seconds: float,
+    *,
+    wake_event: asyncio.Event | None = None,
+    has_changed: Callable[[], bool] | None = None,
+) -> bool:
+    """Sleep up to `seconds`, waking early (returning True) if LLM config changes."""
+    if wake_event is None and has_changed is None:
+        await _sleep_cancellable(seconds)
+        return False
+
+    total = max(0.0, float(seconds))
+    if has_changed is not None and has_changed():
+        return True
+    if total <= 0:
+        return False
+
+    deadline = time.monotonic() + total
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return bool(has_changed is not None and has_changed())
+        step = min(5.0, remaining)
+        if wake_event is not None:
+            if wake_event.is_set():
+                wake_event.clear()
+                if has_changed is None or has_changed():
+                    return True
+                continue
+            try:
+                await asyncio.wait_for(wake_event.wait(), timeout=step)
+                wake_event.clear()
+                if has_changed is None or has_changed():
+                    return True
+                continue
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(step)
+
+        if has_changed is not None and has_changed():
+            return True
+
+        job = get_active_job()
+        if job is not None and hasattr(job, "touch_heartbeat"):
+            try:
+                job.touch_heartbeat()
+            except Exception:
+                pass
+        runtime_heartbeat.mark_progress()
+
+
 class LLMGatewayProtocol(Protocol):
     async def complete_structured(
         self,
@@ -298,38 +360,139 @@ class LLMGatewayProtocol(Protocol):
 
 
 class OpenAICompatClient:
-    """Stateless cognitive worker gateway speaking standard OpenAI Chat Completions API."""
+    """Stateless cognitive worker gateway speaking standard OpenAI Chat Completions API.
 
-    def __init__(self, config: LLMConfig) -> None:
+    When constructed with `config_loader`, resolves live LLMConfig before every call and retry,
+    reuses `AsyncOpenAI` connection pools by `(base_url, key_hash, timeout)` fingerprint, and
+    wakes quota cooldown loops immediately when routing/credentials change.
+    """
+
+    def __init__(
+        self,
+        config: LLMConfig,
+        *,
+        config_loader: Callable[[], LLMConfig] | None = None,
+    ) -> None:
         self.config = config
-        timeout = httpx.Timeout(config.timeout_seconds, connect=30.0)
+        self._config_loader = config_loader
+        self._client_pool: dict[tuple[str, str, float], AsyncOpenAI] = {}
+        self._client_inflight: dict[tuple[str, str, float], int] = {}
+        self._evicted_clients: dict[tuple[str, str, float], AsyncOpenAI] = {}
+
         primary_key = config.resolve_api_key_for_role("default") or "EMPTY_KEY"
         primary_url = config.resolve_base_url_for_role("default")
-        # Use max_retries=0 on SDK so all timeout retries & quota cooldowns are explicitly logged & cancellable.
-        self._client = AsyncOpenAI(
-            api_key=primary_key,
-            base_url=primary_url,
-            timeout=timeout,
-            max_retries=0,
-        )
+        primary_fp = self._client_fingerprint(primary_url, primary_key, float(config.timeout_seconds))
+        self._client = self._get_or_create_client(primary_url, primary_key, float(config.timeout_seconds))
+
         visual_key = config.resolve_api_key_for_role("visual_coder") or "EMPTY_KEY"
         visual_url = config.resolve_base_url_for_role("visual_coder")
-        if visual_key == primary_key and visual_url == primary_url:
+        visual_fp = self._client_fingerprint(visual_url, visual_key, float(config.timeout_seconds))
+        if visual_fp == primary_fp:
             self._visual_client = self._client
         else:
-            self._visual_client = AsyncOpenAI(
-                api_key=visual_key,
-                base_url=visual_url,
-                timeout=timeout,
-                max_retries=0,
-            )
+            self._visual_client = self._get_or_create_client(visual_url, visual_key, float(config.timeout_seconds))
+
         self._json_object_supported: bool = config.structured_mode in ("auto", "json_object")
+        self._json_object_supported_map: dict[str, bool] = {}
         self._reasoning_param_supported: dict[str, bool] = {}
+        self._max_tokens_cap_map: dict[str, int] = {}
+        self._last_role_route: dict[str, tuple[str, str, str, str | None, int]] = {}
         self._quota_locks: dict[str, asyncio.Lock] = {}
         self._quota_recovered_at: dict[str, float] = {}
 
-    def _client_for_role(self, role: str) -> AsyncOpenAI:
-        return self._visual_client if self.config.is_visual_role(role) else self._client
+    @staticmethod
+    def _client_fingerprint(base_url: str, api_key: str, timeout_seconds: float) -> tuple[str, str, float]:
+        return (base_url.strip(), _secret_hash(api_key), float(timeout_seconds))
+
+    def _get_or_create_client(self, base_url: str, api_key: str, timeout_seconds: float) -> AsyncOpenAI:
+        fp = self._client_fingerprint(base_url, api_key, timeout_seconds)
+        existing = self._client_pool.get(fp)
+        if existing is not None:
+            return existing
+        timeout = httpx.Timeout(timeout_seconds, connect=30.0)
+        # Use max_retries=0 on SDK so all timeout retries & quota cooldowns are explicitly logged & cancellable.
+        created = AsyncOpenAI(
+            api_key=api_key or "EMPTY_KEY",
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=0,
+        )
+        self._client_pool[fp] = created
+        # Keep client pool bounded while safely draining evicted clients once in-flight calls finish.
+        while len(self._client_pool) > 8:
+            oldest_fp = next(iter(self._client_pool))
+            if oldest_fp == fp:
+                break
+            old_client = self._client_pool.pop(oldest_fp)
+            if self._client_inflight.get(oldest_fp, 0) <= 0:
+                self._schedule_close_client(old_client)
+            else:
+                self._evicted_clients[oldest_fp] = old_client
+        return created
+
+    @staticmethod
+    def _schedule_close_client(client: AsyncOpenAI) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            if not loop.is_closed():
+                loop.create_task(client.close())
+        except RuntimeError:
+            pass
+
+    def _resolve_live_config(self, role: str | None = None, *, log_change: bool = True) -> LLMConfig:
+        if self._config_loader is not None:
+            try:
+                fresh = self._config_loader()
+                if fresh is not None:
+                    self.config = fresh
+            except Exception as exc:
+                _logger.warning("Failed to hot-reload live LLM config, keeping previous snapshot: %s", exc)
+        cfg = self.config
+        if role is not None:
+            base_url = cfg.resolve_base_url_for_role(role)
+            model = cfg.model_for_role(role)
+            key_hash = _secret_hash(cfg.resolve_api_key_for_role(role))
+            effort = cfg.reasoning_effort_for_role(role)
+            max_tok = cfg.max_tokens_for_role(role)
+            cur_route = (base_url, model, key_hash, effort, max_tok)
+            prev_route = self._last_role_route.get(role)
+            if prev_route is not None and prev_route != cur_route and log_change:
+                old_url, old_model, old_kh, old_eff, old_mt = prev_route
+                key_note = "（API Key 已更新）" if old_kh != key_hash else ""
+                _log_to_active_job(
+                    f"🔄 [{role}] 检测到 LLM 配置已热更新："
+                    f"{old_model} ({old_url}, effort={old_eff or 'auto'}, max_tok={old_mt}) → "
+                    f"{model} ({base_url}, effort={effort or 'auto'}, max_tok={max_tok}){key_note}"
+                )
+            self._last_role_route[role] = cur_route
+        return cfg
+
+    def _route_identity(self, role: str, cfg: LLMConfig | None = None) -> tuple[str, str, str]:
+        eff_cfg = cfg or self.config
+        return (
+            eff_cfg.resolve_base_url_for_role(role),
+            eff_cfg.model_for_role(role),
+            _secret_hash(eff_cfg.resolve_api_key_for_role(role)),
+        )
+
+    def _client_for_role(
+        self,
+        role: str,
+        cfg: LLMConfig | None = None,
+    ) -> tuple[AsyncOpenAI, tuple[str, str, float]]:
+        eff_cfg = cfg or self.config
+        api_key = eff_cfg.resolve_api_key_for_role(role) or "EMPTY_KEY"
+        base_url = eff_cfg.resolve_base_url_for_role(role)
+        timeout_s = float(eff_cfg.timeout_seconds)
+        fp = self._client_fingerprint(base_url, api_key, timeout_s)
+        if self._config_loader is None and fp in self._client_pool:
+            return self._client_pool[fp], fp
+        client = self._get_or_create_client(base_url, api_key, timeout_s)
+        if eff_cfg.is_visual_role(role):
+            self._visual_client = client
+        else:
+            self._client = client
+        return client, fp
 
     def _quota_lock_for(self, key: str) -> asyncio.Lock:
         lock = self._quota_locks.get(key)
@@ -339,28 +502,31 @@ class OpenAICompatClient:
         return lock
 
     async def ping(self) -> tuple[bool, str]:
-        api_key = self.config.resolve_api_key()
+        cfg = self._resolve_live_config(log_change=False)
+        api_key = cfg.resolve_api_key()
         if not api_key:
-            return False, f"Missing API key (set {self.config.api_key_env} in .env or Settings)."
+            return False, f"Missing API key (set {cfg.api_key_env} in .env or Settings)."
         try:
-            model = self.config.model_for_role("default")
-            resp = await self._client.chat.completions.create(
+            model = cfg.model_for_role("default")
+            primary_client, _ = self._client_for_role("default", cfg)
+            resp = await primary_client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": "Reply with OK"}],
                 max_tokens=8,
                 temperature=0.0,
             )
             content = (resp.choices[0].message.content or "").strip()
-            msg = f"写稿模型 OK ({self.config.resolve_base_url()} | {model} | '{content[:12]}')"
+            msg = f"写稿模型 OK ({cfg.resolve_base_url()} | {model} | '{content[:12]}')"
         except Exception as exc:
             return False, f"写稿模型连通失败: {exc}"
 
-        vis_url = self.config.resolve_base_url_for_role("visual_coder")
-        vis_model = self.config.model_for_role("visual_coder")
-        vis_own_key = self.config.resolve_visual_own_api_key()
-        if vis_url != self.config.resolve_base_url() or vis_own_key or vis_model != model:
+        vis_url = cfg.resolve_base_url_for_role("visual_coder")
+        vis_model = cfg.model_for_role("visual_coder")
+        vis_own_key = cfg.resolve_visual_own_api_key()
+        if vis_url != cfg.resolve_base_url() or vis_own_key or vis_model != model:
             try:
-                v_resp = await self._visual_client.chat.completions.create(
+                vis_client, _ = self._client_for_role("visual_coder", cfg)
+                v_resp = await vis_client.chat.completions.create(
                     model=vis_model,
                     messages=[{"role": "user", "content": "Reply with OK"}],
                     max_tokens=8,
@@ -379,22 +545,36 @@ class OpenAICompatClient:
         base_url: str,
         model: str,
         role: str,
+        cfg: LLMConfig,
+        route_identity: tuple[str, str, str],
         trigger_exc: BaseException,
-    ) -> None:
-        """Vendor-agnostic cooldown & lightweight probe loop (spans 5h rolling windows or any rate limit)."""
+    ) -> bool:
+        """Vendor-agnostic cooldown & lightweight probe loop (spans 5h rolling windows or any rate limit).
+
+        Returns True if exited early because live LLM config changed to a new route/key, False if quota recovered.
+        """
         lock_key = f"{base_url}|{model}"
         hit_time = time.monotonic()
         lock = self._quota_lock_for(lock_key)
 
+        def _route_changed() -> bool:
+            if self._config_loader is None:
+                return False
+            fresh = self._resolve_live_config(role, log_change=False)
+            return self._route_identity(role, fresh) != route_identity
+
         async with lock:
+            # If user already switched provider/model/key while we waited for the lock, exit immediately!
+            if _route_changed():
+                return True
             # If another concurrent coroutine already waited out the quota window and recovered, resume immediately.
             last_ok = self._quota_recovered_at.get(lock_key, 0.0)
             if last_ok > hit_time:
-                return
+                return False
 
-            initial_s = max(0.01, float(self.config.quota_cooldown_initial_seconds))
-            max_interval_s = max(initial_s, float(self.config.quota_cooldown_max_seconds))
-            max_wait_s = max(initial_s, float(self.config.quota_max_wait_seconds))
+            initial_s = max(0.01, float(cfg.quota_cooldown_initial_seconds))
+            max_interval_s = max(initial_s, float(cfg.quota_cooldown_max_seconds))
+            max_wait_s = max(initial_s, float(cfg.quota_max_wait_seconds))
             retry_after_hint = parse_retry_after_seconds(trigger_exc)
 
             since_iso = local_now_iso()
@@ -414,6 +594,12 @@ class OpenAICompatClient:
             job = get_active_job()
             try:
                 while True:
+                    if _route_changed():
+                        _log_to_active_job(
+                            f"🔄 [{role}] 冷却等待期间检测到 LLM 配置已热更新，立即终止旧模型 ({model}) 探活并切换新配置重试！"
+                        )
+                        return True
+
                     attempt += 1
                     elapsed = time.monotonic() - waited_start
                     if elapsed >= max_wait_s:
@@ -446,9 +632,22 @@ class OpenAICompatClient:
 
                     _log_to_active_job(
                         f"⏸ [{role}/{model}] 触发模型限额/限流，进入自动冷却等待（第 {attempt} 次，{int(round(wait_s))}s 后轻量探活；"
-                        f"已等待 {int(elapsed)}s，额度恢复后将自动从断点续跑）"
+                        f"已等待 {int(elapsed)}s，额度恢复或修改 LLM 配置后将自动续跑）"
                     )
-                    await _sleep_cancellable(wait_s)
+                    if self._config_loader is not None:
+                        with watch_config_changes() as wake_ev:
+                            woken = await _sleep_or_wake_on_config_change(
+                                wait_s,
+                                wake_event=wake_ev,
+                                has_changed=_route_changed,
+                            )
+                        if woken or _route_changed():
+                            _log_to_active_job(
+                                f"🔄 [{role}] 冷却等待期间检测到 LLM 配置已热更新，立即终止旧模型 ({model}) 探活并切换新配置重试！"
+                            )
+                            return True
+                    else:
+                        await _sleep_cancellable(wait_s)
 
                     # Lightweight 1-token probe to check if quota window has reopened
                     probe_op_id = f"probe-{uuid.uuid4().hex[:8]}"
@@ -482,8 +681,13 @@ class OpenAICompatClient:
                         )
                         self._quota_recovered_at[lock_key] = time.monotonic()
                         _log_to_active_job(f"▶ [{role}/{model}] 模型额度探活成功！窗口已恢复，自动继续断点生产。")
-                        return
+                        return False
                     except Exception as probe_exc:
+                        if _route_changed():
+                            _log_to_active_job(
+                                f"🔄 [{role}] 探活期间检测到 LLM 配置已热更新，立即切换新配置重试！"
+                            )
+                            return True
                         if is_fatal_auth_error(probe_exc):
                             raise FatalLLMAuthError(f"[{role}/{model}] 认证失败（401/403）：{probe_exc}") from probe_exc
                         if is_quota_or_rate_limit_error(probe_exc) or is_transient_llm_error(probe_exc):
@@ -492,7 +696,7 @@ class OpenAICompatClient:
                         # Non-quota error during probe (e.g. provider dislikes max_tokens=1) -> treat as recovered and let real call run
                         self._quota_recovered_at[lock_key] = time.monotonic()
                         _log_to_active_job(f"▶ [{role}/{model}] 冷却结束，恢复执行原请求。")
-                        return
+                        return False
             finally:
                 if job is not None and hasattr(job, "set_quota_wait"):
                     job.set_quota_wait(None)
@@ -504,11 +708,13 @@ class OpenAICompatClient:
         *,
         role: str,
         model: str,
+        cfg: LLMConfig,
         kwargs: dict[str, Any],
     ) -> Any:
         """Execute one Chat Completions request with in-flight tracking, token audit, timeout retry, and quota cooldown."""
-        client = self._client_for_role(role)
-        base_url = self.config.resolve_base_url_for_role(role)
+        client, client_fp = self._client_for_role(role, cfg)
+        base_url = cfg.resolve_base_url_for_role(role)
+        orig_route_id = self._route_identity(role, cfg)
         scope = get_current_audit_scope()
         job = get_active_job()
         scope_key = getattr(job, "scope_key", "") if job is not None else ""
@@ -519,12 +725,19 @@ class OpenAICompatClient:
                 pass
         label_target = (scope.asset_id or scope.lesson_id or scope.step_id) if scope is not None else role
         label_target = label_target or role
-        max_transient = max(0, int(self.config.transient_max_retries))
+        max_transient = max(0, int(cfg.transient_max_retries))
         transient_attempt = 0
+
+        def _route_changed() -> bool:
+            if self._config_loader is None:
+                return False
+            fresh = self._resolve_live_config(role, log_change=False)
+            return self._route_identity(role, fresh) != orig_route_id
 
         while True:
             op_id = f"llm-{uuid.uuid4().hex[:8]}"
             t0 = time.monotonic()
+            self._client_inflight[client_fp] = self._client_inflight.get(client_fp, 0) + 1
             try:
                 with runtime_heartbeat.track_inflight(
                     op_id,
@@ -571,6 +784,9 @@ class OpenAICompatClient:
                 )
 
                 if is_fatal_auth_error(exc):
+                    if _route_changed():
+                        _log_to_active_job(f"🔄 [{role}] 鉴权失败后检测到 LLM 配置已更新，立即使用新配置重试！")
+                        raise _ConfigReloadRetry() from exc
                     record_incident(
                         "llm_auth_error",
                         f"模型 {model} 认证/权限失败（不可自动恢复）：{exc}",
@@ -582,13 +798,17 @@ class OpenAICompatClient:
                     raise FatalLLMAuthError(f"[{role}/{model}] API 鉴权或权限失败（请检查 API Key/余额）：{exc}") from exc
 
                 if is_quota_or_rate_limit_error(exc):
-                    await self._wait_for_quota_recovery(
+                    config_changed = await self._wait_for_quota_recovery(
                         client=client,
                         base_url=base_url,
                         model=model,
                         role=role,
+                        cfg=cfg,
+                        route_identity=orig_route_id,
                         trigger_exc=exc,
                     )
+                    if config_changed:
+                        raise _ConfigReloadRetry()
                     continue
 
                 if is_transient_llm_error(exc) and transient_attempt < max_transient:
@@ -607,10 +827,32 @@ class OpenAICompatClient:
                         step_id=scope.step_id if scope else "",
                         details={"model": model, "attempt": transient_attempt, "latency_ms": latency_ms},
                     )
-                    await _sleep_cancellable(backoff)
+                    if self._config_loader is not None:
+                        with watch_config_changes() as wake_ev:
+                            woken = await _sleep_or_wake_on_config_change(
+                                backoff,
+                                wake_event=wake_ev,
+                                has_changed=_route_changed,
+                            )
+                        if woken or _route_changed():
+                            raise _ConfigReloadRetry()
+                    else:
+                        await _sleep_cancellable(backoff)
                     continue
 
+                if _route_changed():
+                    _log_to_active_job(f"🔄 [{role}] 请求失败后检测到 LLM 配置已更新，立即使用新配置重试！")
+                    raise _ConfigReloadRetry() from exc
                 raise
+            finally:
+                rem = max(0, self._client_inflight.get(client_fp, 1) - 1)
+                if rem == 0:
+                    self._client_inflight.pop(client_fp, None)
+                    evicted = self._evicted_clients.pop(client_fp, None)
+                    if evicted is not None:
+                        self._schedule_close_client(evicted)
+                else:
+                    self._client_inflight[client_fp] = rem
 
     async def complete_structured(
         self,
@@ -619,7 +861,6 @@ class OpenAICompatClient:
         user_prompt: str,
         response_model: type[TModel],
     ) -> TModel:
-        model = self.config.model_for_role(role)
         # Compact JSON Schema saves ~25-35% prompt tokens on every structured call without losing semantics
         schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         full_system = (
@@ -634,14 +875,17 @@ class OpenAICompatClient:
         ]
 
         last_err: Exception | None = None
-        for attempt in range(self.config.max_retries + 1):
-            raw_content = await self._chat_call(role=role, model=model, messages=messages, want_json=True)
+        cfg_init = self._resolve_live_config(role, log_change=False)
+        max_attempts = max(1, int(cfg_init.max_retries) + 1)
+        for attempt in range(max_attempts):
+            raw_content = await self._chat_call(role=role, messages=messages, want_json=True)
             json_str = extract_json_payload(raw_content)
             try:
                 return response_model.model_validate_json(json_str)
             except (ValidationError, ValueError) as exc:
                 last_err = exc
-                if attempt >= self.config.max_retries:
+                cur_max = max(1, int(self.config.max_retries) + 1)
+                if attempt >= cur_max - 1:
                     break
                 messages.append({"role": "assistant", "content": raw_content})
                 messages.append(
@@ -653,7 +897,7 @@ class OpenAICompatClient:
                         ),
                     }
                 )
-        raise RuntimeError(f"[{role}] Structured output failed after {self.config.max_retries + 1} attempts: {last_err}")
+        raise RuntimeError(f"[{role}] Structured output failed after {max_attempts} attempts: {last_err}")
 
     async def complete_code(
         self,
@@ -662,12 +906,11 @@ class OpenAICompatClient:
         user_prompt: str,
         expected_tag: str | None = None,
     ) -> str:
-        model = self.config.model_for_role(role)
         messages = [
             {"role": "system", "content": system_prompt.strip()},
             {"role": "user", "content": user_prompt},
         ]
-        raw = await self._chat_call(role=role, model=model, messages=messages, want_json=False)
+        raw = await self._chat_call(role=role, messages=messages, want_json=False)
         return extract_code_payload(raw, expected_tag=expected_tag)
 
     async def complete_vision_structured(
@@ -678,8 +921,6 @@ class OpenAICompatClient:
         image_paths: list[Path],
         response_model: type[TModel],
     ) -> TModel:
-        model = self.config.model_for_role(role)
-        base_url = self.config.resolve_base_url_for_role(role)
         schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         content_parts: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
         for img_path in image_paths[:8]:
@@ -689,86 +930,102 @@ class OpenAICompatClient:
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
                 )
 
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": f"{system_prompt.strip()}\n仅输出符合此 JSON Schema 的 JSON：\n{schema_json}",
-                },
-                {"role": "user", "content": content_parts},
-            ],
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens_for_role(role),
-        }
-        r_key = f"{base_url}|{model}"
-        effort = self.config.reasoning_effort_for_role(role)
-        if effort and self._reasoning_param_supported.get(r_key, True):
-            kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
-        try:
-            resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
-        except APIStatusError as exc:
-            if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
-                self._reasoning_param_supported[r_key] = False
-                kwargs.pop("reasoning_effort", None)
-                kwargs.pop("extra_body", None)
-                resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
-            else:
-                raise
-        raw = resp.choices[0].message.content or "{}"
-        return response_model.model_validate_json(extract_json_payload(raw))
+        for _reload_round in range(8):
+            cfg = self._resolve_live_config(role)
+            model = cfg.model_for_role(role)
+            base_url = cfg.resolve_base_url_for_role(role)
+            r_key = f"{base_url}|{model}"
+            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(r_key, 10**9))
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": f"{system_prompt.strip()}\n仅输出符合此 JSON Schema 的 JSON：\n{schema_json}",
+                    },
+                    {"role": "user", "content": content_parts},
+                ],
+                "temperature": cfg.temperature,
+                "max_tokens": max_tok,
+            }
+            effort = cfg.reasoning_effort_for_role(role)
+            if effort and self._reasoning_param_supported.get(r_key, True):
+                kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
+            try:
+                try:
+                    resp = await self._execute_completion(role=role, model=model, cfg=cfg, kwargs=kwargs)
+                except APIStatusError as exc:
+                    if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
+                        self._reasoning_param_supported[r_key] = False
+                        kwargs.pop("reasoning_effort", None)
+                        kwargs.pop("extra_body", None)
+                        resp = await self._execute_completion(role=role, model=model, cfg=cfg, kwargs=kwargs)
+                    else:
+                        raise
+            except _ConfigReloadRetry:
+                continue
+            raw = resp.choices[0].message.content or "{}"
+            return response_model.model_validate_json(extract_json_payload(raw))
+        raise RuntimeError(f"[{role}] Vision structured call exceeded live config reload retries.")
 
     async def _chat_call(
         self,
         role: str,
-        model: str,
         messages: list[dict[str, str]],
         want_json: bool,
         *,
+        model: str | None = None,
         reasoning_override: str | None = None,
     ) -> str:
-        use_json_fmt = want_json and self._json_object_supported and self.config.structured_mode != "prompt_only"
-        base_url = self.config.resolve_base_url_for_role(role)
-        r_key = f"{base_url}|{model}"
-        effort = reasoning_override if reasoning_override is not None else self.config.reasoning_effort_for_role(role)
-        apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
-        max_tok = self.config.max_tokens_for_role(role)
+        cur_reasoning_override = reasoning_override
+        for _reload_round in range(8):
+            cfg = self._resolve_live_config(role)
+            eff_model = model or cfg.model_for_role(role)
+            base_url = cfg.resolve_base_url_for_role(role)
+            r_key = f"{base_url}|{eff_model}"
+            default_json_ok = cfg.structured_mode in ("auto", "json_object")
+            json_supported = self._json_object_supported_map.get(r_key, default_json_ok)
+            use_json_fmt = want_json and json_supported and cfg.structured_mode != "prompt_only"
+            effort = cur_reasoning_override if cur_reasoning_override is not None else cfg.reasoning_effort_for_role(role)
+            apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
+            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(r_key, 10**9))
 
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": self.config.temperature,
-            "max_tokens": max_tok,
-        }
-        if use_json_fmt:
-            kwargs["response_format"] = {"type": "json_object"}
-        if apply_reasoning:
-            kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
+            kwargs: dict[str, Any] = {
+                "model": eff_model,
+                "messages": messages,
+                "temperature": cfg.temperature,
+                "max_tokens": max_tok,
+            }
+            if use_json_fmt:
+                kwargs["response_format"] = {"type": "json_object"}
+            if apply_reasoning:
+                kwargs.update(_build_reasoning_kwargs(base_url, eff_model, effort))
 
-        try:
-            resp = await self._execute_completion(role=role, model=model, kwargs=kwargs)
-            return resp.choices[0].message.content or ""
-        except APIStatusError as exc:
-            err_low = str(exc).lower()
-            if exc.status_code in (400, 422) and max_tok > 32768 and "max_tokens" in err_low:
-                self.config.max_tokens = 32768
-                return await self._chat_call(
-                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=reasoning_override
-                )
-            # Graceful downgrade if a provider rejects disabling thinking ("none") or rejects reasoning_effort/thinking altogether
-            if apply_reasoning and exc.status_code in (400, 422) and "response_format" not in err_low and "json_object" not in err_low:
-                if effort == "none" and any(tok in err_low for tok in ("adaptive", "cannot disable", "thinking", "must be enabled")):
-                    return await self._chat_call(
-                        role=role, model=model, messages=messages, want_json=want_json, reasoning_override="low"
-                    )
-                self._reasoning_param_supported[r_key] = False
-                return await self._chat_call(
-                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=""
-                )
-            # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
-            if use_json_fmt and exc.status_code in (400, 422) and self.config.structured_mode == "auto":
-                self._json_object_supported = False
-                return await self._chat_call(
-                    role=role, model=model, messages=messages, want_json=want_json, reasoning_override=reasoning_override
-                )
-            raise
+            try:
+                resp = await self._execute_completion(role=role, model=eff_model, cfg=cfg, kwargs=kwargs)
+                return resp.choices[0].message.content or ""
+            except _ConfigReloadRetry:
+                # Reset per-call overrides so the freshly loaded provider/model uses its own config cleanly.
+                model = None
+                cur_reasoning_override = None
+                continue
+            except APIStatusError as exc:
+                err_low = str(exc).lower()
+                if exc.status_code in (400, 422) and max_tok > 32768 and "max_tokens" in err_low:
+                    self._max_tokens_cap_map[r_key] = 32768
+                    continue
+                # Graceful downgrade if a provider rejects disabling thinking ("none") or rejects reasoning_effort/thinking altogether
+                if apply_reasoning and exc.status_code in (400, 422) and "response_format" not in err_low and "json_object" not in err_low:
+                    if effort == "none" and any(tok in err_low for tok in ("adaptive", "cannot disable", "thinking", "must be enabled")):
+                        cur_reasoning_override = "low"
+                        continue
+                    self._reasoning_param_supported[r_key] = False
+                    cur_reasoning_override = ""
+                    continue
+                # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
+                if use_json_fmt and exc.status_code in (400, 422) and cfg.structured_mode == "auto":
+                    self._json_object_supported_map[r_key] = False
+                    self._json_object_supported = False
+                    continue
+                raise
+        raise RuntimeError(f"[{role}] Chat call exceeded fallback/config-reload retry limit.")
