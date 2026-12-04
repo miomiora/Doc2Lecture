@@ -259,6 +259,20 @@ DEFAULT_ROLE_MAX_TOKENS: dict[str, int] = {
     "visual_qa": 131072,
 }
 
+# Runaway repetition-loop guardrail when thinking is genuinely disabled ("none").
+# Non-thinking outputs carry zero hidden reasoning tokens, so 16K-64K gives 3x-5x headroom
+# over normal code/JSON (~3k-9k tokens) while stopping degenerate repeat loops cleanly.
+NON_THINKING_ROLE_MAX_TOKENS: dict[str, int] = {
+    "book_analyst": 32768,
+    "curriculum_architect": 65536,
+    "curriculum_auditor": 16384,
+    "script_writer": 32768,
+    "script_auditor": 16384,
+    "storyboard_designer": 32768,
+    "visual_coder": 16384,
+    "visual_qa": 8192,
+}
+
 
 def _normalize_reasoning_effort(raw: str | None) -> str | None:
     val = (raw or "").strip().lower()
@@ -369,13 +383,25 @@ class LLMConfig(BaseModel):
                 return _normalize_reasoning_effort(vis_eff)
         return _normalize_reasoning_effort(self.reasoning_effort)
 
-    def max_tokens_for_role(self, role: str) -> int:
-        """Resolve per-role output token cap bounded by global max_tokens to prevent runaway thinking."""
+    def max_tokens_for_role(self, role: str, *, effective_effort: str | None = None) -> int:
+        """Resolve per-role output token cap bounded by global max_tokens.
+
+        Thinking modes keep the full 128K ceiling so hidden reasoning never truncates output;
+        genuinely non-thinking ("none") calls apply `NON_THINKING_ROLE_MAX_TOKENS` to stop
+        degenerate repetition loops without constraining normal code/JSON generation.
+        """
         explicit_cap = self.role_max_tokens.get(role)
         if explicit_cap is not None and int(explicit_cap) > 0:
             cap = int(explicit_cap)
         else:
             cap = DEFAULT_ROLE_MAX_TOKENS.get(role, self.max_tokens)
+            eff = effective_effort if effective_effort is not None else self.reasoning_effort_for_role(role)
+            url_low = self.resolve_base_url_for_role(role).lower()
+            mod_low = self.model_for_role(role).lower()
+            # MiniMax clamps "none" -> "low" (always thinks), so only apply non-thinking cap when thinking is off.
+            thinking_actually_off = (eff == "none") and ("minimax" not in url_low and "minimax" not in mod_low)
+            if thinking_actually_off:
+                cap = min(cap, NON_THINKING_ROLE_MAX_TOKENS.get(role, cap))
         if self.max_tokens > 0:
             return min(int(self.max_tokens), cap)
         return cap

@@ -484,7 +484,7 @@ class OpenAICompatClient:
             model = cfg.model_for_role(role)
             key_hash = _secret_hash(cfg.resolve_api_key_for_role(role))
             effort = cfg.reasoning_effort_for_role(role)
-            max_tok = cfg.max_tokens_for_role(role)
+            max_tok = cfg.max_tokens_for_role(role, effective_effort=effort)
             cur_route = (base_url, model, key_hash, effort, max_tok)
             prev_route = self._last_role_route.get(role)
             if prev_route is not None and prev_route != cur_route and log_change:
@@ -968,7 +968,10 @@ class OpenAICompatClient:
             r_key = f"{base_url}|{model}"
             effort = cfg.reasoning_effort_for_role(role)
             mt_key = f"{r_key}|{effort or 'auto'}"
-            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(mt_key, 10**9))
+            max_tok = min(
+                cfg.max_tokens_for_role(role, effective_effort=effort),
+                self._max_tokens_cap_map.get(mt_key, 10**9),
+            )
             kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": [
@@ -1023,7 +1026,10 @@ class OpenAICompatClient:
             effort = cur_reasoning_override if cur_reasoning_override is not None else cfg.reasoning_effort_for_role(role)
             apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
             mt_key = f"{r_key}|{effort or 'auto'}"
-            max_tok = min(cfg.max_tokens_for_role(role), self._max_tokens_cap_map.get(mt_key, 10**9))
+            max_tok = min(
+                cfg.max_tokens_for_role(role, effective_effort=effort),
+                self._max_tokens_cap_map.get(mt_key, 10**9),
+            )
 
             kwargs: dict[str, Any] = {
                 "model": eff_model,

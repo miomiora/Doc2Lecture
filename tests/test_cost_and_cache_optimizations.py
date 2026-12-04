@@ -65,7 +65,8 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
     ):
         monkeypatch.delenv(k, raising=False)
 
-    # Default LLMConfig: reasoning defaults to "none" (cost-saving) and max_tokens defaults to 128K (no truncation)
+    # Default LLMConfig: reasoning defaults to "none" (cost-saving), global max_tokens=128K,
+    # and non-thinking calls apply runaway repetition guardrails (16K visual_coder / 32K writer / 64K architect)
     cfg = LLMConfig()
     assert cfg.reasoning_effort_for_role("curriculum_architect") == "none"
     assert cfg.reasoning_effort_for_role("visual_coder") == "none"
@@ -73,12 +74,22 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
     assert cfg.reasoning_effort_for_role("book_analyst") == "none"
 
     assert cfg.max_tokens == 131072
-    assert cfg.max_tokens_for_role("visual_coder") == 131072
-    assert cfg.max_tokens_for_role("script_auditor") == 131072
-    assert cfg.max_tokens_for_role("curriculum_architect") == 131072
+    assert cfg.max_tokens_for_role("visual_coder") == 16384
+    assert cfg.max_tokens_for_role("script_auditor") == 16384
+    assert cfg.max_tokens_for_role("script_writer") == 32768
+    assert cfg.max_tokens_for_role("curriculum_architect") == 65536
+
+    # Thinking modes (low/high/auto) AND MiniMax (adaptive-only) get the full 128K ceiling (zero truncation)
+    cfg_think = LLMConfig(reasoning_effort="low")
+    assert cfg_think.max_tokens_for_role("visual_coder") == 131072
+    assert cfg_think.max_tokens_for_role("script_auditor") == 131072
+    assert cfg_think.max_tokens_for_role("curriculum_architect") == 131072
+
+    cfg_mm = LLMConfig(base_url="https://api.minimax.cn/v1", default_model="MiniMax-M3.1-Flash", reasoning_effort="none")
+    assert cfg_mm.max_tokens_for_role("visual_coder") == 131072
 
     # Explicit global or per-role max_tokens overrides are respected
-    cfg_capped = LLMConfig(max_tokens=65536, role_max_tokens={"script_auditor": 8192})
+    cfg_capped = LLMConfig(reasoning_effort="low", max_tokens=65536, role_max_tokens={"script_auditor": 8192})
     assert cfg_capped.max_tokens_for_role("visual_coder") == 65536
     assert cfg_capped.max_tokens_for_role("script_auditor") == 8192
 
@@ -88,6 +99,8 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
     assert cfg_mixed.reasoning_effort_for_role("curriculum_architect") == "none"
     assert cfg_mixed.reasoning_effort_for_role("visual_coder") == "low"
     assert cfg_mixed.reasoning_effort_for_role("visual_qa") == "low"
+    assert cfg_mixed.max_tokens_for_role("visual_coder") == 131072
+    assert cfg_mixed.max_tokens_for_role("script_writer") == 32768
 
     cfg_auto = LLMConfig(reasoning_effort="auto")
     assert cfg_auto.reasoning_effort_for_role("visual_coder") is None
@@ -579,7 +592,8 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
     assert loaded.llm.reasoning_effort_for_role("script_writer") == "low"
     assert loaded.llm.reasoning_effort_for_role("visual_coder") == "none"
     assert loaded.llm.max_tokens == 131072
-    assert loaded.llm.max_tokens_for_role("visual_coder") == 131072
+    assert loaded.llm.max_tokens_for_role("visual_coder") == 16384  # non-thinking runaway guard
+    assert loaded.llm.max_tokens_for_role("script_writer") == 131072  # thinking ("low") gets full 128K
     assert loaded.pipeline.unified_script_audit is True
     assert loaded.pipeline.enable_deterministic_card_templates is True
     assert loaded.pipeline.stage4_cache_warmup is True
@@ -637,14 +651,14 @@ async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinkin
 
     monkeypatch.setattr(client._client.chat.completions, "create", _fake_create)
 
-    # 1. Non-thinking mode: tries 131072 -> parses [1, 8192] -> succeeds at 8192 -> next call starts directly at 8192!
+    # 1. Non-thinking mode: starts at 16384 guardrail -> parses [1, 8192] -> succeeds at 8192 -> cached at 8192!
     out1 = await client.complete_code("visual_coder", "sys", "usr1", expected_tag="svg")
     out2 = await client.complete_code("visual_coder", "sys", "usr2", expected_tag="svg")
     assert out1 == "<svg>ok</svg>" and out2 == "<svg>ok</svg>"
-    assert [m for m, _ in seen] == [131072, 8192, 8192]
+    assert [m for m, _ in seen] == [16384, 8192, 8192]
     assert all("reasoning_effort" not in eb for _, eb in seen)
 
-    # 2. Switch live to thinking=enabled ("low"): separate ceiling bucket tries 131072 -> ladder steps down to 65536!
+    # 2. Switch live to thinking=enabled ("low"): full 128K ceiling tries 131072 -> ladder steps down to 65536!
     live_cfg[0] = LLMConfig(
         base_url="https://api.deepseek.com",
         api_key="sk-ds-test",
