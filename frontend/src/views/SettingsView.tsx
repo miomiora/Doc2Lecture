@@ -164,8 +164,9 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [clearVisualKey, setClearVisualKey] = useState(false);
 
   // Token & cost optimization controls
-  const [llmReasoningEffort, setLlmReasoningEffort] = useState<ReasoningEffort>('low');
-  const [llmVisualReasoningEffort, setLlmVisualReasoningEffort] = useState<ReasoningEffort>('low');
+  const [llmReasoningEffort, setLlmReasoningEffort] = useState<ReasoningEffort>('none');
+  const [llmVisualReasoningEffort, setLlmVisualReasoningEffort] = useState<ReasoningEffort>('none');
+  const [llmMaxTokens, setLlmMaxTokens] = useState<number>(131072);
   const [unifiedScriptAudit, setUnifiedScriptAudit] = useState(true);
   const [enableDeterministicCardTemplates, setEnableDeterministicCardTemplates] = useState(true);
   const [stage4CacheWarmup, setStage4CacheWarmup] = useState(true);
@@ -204,11 +205,12 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setLlmBookAnalystModel(res.config.llm?.role_models?.book_analyst || '');
     setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
     setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
-    const eff = (res.config.llm?.reasoning_effort as ReasoningEffort) || 'low';
+    const eff = (res.config.llm?.reasoning_effort as ReasoningEffort) || 'none';
     setLlmReasoningEffort(eff);
     setLlmVisualReasoningEffort(
       (res.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) || eff,
     );
+    setLlmMaxTokens(typeof res.config.llm?.max_tokens === 'number' && res.config.llm.max_tokens >= 1024 ? res.config.llm.max_tokens : 131072);
     setUnifiedScriptAudit(res.config.pipeline?.unified_script_audit !== false);
     setEnableDeterministicCardTemplates(res.config.pipeline?.enable_deterministic_card_templates !== false);
     setStage4CacheWarmup(res.config.pipeline?.stage4_cache_warmup !== false);
@@ -233,11 +235,12 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         llmBookAnalystModel.trim() !== (data.config.llm?.role_models?.book_analyst || '').trim() ||
         llmVisualBaseUrl.trim() !== (data.config.llm?.visual_base_url || '').trim() ||
         llmVisualModel.trim() !== (data.config.llm?.role_models?.visual_coder || '').trim() ||
-        llmReasoningEffort !== ((data.config.llm?.reasoning_effort as ReasoningEffort) || 'low') ||
+        llmReasoningEffort !== ((data.config.llm?.reasoning_effort as ReasoningEffort) || 'none') ||
         llmVisualReasoningEffort !==
           ((data.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) ||
             (data.config.llm?.reasoning_effort as ReasoningEffort) ||
-            'low') ||
+            'none') ||
+        llmMaxTokens !== (data.config.llm?.max_tokens || 131072) ||
         unifiedScriptAudit !== (data.config.pipeline?.unified_script_audit !== false) ||
         enableDeterministicCardTemplates !==
           (data.config.pipeline?.enable_deterministic_card_templates !== false) ||
@@ -323,6 +326,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           clear_visual_api_key: clearVisualKey,
           llm_reasoning_effort: llmReasoningEffort,
           llm_visual_reasoning_effort: llmVisualReasoningEffort,
+          llm_max_tokens: llmMaxTokens,
           pronunciation_terms: terms,
         }),
       });
@@ -1458,8 +1462,8 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                             value={llmReasoningEffort}
                             onChange={(e) => setLlmReasoningEffort(e.target.value as ReasoningEffort)}
                           >
-                            <option value="low">low（推荐 · 压降隐藏思维链，速度提 3~5 倍）</option>
-                            <option value="none">none（关闭思考 · DeepSeek 极省，MiniMax 自动降为 low）</option>
+                            <option value="none">none（默认 · 关闭思考，极省 Token 且极速；MiniMax 自动降为 low）</option>
+                            <option value="low">low（轻量思考 · 兼顾推理与速度）</option>
                             <option value="medium">medium（均衡）</option>
                             <option value="high">high（深度思考 · 输出 Token 消耗高）</option>
                             <option value="auto">auto（跟随厂商默认）</option>
@@ -1472,8 +1476,8 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                             value={llmVisualReasoningEffort}
                             onChange={(e) => setLlmVisualReasoningEffort(e.target.value as ReasoningEffort)}
                           >
-                            <option value="low">low（强烈推荐 · 兼顾零碰撞与 70%+ 降本）</option>
-                            <option value="none">none（关闭思考 · 仅 DeepSeek 生效，极省但复杂图易返工）</option>
+                            <option value="none">none（默认 · 关闭思考，省 70%~80% 输出，零思考截断）</option>
+                            <option value="low">low（轻量思考 · 复杂动效更稳但思考 Token 更高）</option>
                             <option value="medium">medium（均衡）</option>
                             <option value="high">high（深度思考 · 消耗大）</option>
                             <option value="auto">auto（跟随厂商默认）</option>
@@ -1481,16 +1485,39 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                         </div>
                       </div>
 
-                      <div>
-                        <label className="field-label">
-                          Stage 1 逐章提取专用轻量模型（book_analyst，可选）
-                        </label>
-                        <input
-                          className="input mono"
-                          placeholder="留空则跟随写稿主力模型；使用 deepseek-v4-pro 时推荐填 deepseek-flash"
-                          value={llmBookAnalystModel}
-                          onChange={(e) => setLlmBookAnalystModel(e.target.value)}
-                        />
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div>
+                          <label className="field-label">
+                            Stage 1 逐章提取专用轻量模型（book_analyst，可选）
+                          </label>
+                          <input
+                            className="input mono"
+                            placeholder="留空则跟随写稿主力模型；使用 deepseek-v4-pro 时推荐填 deepseek-flash"
+                            value={llmBookAnalystModel}
+                            onChange={(e) => setLlmBookAnalystModel(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">单次输出上限（max_tokens，超限时自动适配厂商上限）</label>
+                          <select
+                            className="input mono"
+                            value={
+                              [131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens)
+                                ? String(llmMaxTokens)
+                                : String(llmMaxTokens)
+                            }
+                            onChange={(e) => setLlmMaxTokens(Number(e.target.value) || 131072)}
+                          >
+                            {![131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens) && (
+                              <option value={String(llmMaxTokens)}>{llmMaxTokens}（当前自定义）</option>
+                            )}
+                            <option value="131072">131072（128K · 默认防截断，超厂商上限自动降档）</option>
+                            <option value="65536">65536（64K）</option>
+                            <option value="32768">32768（32K）</option>
+                            <option value="16384">16384（16K）</option>
+                            <option value="8192">8192（8K）</option>
+                          </select>
+                        </div>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>

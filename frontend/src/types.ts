@@ -765,6 +765,7 @@ export interface SettingsResponse {
       role_models?: Record<string, string>;
       reasoning_effort?: ReasoningEffort;
       role_reasoning_effort?: Record<string, ReasoningEffort | null>;
+      max_tokens?: number;
     };
   };
   llm_secrets?: LlmSecretsStatus;
