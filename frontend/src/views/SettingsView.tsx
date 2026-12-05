@@ -150,10 +150,10 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [showAsrKey, setShowAsrKey] = useState(false);
   const [clearAsrKey, setClearAsrKey] = useState(false);
 
-  // Dual LLM config: Writing/Planning model vs Visual/Video Code model (independent Base URL + API Key)
+  // Tiered LLM config: Writing Pro model vs Auxiliary Flash model vs Visual/Video Code model
   const [llmBaseUrl, setLlmBaseUrl] = useState('');
   const [llmDefaultModel, setLlmDefaultModel] = useState('');
-  const [llmBookAnalystModel, setLlmBookAnalystModel] = useState('');
+  const [llmAuxiliaryModel, setLlmAuxiliaryModel] = useState('');
   const [llmApiKeyInput, setLlmApiKeyInput] = useState('');
   const [showPrimaryKey, setShowPrimaryKey] = useState(false);
 
@@ -202,7 +202,9 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
 
     setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
     setLlmDefaultModel(res.config.llm?.default_model || '');
-    setLlmBookAnalystModel(res.config.llm?.role_models?.book_analyst || '');
+    setLlmAuxiliaryModel(
+      res.config.llm?.auxiliary_model || res.config.llm?.role_models?.book_analyst || '',
+    );
     setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
     setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
     const eff = (res.config.llm?.reasoning_effort as ReasoningEffort) || 'none';
@@ -228,11 +230,17 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     })();
   }, [toast]);
 
+  const savedAuxiliaryModel = (
+    data?.config.llm?.auxiliary_model ||
+    data?.config.llm?.role_models?.book_analyst ||
+    ''
+  ).trim();
+
   const hasUnsavedLlmChanges = Boolean(
     data &&
       (llmBaseUrl.trim() !== (data.config.llm?.base_url || '').trim() ||
         llmDefaultModel.trim() !== (data.config.llm?.default_model || '').trim() ||
-        llmBookAnalystModel.trim() !== (data.config.llm?.role_models?.book_analyst || '').trim() ||
+        llmAuxiliaryModel.trim() !== savedAuxiliaryModel ||
         llmVisualBaseUrl.trim() !== (data.config.llm?.visual_base_url || '').trim() ||
         llmVisualModel.trim() !== (data.config.llm?.role_models?.visual_coder || '').trim() ||
         llmReasoningEffort !== ((data.config.llm?.reasoning_effort as ReasoningEffort) || 'none') ||
@@ -318,7 +326,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           clear_asr_api_key: clearAsrKey,
           llm_base_url: llmBaseUrl,
           llm_default_model: llmDefaultModel,
-          llm_book_analyst_model: llmBookAnalystModel,
+          llm_auxiliary_model: llmAuxiliaryModel,
           llm_api_key: llmApiKeyInput.trim() || undefined,
           llm_visual_base_url: llmVisualBaseUrl,
           llm_visual_model: llmVisualModel,
@@ -1191,8 +1199,8 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
               {/* Dual LLM Card */}
               <Card>
                 <CardHeader
-                  title="大模型接口与独立 API Key 配置"
-                  subtitle="支持「写稿与规划模型」和「视觉视频代码模型」分别使用不同厂商接口与 API Key（密钥仅写入本地 .env）"
+                  title="大模型分工路由与独立 API Key 配置"
+                  subtitle="仅把「纯文字写稿」交给高阶 Pro 模型，其余提取、审核、分镜填槽与视觉代码统一交由高性价比轻量模型（密钥仅写入本地 .env）"
                   right={
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                       <Button
@@ -1248,7 +1256,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                 )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                  {/* Model 1: Writing & Planning */}
+                  {/* Model 1 & 2: Pure Text Writing Model vs Other Auxiliary Models */}
                   <div className="para-card" style={{ marginBottom: 0 }}>
                     <div
                       style={{
@@ -1256,11 +1264,11 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         gap: 8,
-                        marginBottom: 10,
+                        marginBottom: 8,
                       }}
                     >
                       <div style={{ fontWeight: 700, fontSize: 13 }}>
-                        1. 写稿与课程规划模型（Stage 1~3：大纲 / 讲稿 / 双审 / 分镜）
+                        1. 纯文字写稿模型 & 其他文本辅助模型（Stage 1~3 · 共用主接口与 Key）
                       </div>
                       {data.llm_secrets?.primary_key_configured ? (
                         <Badge tone="green">
@@ -1271,19 +1279,45 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                       )}
                     </div>
 
+                    <div
+                      style={{
+                        fontSize: 12,
+                        lineHeight: 1.55,
+                        color: '#475569',
+                        background: '#F8FAFC',
+                        border: '1px solid #E2E8F0',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div>
+                        <strong>纯文字写稿模型（推荐 Pro）：</strong>仅用于{' '}
+                        <span className="mono">script_writer</span>（Stage 2 口播逐字稿撰写/修订）与{' '}
+                        <span className="mono">curriculum_architect</span>（Stage 1 课程大纲编排）。
+                      </div>
+                      <div>
+                        <strong>其他辅助任务模型（推荐 Flash）：</strong>用于{' '}
+                        <span className="mono">book_analyst</span>（章节提取）、
+                        <span className="mono">curriculum_auditor / script_auditor</span>（大纲与讲稿审核）、
+                        <span className="mono">storyboard_designer</span>（Stage 3 分镜填槽）；单价约为 Pro 的 1/4。
+                      </div>
+                    </div>
+
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div>
+                        <label className="field-label">主接口 API Base URL（写稿模型与辅助模型共用）</label>
+                        <input
+                          className="input mono"
+                          placeholder="https://api.deepseek.com"
+                          value={llmBaseUrl}
+                          onChange={(e) => setLlmBaseUrl(e.target.value)}
+                        />
+                      </div>
+
                       <div className="grid-2" style={{ gap: 10 }}>
                         <div>
-                          <label className="field-label">API Base URL</label>
-                          <input
-                            className="input mono"
-                            placeholder="https://api.deepseek.com"
-                            value={llmBaseUrl}
-                            onChange={(e) => setLlmBaseUrl(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">写稿主力模型 ID</label>
+                          <label className="field-label">纯文字写稿模型 ID（仅写讲稿 / 编大纲）</label>
                           <input
                             className="input mono"
                             placeholder="deepseek-v4-pro"
@@ -1291,11 +1325,22 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                             onChange={(e) => setLlmDefaultModel(e.target.value)}
                           />
                         </div>
+                        <div>
+                          <label className="field-label">
+                            其他辅助任务模型 ID（章节提取 / 质量审核 / 分镜设计）
+                          </label>
+                          <input
+                            className="input mono"
+                            placeholder="推荐 deepseek-flash（留空则回退同写稿模型）"
+                            value={llmAuxiliaryModel}
+                            onChange={(e) => setLlmAuxiliaryModel(e.target.value)}
+                          />
+                        </div>
                       </div>
 
                       <div>
                         <label className="field-label">
-                          写稿模型 API Key（写入本地 <span className="mono">.env</span> 的{' '}
+                          主接口 API Key（供写稿与辅助模型共用，写入本地 <span className="mono">.env</span> 的{' '}
                           <span className="mono">{data.llm_secrets?.primary_key_env || 'D2L_LLM_API_KEY'}</span>）
                         </label>
                         <div style={{ display: 'flex', gap: 6 }}>
@@ -1336,7 +1381,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                       }}
                     >
                       <div style={{ fontWeight: 700, fontSize: 13 }}>
-                        2. 视觉画面与动效代码模型（Stage 4：SVG / HTML 动效 / Remotion / Vision QA）
+                        2. 其他模型：视觉画面与动效代码模型（Stage 4：SVG / HTML 动效 / Remotion / Vision QA）
                       </div>
                       {clearVisualKey ? (
                         <Badge tone="blue">保存后将复用写稿模型 Key</Badge>
@@ -1485,39 +1530,26 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                         </div>
                       </div>
 
-                      <div className="grid-2" style={{ gap: 10 }}>
-                        <div>
-                          <label className="field-label">
-                            Stage 1 逐章提取专用轻量模型（book_analyst，可选）
-                          </label>
-                          <input
-                            className="input mono"
-                            placeholder="留空则跟随写稿主力模型；使用 deepseek-v4-pro 时推荐填 deepseek-flash"
-                            value={llmBookAnalystModel}
-                            onChange={(e) => setLlmBookAnalystModel(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">单次输出上限（max_tokens，超限时自动适配厂商上限）</label>
-                          <select
-                            className="input mono"
-                            value={
-                              [131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens)
-                                ? String(llmMaxTokens)
-                                : String(llmMaxTokens)
-                            }
-                            onChange={(e) => setLlmMaxTokens(Number(e.target.value) || 131072)}
-                          >
-                            {![131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens) && (
-                              <option value={String(llmMaxTokens)}>{llmMaxTokens}（当前自定义）</option>
-                            )}
-                            <option value="131072">131072（128K · 默认防截断，超厂商上限自动降档）</option>
-                            <option value="65536">65536（64K）</option>
-                            <option value="32768">32768（32K）</option>
-                            <option value="16384">16384（16K）</option>
-                            <option value="8192">8192（8K）</option>
-                          </select>
-                        </div>
+                      <div>
+                        <label className="field-label">单次输出上限（max_tokens，非思考模式自动套用防复读保护上限）</label>
+                        <select
+                          className="input mono"
+                          value={
+                            [131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens)
+                              ? String(llmMaxTokens)
+                              : String(llmMaxTokens)
+                          }
+                          onChange={(e) => setLlmMaxTokens(Number(e.target.value) || 131072)}
+                        >
+                          {![131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens) && (
+                            <option value={String(llmMaxTokens)}>{llmMaxTokens}（当前自定义）</option>
+                          )}
+                          <option value="131072">131072（128K · 默认防截断，超厂商上限自动降档）</option>
+                          <option value="65536">65536（64K）</option>
+                          <option value="32768">32768（32K）</option>
+                          <option value="16384">16384（16K）</option>
+                          <option value="8192">8192（8K）</option>
+                        </select>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>

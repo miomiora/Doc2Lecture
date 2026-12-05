@@ -335,6 +335,7 @@ def test_web_settings_global_propagation_online_audio_and_no_shadowing(tmp_path:
     for k in (
         "D2L_LLM_BASE_URL",
         "D2L_LLM_MODEL",
+        "D2L_LLM_AUXILIARY_MODEL",
         "D2L_LLM_API_KEY",
         "D2L_VISUAL_LLM_BASE_URL",
         "D2L_VISUAL_LLM_API_KEY",

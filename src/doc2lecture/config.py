@@ -242,6 +242,8 @@ def upsert_dotenv_file(dotenv_path: Path, updates: dict[str, str | None]) -> Non
         dotenv_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
 
 
+WRITING_LLM_ROLES = {"script_writer", "curriculum_architect"}
+AUXILIARY_LLM_ROLES = {"book_analyst", "curriculum_auditor", "script_auditor", "storyboard_designer"}
 VISUAL_LLM_ROLES = {"visual_coder", "visual_qa"}
 
 ReasoningEffort = Literal["auto", "none", "low", "medium", "high", "max"]
@@ -288,7 +290,10 @@ class LLMConfig(BaseModel):
     base_url: str = "https://api.deepseek.com"
     api_key_env: str = "D2L_LLM_API_KEY"
     api_key: str | None = None
+    # Primary pure-text writing model (used by `script_writer` & `curriculum_architect`)
     default_model: str = "deepseek-flash"
+    # Optional lightweight model for non-writing structured tasks (`book_analyst`, `curriculum_auditor`, `script_auditor`, `storyboard_designer`)
+    auxiliary_model: str | None = None
     # Optional dedicated endpoint & API key for visual/video code generation (visual_coder, visual_qa)
     visual_base_url: str | None = None
     visual_api_key_env: str = "D2L_VISUAL_LLM_API_KEY"
@@ -354,6 +359,15 @@ class LLMConfig(BaseModel):
                 return own
         return self.resolve_base_url()
 
+    def resolve_auxiliary_model(self) -> str | None:
+        if self.auxiliary_model and self.auxiliary_model.strip():
+            return self.auxiliary_model.strip()
+        if "auxiliary_model" not in self.model_fields_set:
+            env_aux = os.environ.get("D2L_LLM_AUXILIARY_MODEL", "").strip()
+            if env_aux:
+                return env_aux
+        return None
+
     def model_for_role(self, role: str) -> str:
         b_url = self.resolve_base_url_for_role(role)
         role_model = (self.role_models.get(role) or "").strip()
@@ -367,6 +381,10 @@ class LLMConfig(BaseModel):
             vis_coder = (self.role_models.get("visual_coder") or "").strip()
             if vis_coder:
                 return _normalize_model_id(vis_coder, b_url)
+        if role in AUXILIARY_LLM_ROLES:
+            aux_model = self.resolve_auxiliary_model()
+            if aux_model:
+                return _normalize_model_id(aux_model, b_url)
         return _normalize_model_id(self.default_model, b_url)
 
     def reasoning_effort_for_role(self, role: str) -> str | None:
@@ -745,6 +763,8 @@ def _load_app_config_unlocked(
         llm_data["base_url"] = _get_env("D2L_LLM_BASE_URL")
     if _get_env("D2L_LLM_MODEL"):
         llm_data["default_model"] = _get_env("D2L_LLM_MODEL")
+    if _get_env("D2L_LLM_AUXILIARY_MODEL"):
+        llm_data["auxiliary_model"] = _get_env("D2L_LLM_AUXILIARY_MODEL")
     if _get_env("D2L_VISUAL_LLM_BASE_URL"):
         llm_data["visual_base_url"] = _get_env("D2L_VISUAL_LLM_BASE_URL")
     if proj_env.get(str(llm_data.get("api_key_env") or "D2L_LLM_API_KEY"), "").strip():

@@ -64,11 +64,9 @@ class _SceneVisualDesignItem(BaseModel):
     scene_id: str
     visual_type: VisualCategory = "concept_diagram"
     title: str
-    visual_purpose: str
     visual_description: str
     composition: str
     on_screen_text: list[str] = Field(default_factory=list)
-    required_elements: list[str] = Field(default_factory=list)
 
 
 class _FastStoryboardLLMResponse(BaseModel):
@@ -80,12 +78,10 @@ class _ProSceneVisualDesignItem(BaseModel):
     visual_type: VisualCategory = "concept_diagram"
     asset_type: AssetType = "html_anim"
     title: str
-    visual_purpose: str
     visual_description: str
     composition: str
     motion_plan: str = ""
     on_screen_text: list[str] = Field(default_factory=list)
-    required_elements: list[str] = Field(default_factory=list)
 
 
 class _ProStoryboardLLMResponse(BaseModel):
@@ -310,11 +306,11 @@ class FastSvgStoryboardStrategy(StoryboardStrategy):
 
             v_type: VisualCategory = design.visual_type if design else ("title_card" if idx == 0 else "concept_diagram")
             title = design.title if (design and design.title) else f"{script.title} - 镜头 {slot.sequence}"
-            v_purpose = design.visual_purpose if design else f"可视化讲解段落 {', '.join(slot.paragraph_ids)}"
+            v_purpose = title
             v_desc = design.visual_description if design else (slot.visual_hint or slot.narration[:80])
             comp = design.composition if design else "顶部标题栏，中部核心结构化示意图卡片，底部预留 140px 字幕安全区"
             screen_txt = design.on_screen_text if (design and design.on_screen_text) else [title]
-            req_elems = design.required_elements if (design and design.required_elements) else screen_txt
+            req_elems: list[str] = []
 
             trans = (
                 TransitionSpec(type="cut", duration_ms=0)
@@ -421,7 +417,7 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
 
             v_type: VisualCategory = design.visual_type if design else ("title_card" if idx == 0 else "concept_diagram")
             title = design.title if (design and design.title) else f"{script.title} - 镜头 {slot.sequence}"
-            v_purpose = design.visual_purpose if design else f"动态可视化讲解段落 {', '.join(slot.paragraph_ids)}"
+            v_purpose = title
             v_desc = design.visual_description if design else (slot.visual_hint or slot.narration[:80])
             comp = design.composition if design else "顶部标题栏，中部核心动态图解卡片，底部预留 140px 字幕安全区"
             motion_plan = (
@@ -430,7 +426,7 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 else "0~2s 标题与核心卡片错峰入场；中段依次点亮关键节点并沿连线传输数据脉冲；尾段高亮总结保持柔和微光流动"
             )
             screen_txt = design.on_screen_text if (design and design.on_screen_text) else [title]
-            req_elems = design.required_elements if (design and design.required_elements) else screen_txt
+            req_elems: list[str] = []
 
             base_span = slot.audio_end_ms - slot.audio_start_ms
             if idx < total_scenes - 1:

@@ -62,6 +62,7 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_LLM_AUXILIARY_MODEL",
         "D2L_VISUAL_LLM_BASE_URL",
         "D2L_VISUAL_LLM_API_KEY",
     ):
@@ -568,6 +569,7 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_LLM_AUXILIARY_MODEL",
         "D2L_VISUAL_LLM_BASE_URL",
         "D2L_VISUAL_LLM_API_KEY",
     ):
@@ -582,7 +584,7 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
         json={
             "llm_base_url": "https://api.deepseek.com",
             "llm_default_model": "deepseek-v4-pro",
-            "llm_book_analyst_model": "deepseek-flash",
+            "llm_auxiliary_model": "deepseek-flash",
             "llm_reasoning_effort": "low",
             "llm_visual_reasoning_effort": "none",
             "llm_max_tokens": 131072,
@@ -593,8 +595,14 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
     )
     assert put_res.status_code == 200, put_res.text
     loaded = cfg_mod.load_app_config(project_dir=proj_dir)
-    assert loaded.llm.model_for_role("book_analyst") == "deepseek-flash"
+    # Only pure-text writing roles use Pro; all structured extraction / audit / storyboard roles use auxiliary_model!
+    assert loaded.llm.model_for_role("script_writer") == "deepseek-v4-pro"
     assert loaded.llm.model_for_role("curriculum_architect") == "deepseek-v4-pro"
+    assert loaded.llm.model_for_role("book_analyst") == "deepseek-flash"
+    assert loaded.llm.model_for_role("curriculum_auditor") == "deepseek-flash"
+    assert loaded.llm.model_for_role("script_auditor") == "deepseek-flash"
+    assert loaded.llm.model_for_role("storyboard_designer") == "deepseek-flash"
+    assert loaded.llm.model_for_role("visual_coder") == "deepseek-flash"
     assert loaded.llm.reasoning_effort_for_role("script_writer") == "low"
     assert loaded.llm.reasoning_effort_for_role("visual_coder") == "none"
     assert loaded.llm.max_tokens == 131072
@@ -617,6 +625,7 @@ async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinkin
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_LLM_AUXILIARY_MODEL",
         "D2L_VISUAL_LLM_BASE_URL",
         "D2L_VISUAL_LLM_API_KEY",
     ):
@@ -869,4 +878,61 @@ async def test_stage4_patch_repair_fallback_cache_and_runaway_precision(tmp_path
     assert reused.asset_type == "svg"
     assert reused.error_message.startswith("fallback_template_from_html_anim:")
     assert fb_llm.calls == calls_before
+
+
+def test_stage2_kp_backfill_and_slim_stage3_storyboard_schema() -> None:
+    """1. Stage 2 deterministically backfills `related_knowledge_ids` from `source_mapping` (zero wasted Pro rewrites).
+    2. Stage 3 storyboard LLM schema drops dead `visual_purpose` & `required_elements` fields while ignoring extras."""
+    from doc2lecture.engine.gates import validate_lesson_script
+    from doc2lecture.schemas.stage2 import LessonScript, LessonSpec, ParagraphSourceRef, ScriptParagraph
+    from doc2lecture.stages.stage2_script import normalize_lesson_script
+    from doc2lecture.stages.stage3_audio_storyboard import _FastStoryboardLLMResponse, _ProStoryboardLLMResponse
+
+    spec = LessonSpec(
+        course_id="C1",
+        course_title="Agents",
+        module_id="M1",
+        curriculum_chapter_id="CCH-001",
+        lesson_id="L098",
+        lesson_title="Orchestration",
+        duration_minutes=10,
+        knowledge_points=["KP-CH010-036", "KP-CH010-037"],
+    )
+    draft = LessonScript(
+        lesson_id="L098",
+        title="Orchestration",
+        paragraphs=[
+            ScriptParagraph(
+                paragraph_id="raw-1",
+                segment_title="Part 1",
+                related_knowledge_ids=[],
+                narration="讲解双 Agent 编排。",
+                teaching_purpose="引入",
+                source_mapping=[ParagraphSourceRef(knowledge_id="KP-CH010-036", pdf_pages=[305])],
+            ),
+            ScriptParagraph(
+                paragraph_id="raw-2",
+                segment_title="Part 2",
+                related_knowledge_ids=[],
+                narration="讲解多网站并行搜索。",
+                teaching_purpose="展开",
+                source_mapping=[
+                    ParagraphSourceRef(knowledge_id="KP-CH010-037", pdf_pages=[307]),
+                    ParagraphSourceRef(knowledge_id="KP-UNKNOWN-999", pdf_pages=[999]),
+                ],
+            ),
+        ],
+    )
+    normalize_lesson_script(draft, spec, "L098", version=1)
+    assert draft.paragraphs[0].paragraph_id == "P-001"
+    assert draft.paragraphs[0].related_knowledge_ids == ["KP-CH010-036"]
+    assert draft.paragraphs[1].related_knowledge_ids == ["KP-CH010-037"]
+    assert validate_lesson_script(spec, draft) == []
+
+    pro_schema_str = json.dumps(_ProStoryboardLLMResponse.model_json_schema())
+    fast_schema_str = json.dumps(_FastStoryboardLLMResponse.model_json_schema())
+    for dead_key in ("visual_purpose", "required_elements"):
+        assert dead_key not in pro_schema_str
+        assert dead_key not in fast_schema_str
+
 

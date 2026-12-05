@@ -570,7 +570,10 @@ async def _produce_single_asset(
         if timing_cues
         else (f"对应镜头口播原文：\n{scene.narration}\n" if scene else "")
     )
-    asset_compact = _compact_json(asset.model_dump(exclude_none=True))
+    asset_dict = asset.model_dump(exclude_none=True)
+    if not asset_dict.get("required_elements"):
+        asset_dict.pop("required_elements", None)
+    asset_compact = _compact_json(asset_dict)
     first_llm_notified = False
 
     def _notify_first_llm() -> None:

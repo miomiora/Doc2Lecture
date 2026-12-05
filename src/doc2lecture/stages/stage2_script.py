@@ -46,6 +46,32 @@ def _compact_json(obj: object) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
+def normalize_lesson_script(
+    script: LessonScript,
+    spec: LessonSpec,
+    lesson_id: str,
+    version: int,
+) -> None:
+    """Renumber P-xxx IDs and deterministically backfill `related_knowledge_ids` from `source_mapping`.
+
+    Prevents spurious full-script LLM rewrites when `script_writer` populates `source_mapping[].knowledge_id`
+    while leaving `related_knowledge_ids` empty.
+    """
+    script.lesson_id = lesson_id
+    script.version = version
+    allowed_kps = set(spec.knowledge_points) | set(spec.prerequisites)
+    for i, p in enumerate(script.paragraphs, start=1):
+        p.paragraph_id = f"P-{i:03d}"
+        merged_kps: list[str] = []
+        for kid in p.related_knowledge_ids:
+            if kid in allowed_kps and kid not in merged_kps:
+                merged_kps.append(kid)
+        for sm in p.source_mapping:
+            if sm.knowledge_id in allowed_kps and sm.knowledge_id not in merged_kps:
+                merged_kps.append(sm.knowledge_id)
+        p.related_knowledge_ids = merged_kps
+
+
 def _format_lesson_context_prefix(
     spec: LessonSpec,
     material: MaterialPack,
@@ -211,10 +237,7 @@ async def run_stage2_script(
             user_prompt=write_prompt,
             response_model=LessonScript,
         )
-        script.lesson_id = lesson_id
-        script.version = 1
-        for i, p in enumerate(script.paragraphs, start=1):
-            p.paragraph_id = f"P-{i:03d}"
+        normalize_lesson_script(script, spec, lesson_id, version=1)
 
         rev_log = RevisionLog(lesson_id=lesson_id)
         max_rounds = max(1, config.pipeline.max_stage2_repair_rounds)
@@ -247,10 +270,7 @@ async def run_stage2_script(
                     user_prompt=rev_prompt,
                     response_model=LessonScript,
                 )
-                script.lesson_id = lesson_id
-                script.version = round_idx + 1
-                for i, p in enumerate(script.paragraphs, start=1):
-                    p.paragraph_id = f"P-{i:03d}"
+                normalize_lesson_script(script, spec, lesson_id, version=round_idx + 1)
                 continue
 
             # Technical + Pedagogical Audit (B3): unified single-call by default (cuts audit tokens ~50%+)
@@ -334,10 +354,7 @@ async def run_stage2_script(
                     user_prompt=rev_prompt,
                     response_model=LessonScript,
                 )
-                script.lesson_id = lesson_id
-                script.version = round_idx + 1
-                for i, p in enumerate(script.paragraphs, start=1):
-                    p.paragraph_id = f"P-{i:03d}"
+                normalize_lesson_script(script, spec, lesson_id, version=round_idx + 1)
                 rev_log.records.append(
                     RevisionRecord(
                         round_index=round_idx,

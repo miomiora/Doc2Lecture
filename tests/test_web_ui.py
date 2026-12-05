@@ -148,6 +148,7 @@ def test_update_settings_syncs_dotenv_and_takes_effect_immediately(tmp_path: Pat
     for env_key in (
         "D2L_LLM_BASE_URL",
         "D2L_LLM_MODEL",
+        "D2L_LLM_AUXILIARY_MODEL",
         "D2L_LLM_API_KEY",
         "D2L_VISUAL_LLM_BASE_URL",
         "D2L_VISUAL_LLM_API_KEY",

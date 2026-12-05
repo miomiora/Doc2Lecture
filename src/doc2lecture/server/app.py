@@ -28,6 +28,7 @@ from doc2lecture.compilers.pdf_parser import (
 )
 from doc2lecture.compilers.timeline_compiler import compile_timeline_and_srt
 from doc2lecture.config import (
+    AUXILIARY_LLM_ROLES,
     ASRProvider,
     AppConfig,
     LLMConfig,
@@ -109,7 +110,7 @@ from doc2lecture.stages.stage1_curriculum import (
     render_curriculum_outline_md,
     run_stage1_curriculum,
 )
-from doc2lecture.stages.stage2_script import run_stage2_script
+from doc2lecture.stages.stage2_script import normalize_lesson_script, run_stage2_script
 from doc2lecture.stages.stage3_audio_storyboard import run_stage3_audio_and_storyboard
 from doc2lecture.stages.stage4_production import (
     _format_scene_timing_cues,
@@ -316,9 +317,10 @@ class UpdateSettingsRequest(BaseModel):
     asr_language: str | None = None
     asr_api_key: str | None = None
     clear_asr_api_key: bool = False
-    # Dual LLM settings
+    # Dual / Tiered LLM settings (Writing Pro model vs Auxiliary Flash model vs Visual Code model)
     llm_base_url: str | None = None
     llm_default_model: str | None = None
+    llm_auxiliary_model: str | None = None
     llm_api_key: str | None = None
     llm_book_analyst_model: str | None = None
     llm_visual_base_url: str | None = None
@@ -811,6 +813,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         dotenv_updates: dict[str, str | None] = {}
         trimmed_base_url = req.llm_base_url.strip() if req.llm_base_url is not None else None
         trimmed_default_model = req.llm_default_model.strip() if req.llm_default_model is not None else None
+        trimmed_aux_model = req.llm_auxiliary_model.strip() if req.llm_auxiliary_model is not None else None
         trimmed_book_analyst = req.llm_book_analyst_model.strip() if req.llm_book_analyst_model is not None else None
         trimmed_vis_url = req.llm_visual_base_url.strip() if req.llm_visual_base_url is not None else None
         trimmed_vis_model = req.llm_visual_model.strip() if req.llm_visual_model is not None else None
@@ -821,6 +824,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if trimmed_default_model:
             raw_cfg.setdefault("llm", {})["default_model"] = trimmed_default_model
             dotenv_updates["D2L_LLM_MODEL"] = trimmed_default_model
+        if req.llm_auxiliary_model is not None:
+            raw_cfg.setdefault("llm", {})["auxiliary_model"] = trimmed_aux_model or None
+            dotenv_updates["D2L_LLM_AUXILIARY_MODEL"] = trimmed_aux_model or None
+            if req.llm_book_analyst_model is None:
+                for aux_role in AUXILIARY_LLM_ROLES:
+                    raw_cfg.setdefault("llm", {}).setdefault("role_models", {})[aux_role] = None
+                    dotenv_updates[f"D2L_LLM_MODEL_{aux_role.upper()}"] = None
         if req.llm_book_analyst_model is not None:
             raw_cfg.setdefault("llm", {}).setdefault("role_models", {})["book_analyst"] = trimmed_book_analyst or None
             dotenv_updates["D2L_LLM_MODEL_BOOK_ANALYST"] = trimmed_book_analyst or None
@@ -899,7 +909,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             or (bool(trimmed_default_model) and trimmed_default_model != prev_cfg.llm.default_model)
         )
         roles_to_clear: set[str] = set()
+        clear_stale_aux = False
         if trimmed_base_url or trimmed_default_model:
+            if req.llm_auxiliary_model is None:
+                cur_aux = str(raw_cfg.get("llm", {}).get("auxiliary_model") or os.environ.get("D2L_LLM_AUXILIARY_MODEL", ""))
+                if cur_aux and "deepseek" in cur_aux.lower() and "deepseek.com" not in effective_base_url.lower():
+                    raw_cfg.setdefault("llm", {})["auxiliary_model"] = None
+                    dotenv_updates["D2L_LLM_AUXILIARY_MODEL"] = None
+                    clear_stale_aux = True
             raw_role_models = raw_cfg.setdefault("llm", {}).setdefault("role_models", {})
             for role_name, role_val in list(raw_role_models.items()):
                 if LLMConfig.is_visual_role(role_name) or not role_val:
@@ -950,6 +967,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                     p_cfg["llm"]["base_url"] = trimmed_base_url
                                 if trimmed_default_model:
                                     p_cfg["llm"]["default_model"] = trimmed_default_model
+                                if req.llm_auxiliary_model is not None:
+                                    p_cfg["llm"]["auxiliary_model"] = trimmed_aux_model or None
+                                    if req.llm_book_analyst_model is None:
+                                        for aux_role in AUXILIARY_LLM_ROLES:
+                                            p_cfg["llm"].setdefault("role_models", {})[aux_role] = None
+                                elif clear_stale_aux:
+                                    p_cfg["llm"]["auxiliary_model"] = None
                                 if req.llm_book_analyst_model is not None:
                                     p_cfg["llm"].setdefault("role_models", {})["book_analyst"] = trimmed_book_analyst or None
                                 if req.llm_visual_base_url is not None:
@@ -3097,8 +3121,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     ),
                     response_model=LessonScript,
                 )
-            revised.lesson_id = lesson_id
-            revised.version = cur_script.version + 1
+            spec_path = s2_dir / "lesson_spec.json"
+            if spec_path.exists():
+                spec_obj = LessonSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
+                normalize_lesson_script(revised, spec_obj, lesson_id, version=cur_script.version + 1)
+            else:
+                revised.lesson_id = lesson_id
+                revised.version = cur_script.version + 1
             script_path.write_text(revised.model_dump_json(indent=2), encoding="utf-8")
             (s2_dir / "script_final.md").write_text(revised.to_markdown(), encoding="utf-8")
             return {"version": revised.version, "message": f"讲稿已按意见修订至 v{revised.version}"}

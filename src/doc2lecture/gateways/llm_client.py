@@ -556,22 +556,43 @@ class OpenAICompatClient:
         except Exception as exc:
             return False, f"写稿模型连通失败: {exc}"
 
+        aux_model = cfg.model_for_role("storyboard_designer")
         vis_url = cfg.resolve_base_url_for_role("visual_coder")
         vis_model = cfg.model_for_role("visual_coder")
         vis_own_key = cfg.resolve_visual_own_api_key()
-        if vis_url != cfg.resolve_base_url() or vis_own_key or vis_model != model:
+        primary_url = cfg.resolve_base_url()
+
+        aux_tested_content: str | None = None
+        if aux_model != model:
             try:
-                vis_client, _ = self._client_for_role("visual_coder", cfg)
-                v_resp = await vis_client.chat.completions.create(
-                    model=vis_model,
+                aux_client, _ = self._client_for_role("storyboard_designer", cfg)
+                a_resp = await aux_client.chat.completions.create(
+                    model=aux_model,
                     messages=[{"role": "user", "content": "Reply with OK"}],
                     max_tokens=8,
                     temperature=0.0,
                 )
-                v_content = (v_resp.choices[0].message.content or "").strip()
-                msg += f" | 视觉模型 OK ({vis_url} | {vis_model} | '{v_content[:12]}')"
+                aux_tested_content = (a_resp.choices[0].message.content or "").strip()
+                msg += f" | 辅助模型 OK ({primary_url} | {aux_model} | '{aux_tested_content[:12]}')"
             except Exception as exc:
-                return False, f"{msg} | 视觉模型连通失败 ({vis_url} | {vis_model}): {exc}"
+                return False, f"{msg} | 辅助模型连通失败 ({primary_url} | {aux_model}): {exc}"
+
+        if vis_url != primary_url or vis_own_key or vis_model != model:
+            if aux_tested_content is not None and vis_model == aux_model and vis_url == primary_url and not vis_own_key:
+                msg += f" | 视觉模型 OK ({vis_url} | {vis_model} | '{aux_tested_content[:12]}')"
+            else:
+                try:
+                    vis_client, _ = self._client_for_role("visual_coder", cfg)
+                    v_resp = await vis_client.chat.completions.create(
+                        model=vis_model,
+                        messages=[{"role": "user", "content": "Reply with OK"}],
+                        max_tokens=8,
+                        temperature=0.0,
+                    )
+                    v_content = (v_resp.choices[0].message.content or "").strip()
+                    msg += f" | 视觉模型 OK ({vis_url} | {vis_model} | '{v_content[:12]}')"
+                except Exception as exc:
+                    return False, f"{msg} | 视觉模型连通失败 ({vis_url} | {vis_model}): {exc}"
         return True, msg
 
     async def _wait_for_quota_recovery(

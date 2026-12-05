@@ -761,6 +761,7 @@ export interface SettingsResponse {
     llm?: {
       base_url?: string;
       default_model?: string;
+      auxiliary_model?: string | null;
       visual_base_url?: string | null;
       role_models?: Record<string, string>;
       reasoning_effort?: ReasoningEffort;
