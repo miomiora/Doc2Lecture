@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from doc2lecture.cli import app
 from doc2lecture.config import AppConfig
-from doc2lecture.engine.state import LessonStatus, ProjectStatus
+from doc2lecture.engine.state import LessonStatus, ProjectStatus, TaskStatus
 from doc2lecture.schemas.common import AuditIssue, AuditReport, AuditVerdict, Importance, Severity
 from doc2lecture.schemas.stage1 import (
     BookStructure,
@@ -455,10 +455,22 @@ async def test_full_4_stage_pipeline_and_idempotent_rerun(tmp_path: Path) -> Non
 
     calls_after_first_run = dict(fake_llm.call_counts)
 
-    # 5. Re-run Stage 1, Stage 2, Stage 3 without --force -> 0 new LLM calls (SHA256 idempotency!)
+    # 5. Re-run Stage 1, Stage 2, Stage 3, Stage 4 without --force -> 0 new LLM calls (SHA256 / disk cache idempotency!)
     await run_stage1_curriculum(pdir, cfg, fake_llm)
     await run_stage2_script(pdir, "L001", cfg, fake_llm)
     await run_stage3_audio_and_storyboard(pdir, "L001", cfg, fake_llm, fake_media)  # type: ignore[arg-type]
+    await run_stage4_production(pdir, "L001", cfg, fake_llm, fake_media)  # type: ignore[arg-type]
+    assert fake_llm.call_counts == calls_after_first_run
+
+    # 6. Simulate mid-D1 interruption (status=RUNNING, no production_assets.json) and verify checkpoint resume works
+    lesson_dir = pdir / "lessons" / "L001"
+    l_interrupted = LessonStatus.load_or_create("demo_proj", "L001", lesson_dir)
+    l_interrupted.current_stage = "stage4_assets"
+    l_interrupted.steps["D1_render_assets"].status = TaskStatus.RUNNING
+    l_interrupted.save(lesson_dir)
+    (lesson_dir / "stage4_production" / "production_assets.json").unlink(missing_ok=True)
+    resumed_manifest = await run_stage4_production(pdir, "L001", cfg, fake_llm, fake_media)  # type: ignore[arg-type]
+    assert Path(resumed_manifest.video_path).exists()
     assert fake_llm.call_counts == calls_after_first_run
 
     # Verify CLI status command renders cleanly

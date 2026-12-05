@@ -1548,7 +1548,7 @@ async def run_stage4_production(
     d1_inputs = [s3_dir / "asset_manifest.json", style_path]
     d1_hash = compute_inputs_hash(d1_inputs)
     prev_d1_step = l_status.steps.get("D1_render_assets")
-    prev_d1_hash = prev_d1_step.inputs_hash if prev_d1_step is not None else ""
+    prev_d1_hash = prev_d1_step.input_hash if prev_d1_step is not None else ""
     style_hash_file = s4_dir / ".style_hash"
     cur_style_sha = sha256_file(style_path) if style_path.exists() else ""
     prev_style_sha = style_hash_file.read_text(encoding="utf-8").strip() if style_hash_file.exists() else ""
