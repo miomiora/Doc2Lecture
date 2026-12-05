@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -12,6 +13,32 @@ from doc2lecture.schemas.stage1 import ParsedBook, ParsedPage, SourceDocSummary,
 SUPPORTED_TEXT_EXTS = {".txt", ".md", ".markdown", ".rst", ".text"}
 SUPPORTED_SOURCE_EXTS = {".pdf", *SUPPORTED_TEXT_EXTS}
 _MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*#*\s*$")
+_CAPTION_RE = re.compile(
+    r"^(?:图|表|插图|示意图|Figure|Fig\.?|Table)\s*[\dA-Za-z]+(?:[.\-]\d+)*\s*[:：.\-\s]\s*.{2,100}$",
+    re.IGNORECASE,
+)
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_figure_captions(text: str) -> list[str]:
+    captions: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or len(ln) > 120:
+            continue
+        if _CAPTION_RE.match(ln):
+            if ln not in captions:
+                captions.append(ln)
+            if len(captions) >= 6:
+                break
+    return captions
 
 
 def _read_text_with_fallback(path: Path) -> str:
@@ -107,6 +134,7 @@ def parse_pdf_book(pdf_path: Path) -> ParsedBook:
                     is_suspect_scan_or_garbled=is_suspect,
                     source_file=pdf_path.name,
                     source_page_label=f"p.{pdf_page_num}",
+                    figure_captions=_extract_figure_captions(cleaned),
                 )
             )
 
@@ -123,6 +151,7 @@ def parse_pdf_book(pdf_path: Path) -> ParsedBook:
                     start_page=1,
                     end_page=total_pages,
                     page_count=total_pages,
+                    sha256=_file_sha256(pdf_path),
                 )
             ],
         )
@@ -236,30 +265,72 @@ def parse_text_document(text_path: Path, max_chars_per_page: int = 2400) -> Pars
                 start_page=1,
                 end_page=total,
                 page_count=total,
+                sha256=_file_sha256(text_path),
             )
         ],
     )
 
 
+def _parse_single_with_cache(
+    src_path: Path,
+    *,
+    max_chars_per_text_page: int = 2400,
+    cache_dir: Path | None = None,
+) -> ParsedBook:
+    ext = src_path.suffix.lower()
+    if ext != ".pdf" and ext not in SUPPORTED_TEXT_EXTS:
+        raise ValueError(
+            f"Unsupported source format '{src_path.name}'. Supported formats: PDF (.pdf) and plain text ({', '.join(sorted(SUPPORTED_TEXT_EXTS))})."
+        )
+    file_hash = _file_sha256(src_path)
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{file_hash[:16]}.json"
+        if cache_file.exists():
+            try:
+                cached = ParsedBook.model_validate_json(cache_file.read_text(encoding="utf-8"))
+                if cached.source_files and cached.source_files[0].sha256 == file_hash:
+                    # Keep current filename in case file was renamed
+                    if cached.source_filename != src_path.name:
+                        cached.source_filename = src_path.name
+                        cached.source_files[0].filename = src_path.name
+                        for pg in cached.pages:
+                            pg.source_file = src_path.name
+                    return cached
+            except Exception:
+                pass
+
+    parsed = (
+        parse_pdf_book(src_path)
+        if ext == ".pdf"
+        else parse_text_document(src_path, max_chars_per_page=max_chars_per_text_page)
+    )
+    if cache_file is not None:
+        try:
+            cache_file.write_text(parsed.model_dump_json(), encoding="utf-8")
+        except OSError:
+            pass
+    return parsed
+
+
 def parse_source_documents(
     source_paths: list[Path],
     max_chars_per_text_page: int = 2400,
+    cache_dir: Path | None = None,
 ) -> ParsedBook:
-    """Parse one or more PDF / plain-text documents into a single unified virtual ParsedBook."""
+    """Parse one or more PDF / plain-text documents into a single unified virtual ParsedBook.
+
+    When `cache_dir` is given, each source document is cached individually by content SHA256
+    so incrementally appending new documents reuses all previously parsed files without reparsing.
+    """
     if not source_paths:
         raise ValueError("At least one source document (PDF or plain text) is required.")
 
-    parsed_list: list[ParsedBook] = []
-    for p in source_paths:
-        ext = p.suffix.lower()
-        if ext == ".pdf":
-            parsed_list.append(parse_pdf_book(p))
-        elif ext in SUPPORTED_TEXT_EXTS:
-            parsed_list.append(parse_text_document(p, max_chars_per_page=max_chars_per_text_page))
-        else:
-            raise ValueError(
-                f"Unsupported source format '{p.name}'. Supported formats: PDF (.pdf) and plain text ({', '.join(sorted(SUPPORTED_TEXT_EXTS))})."
-            )
+    parsed_list: list[ParsedBook] = [
+        _parse_single_with_cache(p, max_chars_per_text_page=max_chars_per_text_page, cache_dir=cache_dir)
+        for p in source_paths
+    ]
 
     if len(parsed_list) == 1:
         return parsed_list[0]
@@ -294,6 +365,7 @@ def parse_source_documents(
                 )
             )
         doc_type = "pdf" if src_path.suffix.lower() == ".pdf" else "text"
+        doc_sha = doc_book.source_files[0].sha256 if doc_book.source_files else _file_sha256(src_path)
         merged_summaries.append(
             SourceDocSummary(
                 filename=src_path.name,
@@ -301,6 +373,7 @@ def parse_source_documents(
                 start_page=start_p,
                 end_page=end_p,
                 page_count=doc_book.total_pages,
+                sha256=doc_sha,
             )
         )
         offset = end_p
@@ -322,12 +395,17 @@ def format_pages_slice(
     end_pdf_page: int,
     max_chars_per_page: int = 4500,
 ) -> str:
-    """Format a 1-based inclusive slice of logical pages with explicit page & source markers."""
+    """Format a 1-based inclusive slice of logical pages with explicit page, source & figure markers."""
     multi = len(parsed_book.source_files) > 1
     chunks: list[str] = []
     for p in parsed_book.pages:
         if start_pdf_page <= p.pdf_page <= end_pdf_page:
             body = p.text[:max_chars_per_page]
             tag = f"PDF Page {p.pdf_page} | {p.source_file}" if (multi and p.source_file) else f"PDF Page {p.pdf_page}"
-            chunks.append(f"=== [{tag}] ===\n{body}")
+            fig_note = ""
+            if p.figure_captions:
+                fig_note = f"\n[原书本页图表标题：{'；'.join(p.figure_captions[:4])}]"
+            elif p.has_images:
+                fig_note = "\n[原书本页含插图/图表（纯文本无法直接显示图像，请用清晰结构描述其含义）]"
+            chunks.append(f"=== [{tag}] ==={fig_note}\n{body}")
     return "\n\n".join(chunks)

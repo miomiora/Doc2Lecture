@@ -1,15 +1,24 @@
-"""Stage 1: Deterministic PDF -> Book Structure -> Chapter KP Extraction -> Curriculum & Audit."""
+"""Stage 1: Scalable Multi-Doc PDF/Text -> Per-Doc Structure -> Sub-Chapter Chunked KP Extraction -> Hierarchical Curriculum & Audit."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
+import re
+import shutil
 from pathlib import Path
 from typing import Callable
 
 from pydantic import BaseModel, Field
 
-from doc2lecture.compilers.pdf_parser import format_pages_slice, parse_source_documents
+from doc2lecture.compilers.pdf_parser import (
+    SUPPORTED_SOURCE_EXTS,
+    format_pages_slice,
+    parse_source_documents,
+    slice_pdf_book,
+)
 from doc2lecture.config import AppConfig
 from doc2lecture.engine.gates import (
     GateError,
@@ -20,8 +29,10 @@ from doc2lecture.engine.gates import (
 from doc2lecture.engine.observability import audit_context, local_engine_fingerprint, write_project_usage_summary
 from doc2lecture.engine.state import (
     ProjectStatus,
+    StepRecord,
     TaskStatus,
     compute_inputs_hash,
+    local_now_iso,
     mark_step_finished,
     mark_step_running,
 )
@@ -32,19 +43,41 @@ from doc2lecture.prompts import (
     CURRICULUM_ARCHITECT_SYSTEM,
     CURRICULUM_AUDITOR_SYSTEM,
 )
-from doc2lecture.schemas.common import AuditReport
+from doc2lecture.schemas.common import AuditIssue, AuditReport, AuditVerdict
 from doc2lecture.schemas.stage1 import (
     BookStructure,
     ChapterInfo,
     ChapterKnowledge,
+    ChapterSection,
     CoverageReport,
+    CurriculumChapter,
+    CurriculumModule,
     CurriculumPlan,
+    KnowledgeDependencyEdge,
     KnowledgeDependencyGraph,
     KnowledgeMaster,
     KnowledgePoint,
     ParsedBook,
+    ParsedPage,
+    SourceDocSummary,
     SourceMappingItem,
+    TocEntry,
 )
+
+_HEADING_LINE_RE = re.compile(
+    r"^(?:"
+    r"第[一二三四五六七八九十百零\d]+[章节部篇讲]"
+    r"|Chapter\s+\d+"
+    r"|Part\s+[\dIVX]+"
+    r"|Section\s+\d+"
+    r"|Appendix\s+[A-Z\d]+"
+    r"|附录\s*[A-Z\d一二三四五六七八九十]*"
+    r"|\d+(?:\.\d+){0,2}\s+\S+"
+    r"|#{1,3}\s+\S+"
+    r")",
+    re.IGNORECASE,
+)
+_LESSON_NUM_RE = re.compile(r"(\d+)$")
 
 
 def _normalize_chapter_knowledge(ck: ChapterKnowledge, ch: ChapterInfo) -> tuple[int, int]:
@@ -90,12 +123,24 @@ def _normalize_chapter_knowledge(ck: ChapterKnowledge, ch: ChapterInfo) -> tuple
         seen_ids.add(kp.knowledge_id)
         if not kp.source.pdf_pages:
             kp.source.pdf_pages = [ch.start_pdf_page]
+        else:
+            # Clamp any out-of-range page numbers safely inside chapter span
+            clamped = sorted({max(ch.start_pdf_page, min(ch.end_pdf_page, int(p))) for p in kp.source.pdf_pages})
+            kp.source.pdf_pages = clamped or [ch.start_pdf_page]
+
+        # Backfill missing source_section from chapter section page spans when available
+        if not (kp.source.source_section or "").strip() and ch.sections:
+            first_p = kp.source.pdf_pages[0]
+            for sec in ch.sections:
+                if sec.start_pdf_page <= first_p <= sec.end_pdf_page:
+                    kp.source.source_section = f"{sec.section_id} {sec.title}".strip()
+                    break
 
     return dropped_dups, renamed_count
 
 
 def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
-    """Compact 1-line-per-KP representation so 400+ KP books stay well within LLM context limits."""
+    """Compact section-aware 1-line-per-KP representation preserving source_section and must_explain count."""
     lines: list[str] = []
     for kp in master.knowledge_points:
         imp = kp.importance.value if hasattr(kp.importance, "value") else str(kp.importance)
@@ -103,9 +148,40 @@ def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
         dur = kp.teaching_requirements.recommended_duration
         pre = ",".join(kp.prerequisites) if kp.prerequisites else "-"
         pages = ",".join(str(p) for p in kp.source.pdf_pages[:4]) if kp.source.pdf_pages else "-"
-        desc = " ".join(kp.description.split())[:88]
-        lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {imp} | {diff} | {dur}m | {kp.name} | pre:{pre} | P{pages} | {desc}")
+        sec = " ".join((kp.source.source_section or "-").split())[:36] or "-"
+        desc = " ".join(kp.description.split())[:130]
+        must_cnt = len(kp.teaching_requirements.must_explain)
+        lines.append(
+            f"{kp.knowledge_id} | {kp.chapter_id} | sec:{sec} | {imp} | {diff} | {kp.knowledge_type} | {dur}m | {kp.name} | pre:{pre} | P{pages} | must:{must_cnt} | {desc}"
+        )
     return "\n".join(lines)
+
+
+def _format_rich_batch_kps(kps: list[KnowledgePoint]) -> str:
+    """Rich structured digest for a single hierarchical planning batch (~20-50 KPs) preserving section & must_explain."""
+    items: list[dict[str, object]] = []
+    for kp in kps:
+        imp = kp.importance.value if hasattr(kp.importance, "value") else str(kp.importance)
+        diff = kp.difficulty.value if hasattr(kp.difficulty, "value") else str(kp.difficulty)
+        entry: dict[str, object] = {
+            "id": kp.knowledge_id,
+            "chapter_id": kp.chapter_id,
+            "source_section": kp.source.source_section or "",
+            "name": kp.name,
+            "importance": imp,
+            "difficulty": diff,
+            "type": kp.knowledge_type,
+            "recommended_duration": kp.teaching_requirements.recommended_duration,
+            "pdf_pages": kp.source.pdf_pages,
+            "prerequisites": kp.prerequisites,
+            "description": kp.description,
+        }
+        if kp.teaching_requirements.must_explain:
+            entry["must_explain"] = kp.teaching_requirements.must_explain
+        if kp.teaching_requirements.examples:
+            entry["examples"] = kp.teaching_requirements.examples[:3]
+        items.append(entry)
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
 def format_curriculum_plan_for_audit(plan: CurriculumPlan) -> str:
@@ -155,6 +231,28 @@ def _backfill_plan_source_mapping(plan: CurriculumPlan, master: KnowledgeMaster)
         ]
 
 
+def _normalize_plan_prerequisites(plan: CurriculumPlan, master: KnowledgeMaster) -> None:
+    """Resolve any KP IDs mistakenly placed in lesson.prerequisites into canonical lesson IDs & drop invalid refs."""
+    kp_to_lesson: dict[str, str] = {}
+    valid_lids: set[str] = set()
+    flat = plan.iter_lessons()
+    for _, _, lesson in flat:
+        valid_lids.add(lesson.lesson_id)
+        for kid in lesson.knowledge_points:
+            kp_to_lesson.setdefault(kid, lesson.lesson_id)
+
+    for _, _, lesson in flat:
+        cleaned: list[str] = []
+        for raw_pre in lesson.prerequisites:
+            pre = str(raw_pre or "").strip()
+            if not pre:
+                continue
+            target_lid = pre if pre in valid_lids else kp_to_lesson.get(pre, "")
+            if target_lid and target_lid != lesson.lesson_id and target_lid not in cleaned:
+                cleaned.append(target_lid)
+        lesson.prerequisites = cleaned
+
+
 class _ArchitectBundle(BaseModel):
     """Combined structured output from Curriculum Architect in a single coherent pass."""
 
@@ -194,12 +292,650 @@ def render_curriculum_outline_md(plan: CurriculumPlan, coverage: CoverageReport)
     return "\n".join(lines)
 
 
+def _uniform_subsample(items: list[str], limit: int) -> list[str]:
+    if len(items) <= limit or limit <= 0:
+        return items
+    if limit == 1:
+        return [items[0]]
+    n = len(items)
+    idxs = sorted({round(i * (n - 1) / float(limit - 1)) for i in range(limit)})
+    return [items[i] for i in idxs]
+
+
+def _extract_document_heading_samples(pages: list[ParsedPage], max_samples: int = 160) -> str:
+    """Extract heading lines uniformly across ALL pages of a document (never truncating past page 135)."""
+    heading_hits: list[str] = []
+    fallback_snippets: list[str] = []
+    for p in pages:
+        if p.char_count <= 20:
+            continue
+        lines = [ln.strip() for ln in p.text.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        matched_on_page = False
+        for ln in lines[:12]:
+            if 2 <= len(ln) <= 90 and _HEADING_LINE_RE.match(ln):
+                heading_hits.append(f"[Page {p.pdf_page}] {ln}")
+                matched_on_page = True
+        if not matched_on_page:
+            snippet = " ".join(lines[:2])[:180]
+            fallback_snippets.append(f"[Page {p.pdf_page}] {snippet}")
+
+    if len(heading_hits) >= 6:
+        sampled = _uniform_subsample(heading_hits, max_samples)
+        return "\n\n全书均匀扫描到的章节/小节标题索引：\n" + "\n".join(sampled)
+    combined = heading_hits + _uniform_subsample(fallback_snippets, max(16, max_samples - len(heading_hits)))
+    if not combined:
+        return ""
+    return "\n\n全书均匀采样页面首行索引：\n" + "\n".join(combined[:max_samples])
+
+
+def _doc_internal_toc(parsed_book: ParsedBook, doc: SourceDocSummary) -> list[TocEntry]:
+    """Return TOC entries belonging strictly inside `doc`, excluding synthetic per-file root wrapper entries."""
+    stem = Path(doc.filename).stem
+    out: list[TocEntry] = []
+    for t in parsed_book.toc:
+        if not (doc.start_page <= t.pdf_page <= doc.end_page):
+            continue
+        if len(parsed_book.source_files) > 1 and t.level == 1 and t.pdf_page == doc.start_page and t.title == stem:
+            continue
+        out.append(t)
+    return out
+
+
+def _split_chapter_into_extraction_chunks(
+    parsed_book: ParsedBook,
+    ch: ChapterInfo,
+    *,
+    max_chars: int = 28000,
+    max_pages: int = 25,
+) -> list[tuple[int, int, list[ChapterSection]]]:
+    """Split oversized chapters along section boundaries (or balanced page windows) for lossless KP extraction."""
+    pages_by_no = {p.pdf_page: p for p in parsed_book.pages}
+    ch_pages = max(1, ch.end_pdf_page - ch.start_pdf_page + 1)
+    ch_chars = sum(
+        min(pages_by_no[pno].char_count, 4500)
+        for pno in range(ch.start_pdf_page, ch.end_pdf_page + 1)
+        if pno in pages_by_no
+    )
+    if ch_chars <= max_chars and ch_pages <= max_pages:
+        return [(ch.start_pdf_page, ch.end_pdf_page, list(ch.sections))]
+
+    def _slice_chars(s_p: int, e_p: int) -> int:
+        return sum(
+            min(pages_by_no[pno].char_count, 4500)
+            for pno in range(s_p, e_p + 1)
+            if pno in pages_by_no
+        )
+
+    def _split_page_range(s_p: int, e_p: int, secs: list[ChapterSection]) -> list[tuple[int, int, list[ChapterSection]]]:
+        total_p = e_p - s_p + 1
+        total_c = _slice_chars(s_p, e_p)
+        n_parts = max(
+            1,
+            math.ceil(total_p / float(max(1, max_pages))),
+            math.ceil(total_c / float(max(2000, max_chars))),
+        )
+        n_parts = min(n_parts, total_p)
+        if n_parts <= 1:
+            return [(s_p, e_p, secs)]
+        # Partition [s_p..e_p] into n_parts balanced by char count
+        target_c = total_c / float(n_parts)
+        chunks: list[tuple[int, int, list[ChapterSection]]] = []
+        cur_s = s_p
+        acc_c = 0
+        for pno in range(s_p, e_p + 1):
+            acc_c += min(pages_by_no[pno].char_count, 4500) if pno in pages_by_no else 0
+            rem_pages = e_p - pno
+            rem_chunks = n_parts - len(chunks) - 1
+            if rem_chunks > 0 and (
+                (acc_c >= target_c and pno >= cur_s)
+                or (pno - cur_s + 1 >= max_pages)
+                or (rem_pages == rem_chunks)
+            ):
+                rel_secs = [sc for sc in secs if not (sc.end_pdf_page < cur_s or sc.start_pdf_page > pno)]
+                chunks.append((cur_s, pno, rel_secs))
+                cur_s = pno + 1
+                acc_c = 0
+        if cur_s <= e_p:
+            rel_secs = [sc for sc in secs if not (sc.end_pdf_page < cur_s or sc.start_pdf_page > e_p)]
+            chunks.append((cur_s, e_p, rel_secs))
+        return chunks
+
+    if not ch.sections:
+        return _split_page_range(ch.start_pdf_page, ch.end_pdf_page, [])
+
+    # Build ordered non-overlapping section spans covering [ch.start_pdf_page, ch.end_pdf_page]
+    sorted_secs = sorted(
+        [
+            ChapterSection(
+                section_id=s.section_id,
+                title=s.title,
+                start_pdf_page=max(ch.start_pdf_page, min(ch.end_pdf_page, s.start_pdf_page)),
+                end_pdf_page=max(ch.start_pdf_page, min(ch.end_pdf_page, s.end_pdf_page)),
+            )
+            for s in ch.sections
+        ],
+        key=lambda s: (s.start_pdf_page, s.end_pdf_page),
+    )
+
+    chunks: list[tuple[int, int, list[ChapterSection]]] = []
+    cur_start = ch.start_pdf_page
+    cur_end = ch.start_pdf_page - 1
+    cur_secs: list[ChapterSection] = []
+
+    for sec in sorted_secs:
+        cand_start = cur_start if cur_secs else min(cur_start, sec.start_pdf_page)
+        cand_end = max(cur_end, sec.end_pdf_page)
+        cand_pages = cand_end - cand_start + 1
+        cand_chars = _slice_chars(cand_start, cand_end)
+        if cur_secs and (cand_chars > max_chars or cand_pages > max_pages):
+            chunks.extend(_split_page_range(cur_start, cur_end, cur_secs))
+            # Start next chunk strictly after cur_end unless section starts on cur_end
+            cur_start = max(cur_end + 1, sec.start_pdf_page) if sec.end_pdf_page > cur_end else sec.start_pdf_page
+            cur_end = max(cur_start, sec.end_pdf_page)
+            cur_secs = [sec]
+        else:
+            cur_start = cand_start
+            cur_end = cand_end
+            cur_secs.append(sec)
+
+    if cur_secs:
+        final_end = max(cur_end, ch.end_pdf_page)
+        chunks.extend(_split_page_range(cur_start, final_end, cur_secs))
+
+    return chunks or [(ch.start_pdf_page, ch.end_pdf_page, list(ch.sections))]
+
+
+def _section_group_key(kp: KnowledgePoint) -> str:
+    sec = (kp.source.source_section or "").strip()
+    if not sec:
+        return ""
+    m = re.match(r"^(\d+(?:\.\d+)?)", sec)
+    return m.group(1) if m else sec[:16]
+
+
+def _group_chapters_into_planning_batches(
+    chapter_kps: list[ChapterKnowledge],
+    *,
+    target_kps: int = 40,
+) -> list[tuple[str, list[str], list[KnowledgePoint]]]:
+    """Group chapters (and split mega-chapters along section boundaries) into ~25-55 KP planning batches.
+
+    Returns list of (batch_label, chapter_ids, kps).
+    """
+    max_single_batch = max(target_kps, int(target_kps * 1.35))
+    batches: list[tuple[str, list[str], list[KnowledgePoint]]] = []
+
+    buf_ch_ids: list[str] = []
+    buf_titles: list[str] = []
+    buf_kps: list[KnowledgePoint] = []
+
+    def _flush() -> None:
+        nonlocal buf_ch_ids, buf_titles, buf_kps
+        if buf_kps:
+            label = " + ".join(buf_titles[:3]) + ("..." if len(buf_titles) > 3 else "")
+            batches.append((label, list(buf_ch_ids), list(buf_kps)))
+            buf_ch_ids, buf_titles, buf_kps = [], [], []
+
+    for ck in chapter_kps:
+        kps = list(ck.knowledge_points)
+        if not kps:
+            continue
+        if len(kps) > max_single_batch:
+            _flush()
+            # Split oversized chapter cleanly along source_section groups
+            sec_groups: list[list[KnowledgePoint]] = []
+            cur_key: str | None = None
+            cur_grp: list[KnowledgePoint] = []
+            for kp in kps:
+                sk = _section_group_key(kp)
+                if cur_grp and sk and cur_key and sk != cur_key:
+                    sec_groups.append(cur_grp)
+                    cur_grp = [kp]
+                    cur_key = sk
+                else:
+                    cur_grp.append(kp)
+                    if sk:
+                        cur_key = sk
+            if cur_grp:
+                sec_groups.append(cur_grp)
+
+            sub_buf: list[KnowledgePoint] = []
+            part_no = 1
+            for grp in sec_groups:
+                if sub_buf and len(sub_buf) + len(grp) > target_kps:
+                    batches.append((f"{ck.chapter_id} {ck.chapter_title} (Part {part_no})", [ck.chapter_id], sub_buf))
+                    part_no += 1
+                    sub_buf = list(grp)
+                else:
+                    sub_buf.extend(grp)
+            if sub_buf:
+                # If still oversized (e.g. missing section labels), split evenly
+                if len(sub_buf) > max_single_batch:
+                    n_splits = math.ceil(len(sub_buf) / float(target_kps))
+                    chunk_sz = math.ceil(len(sub_buf) / float(n_splits))
+                    for i in range(0, len(sub_buf), chunk_sz):
+                        batches.append(
+                            (
+                                f"{ck.chapter_id} {ck.chapter_title} (Part {part_no})",
+                                [ck.chapter_id],
+                                sub_buf[i : i + chunk_sz],
+                            )
+                        )
+                        part_no += 1
+                else:
+                    batches.append((f"{ck.chapter_id} {ck.chapter_title} (Part {part_no})", [ck.chapter_id], sub_buf))
+            continue
+
+        if buf_kps and len(buf_kps) + len(kps) > max_single_batch:
+            _flush()
+        buf_ch_ids.append(ck.chapter_id)
+        buf_titles.append(f"{ck.chapter_id} {ck.chapter_title}")
+        buf_kps.extend(kps)
+
+    _flush()
+    return batches
+
+
+def _next_lesson_number(plan: CurriculumPlan) -> int:
+    max_num = 0
+    for _, _, les in plan.iter_lessons():
+        m = _LESSON_NUM_RE.search(les.lesson_id or "")
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
+
+
+def _renumber_modules_and_lessons(
+    modules: list[CurriculumModule],
+    *,
+    start_mod_num: int = 1,
+    start_lesson_num: int = 1,
+) -> tuple[list[CurriculumModule], dict[str, str]]:
+    """Assign clean sequential Mxx / Lxxx IDs to newly planned modules and return old->new lesson ID map."""
+    lid_map: dict[str, str] = {}
+    mod_idx = start_mod_num
+    les_idx = start_lesson_num
+    out_mods: list[CurriculumModule] = []
+
+    for mod in modules:
+        m_copy = mod.model_copy(deep=True)
+        m_copy.module_id = f"M{mod_idx:02d}"
+        mod_idx += 1
+        for ch in m_copy.chapters:
+            for les in ch.lessons:
+                old_id = les.lesson_id
+                new_id = f"L{les_idx:03d}"
+                les_idx += 1
+                lid_map[old_id] = new_id
+                les.lesson_id = new_id
+        out_mods.append(m_copy)
+
+    for mod in out_mods:
+        for ch in mod.chapters:
+            for les in ch.lessons:
+                les.prerequisites = [lid_map.get(p, p) for p in les.prerequisites]
+
+    return out_mods, lid_map
+
+
+def _merge_dependency_graphs(
+    graphs: list[KnowledgeDependencyGraph],
+    valid_kp_ids: set[str],
+) -> KnowledgeDependencyGraph:
+    seen: set[tuple[str, str]] = set()
+    edges: list[KnowledgeDependencyEdge] = []
+    for g in graphs:
+        for e in g.edges:
+            if e.from_kp_id == e.to_kp_id:
+                continue
+            if e.from_kp_id not in valid_kp_ids or e.to_kp_id not in valid_kp_ids:
+                continue
+            key = (e.from_kp_id, e.to_kp_id)
+            if key not in seen:
+                seen.add(key)
+                edges.append(e)
+    return KnowledgeDependencyGraph(edges=edges)
+
+
+def _merge_audit_reports(project_id: str, round_idx: int, reports: list[AuditReport]) -> AuditReport:
+    if len(reports) == 1:
+        rep = reports[0].model_copy(deep=True)
+        rep.stage = "stage1_curriculum"
+        rep.target_id = project_id
+        rep.round_index = round_idx
+        return rep
+
+    combined_issues: list[AuditIssue] = []
+    summaries: list[str] = []
+    idx = 1
+    for r in reports:
+        if r.summary:
+            summaries.append(r.summary)
+        for iss in r.issues:
+            c = iss.model_copy(deep=True)
+            c.issue_id = f"AUDIT-{round_idx}-{idx}"
+            idx += 1
+            combined_issues.append(c)
+
+    merged = AuditReport(
+        stage="stage1_curriculum",
+        target_id=project_id,
+        round_index=round_idx,
+        verdict=AuditVerdict.PASS,
+        summary=" | ".join(summaries)[:600] or "分模块联合审计完成。",
+        issues=combined_issues,
+    )
+    if merged.blocking_issues:
+        merged.verdict = AuditVerdict.NEEDS_REVISION
+    return merged
+
+
+def _chapter_content_sig(parsed_book: ParsedBook, ch: ChapterInfo, extra_hint: str = "") -> str:
+    """Stable content-addressed signature for A2 chapter knowledge caching."""
+    raw_ch_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "chapter_id": ch.chapter_id,
+                "title": ch.title,
+                "sections": [s.model_dump() for s in ch.sections],
+                "text_sha": hashlib.sha256(raw_ch_text.encode("utf-8")).hexdigest(),
+                "hint": extra_hint,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def append_project_sources(
+    project_dir: Path,
+    input_specs: list[tuple[Path, int | None, int | None]],
+) -> tuple[ParsedBook, list[str]]:
+    """Incrementally append new PDF / plain-text source files to an existing project without resetting existing sources.
+
+    Returns (updated_parsed_book, newly_added_relative_paths).
+    """
+    if not input_specs:
+        raise ValueError("At least one source document is required.")
+
+    status = ProjectStatus.load(project_dir)
+    source_dir = project_dir / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_rels = list(status.source_files) if status.source_files else ([status.source_pdf] if status.source_pdf else [])
+    next_idx = len(existing_rels) + 1
+    new_rels: list[str] = []
+
+    for src_path, s_p, e_p in input_specs:
+        ext = src_path.suffix.lower()
+        if ext not in SUPPORTED_SOURCE_EXTS:
+            raise ValueError(
+                f"暂不支持的文件格式：{src_path.name}（支持 PDF 与纯文本 {', '.join(sorted(SUPPORTED_SOURCE_EXTS))}）"
+            )
+        safe_name = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff._\-]", "_", src_path.name)
+        dst_name = f"{next_idx:02d}_{safe_name}"
+        dst_file = source_dir / dst_name
+        while dst_file.exists():
+            next_idx += 1
+            dst_name = f"{next_idx:02d}_{safe_name}"
+            dst_file = source_dir / dst_name
+        if ext == ".pdf" and s_p is not None and e_p is not None:
+            slice_pdf_book(src_path, dst_file, s_p, e_p)
+        else:
+            shutil.copy2(src_path, dst_file)
+        new_rels.append(f"source/{dst_name}")
+        next_idx += 1
+
+    all_rels = existing_rels + new_rels
+    status.source_files = all_rels
+    if not status.source_pdf and all_rels:
+        status.source_pdf = all_rels[0]
+
+    all_paths = status.resolved_source_paths(project_dir)
+    parsed = parse_source_documents(all_paths, cache_dir=source_dir / "parsed_docs")
+    parsed_out = source_dir / "parsed_pages.json"
+    parsed_out.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
+
+    # Migrate legacy single-doc A1/A2 caches seamlessly so existing chapters never re-run on first append
+    stage1_dir = project_dir / "stage1_curriculum"
+    structure_path = stage1_dir / "book_structure.json"
+    if structure_path.exists():
+        try:
+            old_struct = BookStructure.model_validate_json(structure_path.read_text(encoding="utf-8"))
+            if len(existing_rels) == 1 and parsed.source_files:
+                first_doc = parsed.source_files[0]
+                if old_struct.chapters and all(
+                    first_doc.start_page <= ch.start_pdf_page <= ch.end_pdf_page <= first_doc.end_page
+                    for ch in old_struct.chapters
+                ):
+                    docs_dir = stage1_dir / "docs"
+                    docs_dir.mkdir(parents=True, exist_ok=True)
+                    doc_key = first_doc.sha256[:16] if first_doc.sha256 else f"doc01_{first_doc.page_count}p"
+                    doc_cache = docs_dir / f"{doc_key}_structure.json"
+                    if not doc_cache.exists():
+                        boot = old_struct.model_copy(deep=True)
+                        boot.total_pages = first_doc.page_count
+                        for ch in boot.chapters:
+                            ch.source_file = ch.source_file or first_doc.filename
+                        doc_cache.write_text(boot.model_dump_json(indent=2), encoding="utf-8")
+            chapters_dir = stage1_dir / "chapters"
+            for ch in old_struct.chapters:
+                if ch.end_pdf_page > parsed.total_pages:
+                    continue
+                step = status.steps.get(f"A2_extract_{ch.chapter_id}")
+                ch_file = chapters_dir / f"{ch.chapter_id}_knowledge.json"
+                if step and step.status == TaskStatus.SUCCESS and ch_file.exists():
+                    step.input_hash = _chapter_content_sig(parsed, ch)
+        except Exception:
+            pass
+
+    a0_hash = compute_inputs_hash(all_paths)
+    status.steps["A0_parse_pdf"] = StepRecord(
+        task_id="A0_parse_pdf",
+        status=TaskStatus.SUCCESS,
+        input_hash=a0_hash,
+        input_files=[str(p) for p in all_paths],
+        output_files=[str(parsed_out)],
+        start_time=local_now_iso(),
+        end_time=local_now_iso(),
+    )
+    status.save(project_dir)
+    return parsed, new_rels
+
+
+async def _identify_book_structure(
+    parsed_book: ParsedBook,
+    *,
+    project_dir: Path,
+    stage1_dir: Path,
+    llm: LLMGatewayProtocol,
+    force: bool,
+    emit: Callable[[str], None],
+) -> BookStructure:
+    """Identify chapter/section structure across 1 or N documents without context truncation.
+
+    For multi-document projects, runs per-document identification cached by source SHA256
+    so adding new documents never re-analyzes existing books.
+    """
+    docs = parsed_book.source_files
+    pages_by_no = {p.pdf_page: p for p in parsed_book.pages}
+
+    # Single-document fast path (100% compatible with legacy single-PDF tests & runs)
+    if len(docs) <= 1:
+        toc_text = (
+            "\n".join(f"{'  ' * (t.level - 1)}- {t.title} (PDF Page {t.pdf_page})" for t in parsed_book.toc[:220])
+            or "（本书无内嵌 PDF 书签目录，请结合采样页面与全书标题扫描结果识别）"
+        )
+        front_pages = format_pages_slice(parsed_book, 1, min(15, parsed_book.total_pages), max_chars_per_page=2500)
+        heading_samples = (
+            _extract_document_heading_samples(parsed_book.pages, max_samples=160)
+            if (not parsed_book.toc and parsed_book.total_pages > 15)
+            else ""
+        )
+        prompt = (
+            f"文件名：{parsed_book.source_filename}\n"
+            f"总页数（total_pages）：{parsed_book.total_pages}\n"
+            f"疑似扫描或异常页：{parsed_book.suspect_pages}\n\n"
+            f"内嵌书签目录（TOC）：\n{toc_text}\n\n"
+            f"前部页面原文：\n{front_pages}{heading_samples}"
+        )
+        book_structure = await llm.complete_structured(
+            role="book_analyst",
+            system_prompt=BOOK_STRUCTURE_SYSTEM,
+            user_prompt=prompt,
+            response_model=BookStructure,
+        )
+        book_structure.total_pages = parsed_book.total_pages
+        src_name = docs[0].filename if docs else parsed_book.source_filename
+        for ch in book_structure.chapters:
+            if not ch.source_file:
+                ch.source_file = src_name
+        # Persist per-doc A1 cache so appending a 2nd document later never re-analyzes doc 1
+        if docs:
+            docs_dir = stage1_dir / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            doc0 = docs[0]
+            doc_key = doc0.sha256[:16] if doc0.sha256 else f"doc01_{doc0.page_count}p"
+            try:
+                (docs_dir / f"{doc_key}_structure.json").write_text(
+                    book_structure.model_dump_json(indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+        return book_structure
+
+    # Multi-document path: analyze each document independently & cache by content hash
+    docs_dir = stage1_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    merged_chapters: list[ChapterInfo] = []
+    used_chapter_ids: set[str] = set()
+    titles: list[str] = []
+    threads: list[str] = []
+    next_ch_num = 1
+
+    for d_idx, doc in enumerate(docs, start=1):
+        doc_key = (doc.sha256[:16] if doc.sha256 else f"doc{d_idx:02d}_{doc.page_count}p")
+        doc_cache_path = docs_dir / f"{doc_key}_structure.json"
+        doc_pages = [pages_by_no[p] for p in range(doc.start_page, doc.end_page + 1) if p in pages_by_no]
+        internal_toc = _doc_internal_toc(parsed_book, doc)
+
+        doc_struct: BookStructure | None = None
+        if not force and doc_cache_path.exists():
+            try:
+                cached_s = BookStructure.model_validate_json(doc_cache_path.read_text(encoding="utf-8"))
+                if cached_s.chapters:
+                    doc_struct = cached_s
+                    emit(f"[A1] 命中单文档结构缓存：{doc.filename}（{len(cached_s.chapters)} 章）")
+            except Exception:
+                doc_struct = None
+
+        if doc_struct is None:
+            emit(f"[A1] 正在识别资料 {d_idx}/{len(docs)}《{doc.filename}》(P{doc.start_page}~P{doc.end_page}，共 {doc.page_count} 页)...")
+            toc_text = (
+                "\n".join(f"{'  ' * max(0, t.level - 2)}- {t.title} (PDF Page {t.pdf_page})" for t in internal_toc[:160])
+                or "（本份资料无内嵌书签目录，请结合前部页面与全篇标题扫描识别章节）"
+            )
+            front_end = min(doc.end_page, doc.start_page + 11)
+            front_pages = format_pages_slice(parsed_book, doc.start_page, front_end, max_chars_per_page=2200)
+            heading_samples = (
+                _extract_document_heading_samples(doc_pages, max_samples=120)
+                if (not internal_toc and doc.page_count > 12)
+                else ""
+            )
+            prompt = (
+                f"当前待分析资料（共 {len(docs)} 份资料中的第 {d_idx} 份）：{doc.filename}\n"
+                f"本资料在合并文档中的全局页码范围：P{doc.start_page} ~ P{doc.end_page}（本资料共 {doc.page_count} 页）\n"
+                f"请严格使用上述全局页码 [{doc.start_page}, {doc.end_page}] 填写 start_pdf_page 与 end_pdf_page。\n\n"
+                f"本资料目录（TOC）：\n{toc_text}\n\n"
+                f"本资料前部页面原文：\n{front_pages}{heading_samples}"
+            )
+            doc_struct = await llm.complete_structured(
+                role="book_analyst",
+                system_prompt=BOOK_STRUCTURE_SYSTEM,
+                user_prompt=prompt,
+                response_model=BookStructure,
+            )
+            # Rebase local 1-based pages automatically if LLM emitted local page numbers for doc_idx >= 2
+            offset = doc.start_page - 1
+            if offset > 0 and doc_struct.chapters:
+                all_local = all(
+                    1 <= ch.start_pdf_page <= ch.end_pdf_page <= doc.page_count for ch in doc_struct.chapters
+                ) and any(ch.start_pdf_page < doc.start_page for ch in doc_struct.chapters)
+                if all_local:
+                    for ch in doc_struct.chapters:
+                        ch.start_pdf_page += offset
+                        ch.end_pdf_page += offset
+                        for sec in ch.sections:
+                            sec.start_pdf_page += offset
+                            sec.end_pdf_page += offset
+
+            # Clamp chapters safely inside [doc.start_page, doc.end_page]
+            for ch in doc_struct.chapters:
+                ch.start_pdf_page = max(doc.start_page, min(doc.end_page, ch.start_pdf_page))
+                ch.end_pdf_page = max(ch.start_pdf_page, min(doc.end_page, ch.end_pdf_page))
+                ch.source_file = doc.filename
+                for sec in ch.sections:
+                    sec.start_pdf_page = max(ch.start_pdf_page, min(ch.end_pdf_page, sec.start_pdf_page))
+                    sec.end_pdf_page = max(sec.start_pdf_page, min(ch.end_pdf_page, sec.end_pdf_page))
+            doc_struct.total_pages = doc.page_count
+            try:
+                doc_cache_path.write_text(doc_struct.model_dump_json(indent=2), encoding="utf-8")
+            except OSError:
+                pass
+
+        if doc_struct.book_title:
+            titles.append(doc_struct.book_title)
+        if doc_struct.core_thread:
+            threads.append(doc_struct.core_thread)
+
+        # Preserve non-colliding chapter IDs from earlier/cached docs; allocate unique CH-xxx on collision
+        local_ch_map: dict[str, str] = {}
+        doc_remapped: list[ChapterInfo] = []
+        for ch in doc_struct.chapters:
+            cand = (ch.chapter_id or "").strip()
+            if cand and cand not in used_chapter_ids:
+                new_cid = cand
+                m_num = re.search(r"(\d+)$", cand)
+                if m_num:
+                    next_ch_num = max(next_ch_num, int(m_num.group(1)) + 1)
+            else:
+                while f"CH-{next_ch_num:03d}" in used_chapter_ids:
+                    next_ch_num += 1
+                new_cid = f"CH-{next_ch_num:03d}"
+                next_ch_num += 1
+            used_chapter_ids.add(new_cid)
+            local_ch_map[ch.chapter_id] = new_cid
+            copied = ch.model_copy(deep=True)
+            copied.chapter_id = new_cid
+            copied.source_file = copied.source_file or doc.filename
+            # Ensure global page range matches current offset if doc shifted
+            copied.start_pdf_page = max(doc.start_page, min(doc.end_page, copied.start_pdf_page))
+            copied.end_pdf_page = max(copied.start_pdf_page, min(doc.end_page, copied.end_pdf_page))
+            doc_remapped.append(copied)
+        for ch in doc_remapped:
+            ch.depends_on_chapters = [local_ch_map[d] for d in ch.depends_on_chapters if d in local_ch_map]
+        merged_chapters.extend(doc_remapped)
+
+    return BookStructure(
+        book_title=" / ".join(dict.fromkeys(titles))[:120] or parsed_book.source_filename,
+        author="",
+        core_thread="；".join(dict.fromkeys(threads))[:500],
+        total_pages=parsed_book.total_pages,
+        unreadable_pages=list(parsed_book.suspect_pages),
+        chapters=merged_chapters,
+    )
+
+
 async def run_stage1_curriculum(
     project_dir: Path,
     config: AppConfig,
     llm: LLMGatewayProtocol,
     chapter_filter: set[str] | None = None,
     force: bool = False,
+    incremental: bool = False,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[CurriculumPlan, CoverageReport, AuditReport]:
     def _emit(msg: str) -> None:
@@ -224,7 +960,7 @@ async def run_stage1_curriculum(
     chapters_dir.mkdir(parents=True, exist_ok=True)
 
     # -------------------------------------------------------------------------
-    # A0: Parse source documents (single/multi PDF & plain text) deterministically
+    # A0: Parse source documents (single/multi PDF & plain text) with per-doc SHA256 cache
     # -------------------------------------------------------------------------
     a0_hash = compute_inputs_hash(source_paths)
     a0_step = status.steps.get("A0_parse_pdf")
@@ -232,10 +968,10 @@ async def run_stage1_curriculum(
         parsed_book = ParsedBook.model_validate_json(parsed_json_path.read_text(encoding="utf-8"))
         _emit(f"[A0] 命中文档解析缓存：共 {parsed_book.total_pages} 页（{len(source_paths)} 份资料）")
     else:
-        _emit(f"[A0] 正在解析 {len(source_paths)} 份源文档...")
+        _emit(f"[A0] 正在解析 {len(source_paths)} 份源文档（支持按单文档 SHA256 增量复用）...")
         rec = mark_step_running(status.steps, "A0_parse_pdf", source_paths, a0_hash)
         status.save(project_dir)
-        parsed_book = parse_source_documents(source_paths)
+        parsed_book = parse_source_documents(source_paths, cache_dir=source_dir / "parsed_docs")
         parsed_json_path.write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
         mark_step_finished(
             rec,
@@ -250,7 +986,7 @@ async def run_stage1_curriculum(
         _emit(f"[A0] 文档解析完成：共 {parsed_book.total_pages} 页")
 
     # -------------------------------------------------------------------------
-    # A1: Book Structure Identification
+    # A1: Book Structure Identification (per-document cached for multi-doc scalability)
     # -------------------------------------------------------------------------
     structure_path = stage1_dir / "book_structure.json"
     a1_hash = compute_inputs_hash([parsed_json_path])
@@ -259,36 +995,17 @@ async def run_stage1_curriculum(
         book_structure = BookStructure.model_validate_json(structure_path.read_text(encoding="utf-8"))
         _emit(f"[A1] 命中全书结构缓存：共识别 {len(book_structure.chapters)} 个章节")
     else:
-        _emit(f"[A1] 正在调用大模型识别全书目录与章节结构（共 {parsed_book.total_pages} 页）...")
+        _emit(f"[A1] 正在识别文档目录与章节结构（共 {len(source_paths)} 份资料 / {parsed_book.total_pages} 页）...")
         rec = mark_step_running(status.steps, "A1_book_structure", [parsed_json_path], a1_hash)
         status.save(project_dir)
-        toc_text = "\n".join(
-            f"{'  ' * (t.level - 1)}- {t.title} (PDF Page {t.pdf_page})" for t in parsed_book.toc
-        ) or "（本书无内嵌 PDF 书签目录，请结合采样页面正文目录识别）"
-        front_pages = format_pages_slice(parsed_book, 1, min(15, parsed_book.total_pages), max_chars_per_page=2500)
-        # Also include brief header snippets across the book when TOC bookmarks are absent
-        heading_samples = ""
-        if not parsed_book.toc and parsed_book.total_pages > 15:
-            snippets = [
-                f"[Page {p.pdf_page}] {p.text[:220].replace(chr(10), ' ')}"
-                for p in parsed_book.pages[15:]
-                if p.char_count > 20
-            ]
-            heading_samples = "\n\n后续页面首行索引采样：\n" + "\n".join(snippets[:120])
-
-        prompt = (
-            f"文件名：{parsed_book.source_filename}\n"
-            f"总页数（total_pages）：{parsed_book.total_pages}\n"
-            f"疑似扫描或异常页：{parsed_book.suspect_pages}\n\n"
-            f"内嵌书签目录（TOC）：\n{toc_text}\n\n"
-            f"前部页面原文：\n{front_pages}{heading_samples}"
-        )
         with audit_context(project_dir=project_dir, stage="stage1", step_id="A1_book_structure") as a1_audit:
-            book_structure = await llm.complete_structured(
-                role="book_analyst",
-                system_prompt=BOOK_STRUCTURE_SYSTEM,
-                user_prompt=prompt,
-                response_model=BookStructure,
+            book_structure = await _identify_book_structure(
+                parsed_book,
+                project_dir=project_dir,
+                stage1_dir=stage1_dir,
+                llm=llm,
+                force=force,
+                emit=_emit,
             )
             a1_fp = a1_audit.to_fingerprint(note=f"chapters={len(book_structure.chapters)}")
         book_structure.total_pages = parsed_book.total_pages
@@ -304,7 +1021,7 @@ async def run_stage1_curriculum(
         _emit(f"[A1] 全书结构识别完成：《{book_structure.book_title}》，共 {len(book_structure.chapters)} 章")
 
     # -------------------------------------------------------------------------
-    # A2: Per-Chapter Knowledge Extraction (bounded concurrency = 3)
+    # A2: Per-Chapter Knowledge Extraction (content-hashed cache + auto sub-chapter chunking)
     # -------------------------------------------------------------------------
     target_chapters: list[ChapterInfo] = [
         ch for ch in book_structure.chapters
@@ -317,93 +1034,169 @@ async def run_stage1_curriculum(
     sem = asyncio.Semaphore(max(1, config.pipeline.chapter_concurrency))
     total_ch_count = len(target_chapters)
     done_ch_count = 0
+    chunk_max_chars = max(8000, int(config.pipeline.stage1_chapter_chunk_max_chars))
+    chunk_max_pages = max(5, int(config.pipeline.stage1_chapter_chunk_max_pages))
     _emit(f"[A2] 开始逐章提取知识点（共 {total_ch_count} 章，并发数 {max(1, config.pipeline.chapter_concurrency)}）...")
 
     async def _extract_one_chapter(ch: ChapterInfo, extra_hint: str = "") -> ChapterKnowledge:
         nonlocal done_ch_count
         ch_file = chapters_dir / f"{ch.chapter_id}_knowledge.json"
         task_key = f"A2_extract_{ch.chapter_id}"
-        ch_hash = compute_inputs_hash(
+
+        # Content-addressed chapter hash: adding new PDFs to the project does NOT invalidate existing chapters!
+        raw_ch_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
+        content_sig = _chapter_content_sig(parsed_book, ch, extra_hint=extra_hint)
+        legacy_hash = compute_inputs_hash(
             [parsed_json_path, structure_path],
             {"chapter_id": ch.chapter_id, "hint": extra_hint},
         )
         existing_step = status.steps.get(task_key)
-        if not force and not extra_hint and existing_step and existing_step.can_skip(ch_hash):
+        if (
+            not force
+            and not extra_hint
+            and existing_step
+            and (existing_step.can_skip(content_sig) or existing_step.can_skip(legacy_hash))
+        ):
             ck = ChapterKnowledge.model_validate_json(ch_file.read_text(encoding="utf-8"))
             done_ch_count += 1
             _emit(f"[A2] ({done_ch_count}/{total_ch_count}) 命中缓存：{ch.chapter_id} 《{ch.title}》({len(ck.knowledge_points)} 个知识点)")
             return ck
 
-        async with sem:
-            _emit(f"[A2] 正在提取 {ch.chapter_id} 《{ch.title}》(P{ch.start_pdf_page}~P{ch.end_pdf_page})...")
-            rec = mark_step_running(status.steps, task_key, [parsed_json_path, structure_path], ch_hash)
-            status.save(project_dir)
-            pages_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
-            u_prompt = (
-                f"章节编号：{ch.chapter_id}\n"
-                f"章节标题：{ch.title}\n"
-                f"PDF 页码范围：{ch.start_pdf_page} ~ {ch.end_pdf_page}\n"
-                f"{extra_hint}\n\n"
-                f"章节完整原文：\n{pages_text}"
-            )
-            with audit_context(project_dir=project_dir, stage="stage1", step_id=task_key) as ch_audit:
-                ck = await llm.complete_structured(
+        chunks = _split_chapter_into_extraction_chunks(
+            parsed_book,
+            ch,
+            max_chars=chunk_max_chars,
+            max_pages=chunk_max_pages,
+        )
+
+        async def _extract_chunk(
+            c_idx: int,
+            c_total: int,
+            s_p: int,
+            e_p: int,
+            c_secs: list[ChapterSection],
+        ) -> ChapterKnowledge:
+            async with sem:
+                pages_text = format_pages_slice(parsed_book, s_p, e_p)
+                sec_lines = "\n".join(
+                    f"- {s.section_id} {s.title} (P{s.start_pdf_page}~P{s.end_pdf_page})" for s in c_secs
+                )
+                sec_block = f"\n本片段小节目录（请准确填入每个 KP 的 source.source_section）：\n{sec_lines}\n" if sec_lines else ""
+                part_note = (
+                    f"（长章自动分段提取：第 {c_idx}/{c_total} 段，请聚焦本段页码 P{s_p}~P{e_p}，避免遗漏也避免编造段外内容）"
+                    if c_total > 1
+                    else ""
+                )
+                u_prompt = (
+                    f"章节编号：{ch.chapter_id}\n"
+                    f"章节标题：{ch.title}{part_note}\n"
+                    f"PDF 页码范围：{s_p} ~ {e_p}"
+                    f"{sec_block}"
+                    f"{extra_hint}\n\n"
+                    f"章节原文：\n{pages_text}"
+                )
+                return await llm.complete_structured(
                     role="book_analyst",
                     system_prompt=CHAPTER_KP_SYSTEM,
                     user_prompt=u_prompt,
                     response_model=ChapterKnowledge,
                 )
-                ck.chapter_id = ch.chapter_id
-                ck.start_pdf_page = ch.start_pdf_page
-                ck.end_pdf_page = ch.end_pdf_page
-                dropped_dups, renamed_cnt = _normalize_chapter_knowledge(ck, ch)
-                if dropped_dups or renamed_cnt:
-                    _emit(
-                        f"[A2] {ch.chapter_id} 自动规整：去重 {dropped_dups} 项，顺延重排重复/越界编号 {renamed_cnt} 项"
-                    )
 
-                errs = validate_chapter_knowledge(ck)
-                if errs:
-                    # One automatic targeted retry if extraction still failed gate (e.g., empty chapter)
-                    _emit(f"[A2] {ch.chapter_id} 首次校验未通过（{errs[0]}），自动重试 1 次...")
+        chunk_note = f"（长章自动切分为 {len(chunks)} 段提取）" if len(chunks) > 1 else ""
+        _emit(f"[A2] 正在提取 {ch.chapter_id} 《{ch.title}》(P{ch.start_pdf_page}~P{ch.end_pdf_page}){chunk_note}...")
+        rec = mark_step_running(status.steps, task_key, [parsed_json_path, structure_path], content_sig)
+        status.save(project_dir)
+
+        with audit_context(project_dir=project_dir, stage="stage1", step_id=task_key) as ch_audit:
+            if len(chunks) == 1:
+                ck = await _extract_chunk(1, 1, chunks[0][0], chunks[0][1], chunks[0][2])
+            else:
+                part_results = list(
+                    await asyncio.gather(
+                        *[
+                            _extract_chunk(i, len(chunks), s_p, e_p, c_secs)
+                            for i, (s_p, e_p, c_secs) in enumerate(chunks, start=1)
+                        ]
+                    )
+                )
+                merged_kps: list[KnowledgePoint] = []
+                empty_reasons: list[str] = []
+                for pr in part_results:
+                    merged_kps.extend(pr.knowledge_points)
+                    if pr.empty_reason:
+                        empty_reasons.append(pr.empty_reason)
+                ck = ChapterKnowledge(
+                    chapter_id=ch.chapter_id,
+                    chapter_title=ch.title,
+                    start_pdf_page=ch.start_pdf_page,
+                    end_pdf_page=ch.end_pdf_page,
+                    empty_reason="; ".join(empty_reasons) if not merged_kps else "",
+                    knowledge_points=merged_kps,
+                )
+
+            ck.chapter_id = ch.chapter_id
+            ck.chapter_title = ck.chapter_title or ch.title
+            ck.start_pdf_page = ch.start_pdf_page
+            ck.end_pdf_page = ch.end_pdf_page
+            dropped_dups, renamed_cnt = _normalize_chapter_knowledge(ck, ch)
+            if dropped_dups or renamed_cnt:
+                _emit(
+                    f"[A2] {ch.chapter_id} 自动规整：去重 {dropped_dups} 项，顺延重排重复/越界编号 {renamed_cnt} 项"
+                )
+
+            errs = validate_chapter_knowledge(ck)
+            if errs:
+                _emit(f"[A2] {ch.chapter_id} 首次校验未通过（{errs[0]}），自动重试 1 次...")
+                sec_lines = "\n".join(
+                    f"- {s.section_id} {s.title} (P{s.start_pdf_page}~P{s.end_pdf_page})" for s in ch.sections
+                )
+                retry_prompt = (
+                    f"章节编号：{ch.chapter_id}\n"
+                    f"章节标题：{ch.title}\n"
+                    f"PDF 页码范围：{ch.start_pdf_page} ~ {ch.end_pdf_page}\n"
+                    + (f"小节目录：\n{sec_lines}\n" if sec_lines else "")
+                    + f"{extra_hint}\n\n章节原文：\n{raw_ch_text[:chunk_max_chars]}\n\n"
+                    + "【上一次输出校验失败，请务必修正】\n"
+                    + "\n".join(errs)
+                )
+                async with sem:
                     ck = await llm.complete_structured(
                         role="book_analyst",
                         system_prompt=CHAPTER_KP_SYSTEM,
-                        user_prompt=f"{u_prompt}\n\n【上一次输出校验失败，请务必修正】\n" + "\n".join(errs),
+                        user_prompt=retry_prompt,
                         response_model=ChapterKnowledge,
                     )
-                    ck.chapter_id = ch.chapter_id
-                    ck.start_pdf_page = ch.start_pdf_page
-                    ck.end_pdf_page = ch.end_pdf_page
-                    _normalize_chapter_knowledge(ck, ch)
-                    errs = validate_chapter_knowledge(ck)
-                    if errs:
-                        mark_step_finished(
-                            rec,
-                            TaskStatus.FAILED,
-                            error_message="; ".join(errs),
-                            fingerprint=ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id}"),
-                        )
-                        status.save(project_dir)
-                        raise GateError(task_key, errs)
+                ck.chapter_id = ch.chapter_id
+                ck.start_pdf_page = ch.start_pdf_page
+                ck.end_pdf_page = ch.end_pdf_page
+                _normalize_chapter_knowledge(ck, ch)
+                errs = validate_chapter_knowledge(ck)
+                if errs:
+                    mark_step_finished(
+                        rec,
+                        TaskStatus.FAILED,
+                        error_message="; ".join(errs),
+                        fingerprint=ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id}"),
+                    )
+                    status.save(project_dir)
+                    raise GateError(task_key, errs)
 
-                ch_fp = ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id} | kps={len(ck.knowledge_points)}")
+            ch_fp = ch_audit.to_fingerprint(note=f"chapter={ch.chapter_id} | kps={len(ck.knowledge_points)} | chunks={len(chunks)}")
 
-            ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
-            mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file], fingerprint=ch_fp)
-            status.save(project_dir)
-            if not extra_hint:
-                done_ch_count += 1
-            _emit(f"[A2] ({done_ch_count}/{total_ch_count}) 完成 {ch.chapter_id} 《{ch.title}》：提取 {len(ck.knowledge_points)} 个知识点")
-            return ck
+        ch_file.write_text(ck.model_dump_json(indent=2), encoding="utf-8")
+        mark_step_finished(rec, TaskStatus.SUCCESS, [ch_file], fingerprint=ch_fp)
+        status.save(project_dir)
+        if not extra_hint:
+            done_ch_count += 1
+        _emit(f"[A2] ({done_ch_count}/{total_ch_count}) 完成 {ch.chapter_id} 《{ch.title}》：提取 {len(ck.knowledge_points)} 个知识点")
+        return ck
 
-    # Preserve deterministic chapter order on gather
     chapter_kps: list[ChapterKnowledge] = list(
         await asyncio.gather(*[_extract_one_chapter(ch) for ch in target_chapters])
     )
 
     # -------------------------------------------------------------------------
-    # A3 + A4 + A5: Curriculum Design + Hard Gate + Independent Audit Repair Loop
+    # A3 + A4 + A5: Hierarchical / Single-Pass Curriculum Design + Hard Gate + Audit Repair Loop
     # -------------------------------------------------------------------------
     master_path = stage1_dir / "knowledge_master.json"
     dep_path = stage1_dir / "knowledge_dependency.json"
@@ -413,13 +1206,61 @@ async def run_stage1_curriculum(
     audit_path = stage1_dir / "curriculum_audit.json"
 
     ch_files = [chapters_dir / f"{ch.chapter_id}_knowledge.json" for ch in target_chapters]
-    a3_hash = compute_inputs_hash([structure_path, *ch_files])
+    a3_hash = compute_inputs_hash([structure_path, *ch_files], {"incremental": incremental})
     a3_step = status.steps.get("A3_curriculum_and_audit")
     if not force and a3_step and a3_step.can_skip(a3_hash):
         plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
         coverage = CoverageReport.model_validate_json(coverage_path.read_text(encoding="utf-8"))
         audit = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
         return plan, coverage, audit
+
+    # Snapshot any existing plan for incremental module preservation BEFORE overwriting
+    preserved_modules: list[CurriculumModule] = []
+    preserved_dep_edges: list[KnowledgeDependencyEdge] = []
+    preserved_kp_ids: set[str] = set()
+    preserved_course_meta: tuple[str, str, str, str] | None = None
+    next_start_lesson_num = 1
+    next_start_mod_num = 1
+
+    if incremental and not force and plan_path.exists():
+        try:
+            existing_plan = CurriculumPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+            existing_dep = (
+                KnowledgeDependencyGraph.model_validate_json(dep_path.read_text(encoding="utf-8"))
+                if dep_path.exists()
+                else KnowledgeDependencyGraph()
+            )
+            all_current_kp_ids = {kp.knowledge_id for ck in chapter_kps for kp in ck.knowledge_points}
+            for mod in existing_plan.modules:
+                mod_kps = {
+                    kid
+                    for ch in mod.chapters
+                    for les in ch.lessons
+                    for kid in les.knowledge_points
+                }
+                if mod_kps and mod_kps.issubset(all_current_kp_ids):
+                    preserved_modules.append(mod)
+                    preserved_kp_ids.update(mod_kps)
+            if preserved_modules:
+                preserved_dep_edges = [
+                    e for e in existing_dep.edges if e.from_kp_id in preserved_kp_ids and e.to_kp_id in preserved_kp_ids
+                ]
+                preserved_course_meta = (
+                    existing_plan.course_id,
+                    existing_plan.course_title,
+                    existing_plan.source_book,
+                    existing_plan.design_rationale,
+                )
+                next_start_lesson_num = _next_lesson_number(
+                    CurriculumPlan(course_id="tmp", course_title="tmp", source_book="tmp", modules=preserved_modules)
+                )
+                next_start_mod_num = len(preserved_modules) + 1
+                _emit(
+                    f"[A3] 增量模式：已保留原有 {len(preserved_modules)} 个模块（覆盖 {len(preserved_kp_ids)} 个已规划知识点），仅对新增章节排课..."
+                )
+        except Exception:
+            preserved_modules = []
+            preserved_kp_ids = set()
 
     rec_a3 = mark_step_running(status.steps, "A3_curriculum_and_audit", [structure_path, *ch_files], a3_hash)
     status.save(project_dir)
@@ -430,9 +1271,11 @@ async def run_stage1_curriculum(
     last_coverage: CoverageReport | None = None
     last_audit: AuditReport | None = None
 
+    # Cache per-batch hierarchical results across audit repair rounds so only flagged batches re-run
+    batch_bundles: dict[int, _ArchitectBundle] = {}
+
     with audit_context(project_dir=project_dir, stage="stage1", step_id="A3_curriculum_and_audit") as a3_audit:
         for round_idx in range(1, max_rounds + 1):
-            # Assemble KnowledgeMaster deterministically from extracted chapter KPs
             all_kps: list[KnowledgePoint] = []
             seen_kp_ids: set[str] = set()
             for ck in chapter_kps:
@@ -449,32 +1292,178 @@ async def run_stage1_curriculum(
                 knowledge_points=all_kps,
             )
             master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
-            _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
-
             kp_payload_text = (
                 _format_compact_kp_digest(master)
                 if master.total_count > 30
                 else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
             )
-            arch_prompt = (
-                f"书籍名称：{book_structure.book_title}\n"
-                f"核心主线：{book_structure.core_thread}\n"
-                f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 重要度 | 难度 | 时长 | 名称 | 前置 | 页码 | 简述）：\n"
-                f"{kp_payload_text}\n\n"
-                "提示：每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码以节省输出长度。"
-            )
-            if repair_feedback:
-                arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
 
-            bundle = await llm.complete_structured(
-                role="curriculum_architect",
-                system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                user_prompt=arch_prompt,
-                response_model=_ArchitectBundle,
+            # Determine chapters still needing planning (excludes preserved incremental KPs)
+            unplanned_chapter_kps: list[ChapterKnowledge] = []
+            for ck in chapter_kps:
+                rem = [kp for kp in ck.knowledge_points if kp.knowledge_id not in preserved_kp_ids]
+                if rem:
+                    unplanned_chapter_kps.append(
+                        ChapterKnowledge(
+                            chapter_id=ck.chapter_id,
+                            chapter_title=ck.chapter_title,
+                            start_pdf_page=ck.start_pdf_page,
+                            end_pdf_page=ck.end_pdf_page,
+                            knowledge_points=rem,
+                        )
+                    )
+
+            use_hierarchical = (
+                master.total_count > config.pipeline.stage1_hierarchical_kp_threshold
+                or len(unplanned_chapter_kps) >= 3
+                or bool(preserved_modules)
             )
-            dep_graph = bundle.dependency_graph
-            plan = bundle.curriculum_plan
+
+            if not use_hierarchical:
+                _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
+                arch_prompt = (
+                    f"书籍名称：{book_structure.book_title}\n"
+                    f"核心主线：{book_structure.core_thread}\n"
+                    f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 小节 | 重要度 | 难度 | 类型 | 时长 | 名称 | 前置 | 页码 | 要点数 | 简述）：\n"
+                    f"{kp_payload_text}\n\n"
+                    "提示：请按 `source_section`（小节）和主题内聚性安排 2~3 个紧密关联 KP 一节课（严禁机械按固定 5 个切片或统一硬写 10 分钟）；"
+                    "每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码。"
+                )
+                if repair_feedback:
+                    arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
+
+                bundle = await llm.complete_structured(
+                    role="curriculum_architect",
+                    system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                    user_prompt=arch_prompt,
+                    response_model=_ArchitectBundle,
+                )
+                dep_graph = _merge_dependency_graphs([bundle.dependency_graph], seen_kp_ids)
+                plan = bundle.curriculum_plan
+            else:
+                batches = _group_chapters_into_planning_batches(
+                    unplanned_chapter_kps,
+                    target_kps=max(4, int(config.pipeline.stage1_batch_target_kps)),
+                )
+                _emit(
+                    f"[A3] 第 {round_idx}/{max_rounds} 轮：启用分层分模块规划（共 {master.total_count} 个知识点 → {len(batches)} 个独立规划批次，避免单次上下文过载与机械切片）..."
+                )
+
+                # Build prior KP lookup accumulated strictly in curriculum order
+                prior_kp_lines: list[str] = []
+                for kp in all_kps:
+                    if kp.knowledge_id in preserved_kp_ids:
+                        prior_kp_lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}")
+
+                running_les_num = next_start_lesson_num
+                running_mod_num = next_start_mod_num
+                batch_lid_ranges: dict[int, set[str]] = {}
+
+                for b_idx, (b_label, b_cids, b_kps) in enumerate(batches):
+                    if b_idx not in batch_bundles:
+                        _emit(f"[A3] 正在规划批次 {b_idx + 1}/{len(batches)}：{b_label}（{len(b_kps)} 个知识点）...")
+                        prior_ctx = (
+                            "\n".join(prior_kp_lines[-180:])
+                            if prior_kp_lines
+                            else "（无前序批次）"
+                        )
+                        b_prompt = (
+                            f"书籍/资料总名称：{book_structure.book_title}\n"
+                            f"全书核心主线：{book_structure.core_thread}\n"
+                            f"当前规划批次（第 {b_idx + 1}/{len(batches)} 批）：{b_label}（涵盖章节：{', '.join(b_cids)}）\n"
+                            f"模块起始编号：M{running_mod_num:02d} | 课时起始编号：L{running_les_num:03d}\n\n"
+                            f"前序已规划知识点索引（仅作前置依赖边 `from_kp_id` 引用参考，本批严禁重复排课）：\n{prior_ctx}\n\n"
+                            f"本批待排课知识点详情（共 {len(b_kps)} 项，必须 100% 覆盖全部 core 知识点，原则上覆盖全部 important）：\n"
+                            f"{_format_rich_batch_kps(b_kps)}\n\n"
+                            "排课硬要求：\n"
+                            "1. 严格沿 `source_section` 小节和核心主题边界聚合，一课聚焦 1 个清晰主题（通常 2~3 个紧密关联 KP；硬核机制/实验可 1~2 个 KP；严禁跨无关小节硬拼 5 个 KP 的拼盘课）；\n"
+                            "2. `duration_minutes` 按难度与展开深度实事求是设定（6~16 分钟，严禁全部硬写 10 分钟）；\n"
+                            "3. `lesson_title` 必须与本课实际 `knowledge_points` 严格一致；`source_mapping` 留空 `[]` 由系统自动回填。"
+                        )
+                        if repair_feedback:
+                            b_prompt += f"\n\n【定向修订反馈（请针对本批次问题修复）】\n{repair_feedback}"
+
+                        b_bundle = await llm.complete_structured(
+                            role="curriculum_architect",
+                            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                            user_prompt=b_prompt,
+                            response_model=_ArchitectBundle,
+                        )
+                        # Local per-batch gate check (1 quick local retry if batch dropped core KPs)
+                        b_master = KnowledgeMaster(
+                            project_id=status.project_id,
+                            total_count=len(b_kps),
+                            knowledge_points=b_kps,
+                        )
+                        _normalize_plan_prerequisites(b_bundle.curriculum_plan, b_master)
+                        _, b_errs = compute_and_validate_curriculum(
+                            b_master,
+                            _merge_dependency_graphs([b_bundle.dependency_graph], {k.knowledge_id for k in b_kps}),
+                            b_bundle.curriculum_plan,
+                        )
+                        if b_errs:
+                            _emit(f"[A3] 批次 {b_idx + 1}/{len(batches)} 局部闸门未通过（{b_errs[0][:80]}），局部重试 1 次...")
+                            b_bundle = await llm.complete_structured(
+                                role="curriculum_architect",
+                                system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                                user_prompt=b_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
+                                response_model=_ArchitectBundle,
+                            )
+                        batch_bundles[b_idx] = b_bundle
+
+                    cur_bundle = batch_bundles[b_idx]
+                    n_b_lessons = len(cur_bundle.curriculum_plan.iter_lessons())
+                    n_b_mods = max(1, len(cur_bundle.curriculum_plan.modules))
+                    running_les_num += n_b_lessons
+                    running_mod_num += n_b_mods
+                    for kp in b_kps:
+                        prior_kp_lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}")
+
+                # Deterministically assemble global plan & dependency graph
+                all_modules: list[CurriculumModule] = [m.model_copy(deep=True) for m in preserved_modules]
+                all_graphs: list[KnowledgeDependencyGraph] = (
+                    [KnowledgeDependencyGraph(edges=preserved_dep_edges)] if preserved_dep_edges else []
+                )
+                cur_mod_no = next_start_mod_num
+                cur_les_no = next_start_lesson_num
+                for b_idx in range(len(batches)):
+                    b_bundle = batch_bundles[b_idx]
+                    renum_mods, lid_map = _renumber_modules_and_lessons(
+                        b_bundle.curriculum_plan.modules,
+                        start_mod_num=cur_mod_no,
+                        start_lesson_num=cur_les_no,
+                    )
+                    batch_lid_ranges[b_idx] = set(lid_map.values())
+                    all_modules.extend(renum_mods)
+                    all_graphs.append(b_bundle.dependency_graph)
+                    cur_mod_no += len(renum_mods)
+                    cur_les_no += len(lid_map)
+
+                if preserved_course_meta:
+                    c_id, c_title, c_book, c_rat = preserved_course_meta
+                elif batches and 0 in batch_bundles:
+                    p0 = batch_bundles[0].curriculum_plan
+                    c_id = p0.course_id or f"COURSE-{status.project_id[:12].upper()}"
+                    c_title = book_structure.book_title or p0.course_title
+                    c_book = book_structure.book_title or parsed_book.source_filename
+                    c_rat = p0.design_rationale or book_structure.core_thread
+                else:
+                    c_id = f"COURSE-{status.project_id[:12].upper()}"
+                    c_title = book_structure.book_title or status.project_id
+                    c_book = book_structure.book_title or parsed_book.source_filename
+                    c_rat = book_structure.core_thread
+
+                plan = CurriculumPlan(
+                    course_id=c_id,
+                    course_title=c_title,
+                    source_book=c_book,
+                    design_rationale=c_rat,
+                    modules=all_modules,
+                )
+                dep_graph = _merge_dependency_graphs(all_graphs, seen_kp_ids)
+
             _backfill_plan_source_mapping(plan, master)
+            _normalize_plan_prerequisites(plan, master)
             coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)
 
             dep_path.write_text(dep_graph.model_dump_json(indent=2), encoding="utf-8")
@@ -487,6 +1476,9 @@ async def run_stage1_curriculum(
             if gate_errors:
                 _emit(f"[A3] 第 {round_idx} 轮硬闸门未通过（{len(gate_errors)} 项），准备自动修复...")
                 repair_feedback = "程序硬闸门未通过：\n- " + "\n- ".join(gate_errors)
+                # Invalidate affected batches (or all batches if global issue like mechanical slicing)
+                if use_hierarchical:
+                    batch_bundles.clear()
                 if round_idx == max_rounds:
                     mark_step_finished(
                         rec_a3,
@@ -500,24 +1492,80 @@ async def run_stage1_curriculum(
                     raise GateError("A3_curriculum_gate", gate_errors)
                 continue
 
-            # Independent semantic audit (A4)
-            _emit(f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(plan.iter_lessons())} 节课），正在执行独立教学审计...")
-            audit_prompt = build_curriculum_audit_prompt(
-                master=master,
-                kp_payload_text=kp_payload_text,
-                plan=plan,
-                coverage=coverage,
-                round_idx=round_idx,
+            # Independent semantic audit (A4): automatically partitions large plans (>50 lessons) by module group
+            all_lessons_flat = plan.iter_lessons()
+            _emit(
+                f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(all_lessons_flat)} 节课），正在执行独立教学审计..."
             )
-            audit = await llm.complete_structured(
-                role="curriculum_auditor",
-                system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-                user_prompt=audit_prompt,
-                response_model=AuditReport,
-            )
-            audit.stage = "stage1_curriculum"
-            audit.target_id = status.project_id
-            audit.round_index = round_idx
+            if len(all_lessons_flat) <= 50:
+                audit_prompt = build_curriculum_audit_prompt(
+                    master=master,
+                    kp_payload_text=kp_payload_text,
+                    plan=plan,
+                    coverage=coverage,
+                    round_idx=round_idx,
+                )
+                audit = await llm.complete_structured(
+                    role="curriculum_auditor",
+                    system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                    user_prompt=audit_prompt,
+                    response_model=AuditReport,
+                )
+                audit.stage = "stage1_curriculum"
+                audit.target_id = status.project_id
+                audit.round_index = round_idx
+            else:
+                # Partition modules into <= 35-lesson audit groups so A4 scales to multi-book courses
+                mod_groups: list[list[CurriculumModule]] = []
+                cur_grp: list[CurriculumModule] = []
+                cur_cnt = 0
+                for mod in plan.modules:
+                    m_cnt = sum(len(c.lessons) for c in mod.chapters)
+                    if cur_grp and cur_cnt + m_cnt > 35:
+                        mod_groups.append(cur_grp)
+                        cur_grp = [mod]
+                        cur_cnt = m_cnt
+                    else:
+                        cur_grp.append(mod)
+                        cur_cnt += m_cnt
+                if cur_grp:
+                    mod_groups.append(cur_grp)
+
+                kp_by_id = {kp.knowledge_id: kp for kp in master.knowledge_points}
+
+                async def _audit_group(grp_mods: list[CurriculumModule]) -> AuditReport:
+                    sub_plan = CurriculumPlan(
+                        course_id=plan.course_id,
+                        course_title=plan.course_title,
+                        source_book=plan.source_book,
+                        modules=grp_mods,
+                    )
+                    sub_kp_ids = {
+                        kid for _, _, les in sub_plan.iter_lessons() for kid in les.knowledge_points
+                    }
+                    sub_kps = [kp_by_id[kid] for kid in sorted(sub_kp_ids) if kid in kp_by_id]
+                    sub_master = KnowledgeMaster(
+                        project_id=status.project_id,
+                        total_count=len(sub_kps),
+                        knowledge_points=sub_kps,
+                    )
+                    sub_prompt = build_curriculum_audit_prompt(
+                        master=sub_master,
+                        kp_payload_text=_format_compact_kp_digest(sub_master),
+                        plan=sub_plan,
+                        coverage=coverage,
+                        round_idx=round_idx,
+                    )
+                    return await llm.complete_structured(
+                        role="curriculum_auditor",
+                        system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+                        user_prompt=sub_prompt,
+                        response_model=AuditReport,
+                    )
+
+                grp_audits = list(await asyncio.gather(*[_audit_group(g) for g in mod_groups]))
+                audit = _merge_audit_reports(status.project_id, round_idx, grp_audits)
+
             audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
             last_audit = audit
 
@@ -537,7 +1585,7 @@ async def run_stage1_curriculum(
 
             # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
             blocking = audit.blocking_issues
-            _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发自动修订...")
+            _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发定向自动修订...")
             flagged_chapters = {
                 tid for issue in blocking
                 if issue.issue_type in ("missing_knowledge", "source_error")
@@ -553,6 +1601,18 @@ async def run_stage1_curriculum(
                     else:
                         updated_list.append(old_ck)
                 chapter_kps = updated_list
+
+            # In hierarchical mode, only invalidate the batch(es) touched by blocking target_ids!
+            if use_hierarchical:
+                flagged_targets = {tid for iss in blocking for tid in iss.target_ids}
+                invalidated_any = False
+                for b_idx, (_, b_cids, _) in enumerate(batches):
+                    b_lids = batch_lid_ranges.get(b_idx, set())
+                    if (flagged_targets & b_lids) or (flagged_targets & set(b_cids)) or (flagged_chapters & set(b_cids)):
+                        batch_bundles.pop(b_idx, None)
+                        invalidated_any = True
+                if not invalidated_any:
+                    batch_bundles.clear()
 
             repair_feedback = "\n".join(
                 f"- [{i.severity}] {i.issue_type} (targets={i.target_ids}): {i.description} -> 建议：{i.recommended_action}"

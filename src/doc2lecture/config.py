@@ -497,6 +497,11 @@ class PipelineConfig(BaseModel):
     default_transition_ms: int = 300
     max_scene_seconds_fast: float = 24.0
     max_scene_seconds_pro: float = 36.0
+    # Stage 1 scalability knobs: sub-chapter chunking & hierarchical per-module planning
+    stage1_chapter_chunk_max_chars: int = 28000
+    stage1_chapter_chunk_max_pages: int = 25
+    stage1_hierarchical_kp_threshold: int = 45
+    stage1_batch_target_kps: int = 40
 
 
 class TTSConfig(BaseModel):

@@ -28,6 +28,7 @@ from doc2lecture.gateways.llm_client import OpenAICompatClient
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
 from doc2lecture.schemas.stage1 import CurriculumPlan
 from doc2lecture.stages import (
+    append_project_sources,
     run_stage1_curriculum,
     run_stage2_script,
     run_stage3_audio_and_storyboard,
@@ -223,7 +224,7 @@ def init_project(
             encoding="utf-8",
         )
 
-    parsed = parse_source_documents(staged_paths)
+    parsed = parse_source_documents(staged_paths, cache_dir=source_dir / "parsed_docs")
     parsed_out = source_dir / "parsed_pages.json"
     parsed_out.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
 
@@ -260,12 +261,55 @@ def init_project(
     )
 
 
+@app.command("add-sources")
+def cmd_add_sources(
+    project_id: Annotated[str, typer.Argument(help="项目 ID")],
+    source: Annotated[
+        list[str],
+        typer.Option(
+            "--source",
+            "-s",
+            help="要追加的资料路径（可多次指定，支持 PDF / TXT / MD；PDF 可用 `book.pdf:21-25` 指定切片）",
+        ),
+    ],
+    projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
+    run_stage1: Annotated[bool, typer.Option("--run-stage1", help="追加资料后立即执行增量 Stage 1 拆课")] = False,
+) -> None:
+    """向现有项目增量追加新资料（不重跑已有文档解析与已提取章节）。"""
+    pdir = _resolve_project_dir(project_id, projects_root)
+    input_specs: list[tuple[Path, int | None, int | None]] = []
+    for item in source:
+        sp, s_p, e_p = _parse_source_spec(item)
+        if not sp.exists():
+            raise typer.BadParameter(f"输入资料文件不存在：{sp}")
+        input_specs.append((sp, s_p, e_p))
+
+    parsed, new_rels = append_project_sources(pdir, input_specs)
+    console.print(
+        Panel(
+            f"新增资料：[green]{len(new_rels)}[/green] 份（{', '.join(new_rels)}）\n"
+            f"当前总资料数：[cyan]{len(parsed.source_files)}[/cyan] 份 | 总逻辑页：[cyan]{parsed.total_pages}[/cyan] 页\n\n"
+            f"运行增量拆课：[green]uv run d2l stage1 {project_id} --incremental[/green]",
+            title=f"资料增量追加完成 ({project_id})",
+        )
+    )
+    if run_stage1:
+        cfg = load_app_config(project_dir=pdir)
+        llm, _ = _build_gateways(cfg, project_dir=pdir)
+        plan, coverage, audit = asyncio.run(run_stage1_curriculum(pdir, cfg, llm, incremental=True))
+        console.print(
+            f"[green]增量 Stage 1 完成：[/green]共 {len(plan.iter_lessons())} 节课 | "
+            f"Core 覆盖率 {coverage.core.coverage_rate * 100:.1f}% | 审计 {audit.verdict}"
+        )
+
+
 @app.command("stage1")
 def cmd_stage1(
     project_id: Annotated[str, typer.Argument(help="项目 ID")],
     chapters: Annotated[str | None, typer.Option("--chapters", help="仅提取指定章节，逗号分隔如 CH-001,CH-002")] = None,
     projects_root: Annotated[Path, typer.Option("--projects-root")] = Path("projects"),
     force: Annotated[bool, typer.Option("--force", help="忽略 SHA256 缓存强制重跑")] = False,
+    incremental: Annotated[bool, typer.Option("--incremental", help="增量模式：保留已有模块与课时 ID，仅规划新增资料/章节")] = False,
 ) -> None:
     """阶段 1：全书结构识别 -> 逐章知识点提取 -> 课程体系与依赖图规划 -> 独立质量审计。"""
     pdir = _resolve_project_dir(project_id, projects_root)
@@ -274,7 +318,7 @@ def cmd_stage1(
     ch_filter = {c.strip() for c in chapters.split(",") if c.strip()} if chapters else None
 
     plan, coverage, audit = asyncio.run(
-        run_stage1_curriculum(pdir, cfg, llm, chapter_filter=ch_filter, force=force)
+        run_stage1_curriculum(pdir, cfg, llm, chapter_filter=ch_filter, force=force, incremental=incremental)
     )
     lessons = plan.iter_lessons()
     outline_file = pdir / "stage1_curriculum" / "curriculum_outline.md"

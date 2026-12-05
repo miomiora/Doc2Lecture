@@ -21,6 +21,7 @@ class SourceDocSummary(BaseModel):
     start_page: int
     end_page: int
     page_count: int
+    sha256: str = ""
 
 
 class ParsedPage(BaseModel):
@@ -31,6 +32,7 @@ class ParsedPage(BaseModel):
     is_suspect_scan_or_garbled: bool = False
     source_file: str = ""
     source_page_label: str = ""
+    figure_captions: list[str] = Field(default_factory=list)
 
 
 class ParsedBook(BaseModel):
@@ -57,6 +59,7 @@ class ChapterInfo(BaseModel):
     end_pdf_page: int
     depends_on_chapters: list[str] = Field(default_factory=list)
     sections: list[ChapterSection] = Field(default_factory=list)
+    source_file: str = ""
 
 
 class BookStructure(BaseModel):

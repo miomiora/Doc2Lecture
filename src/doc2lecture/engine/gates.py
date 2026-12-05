@@ -7,7 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 
-from doc2lecture.schemas.common import Importance
+from doc2lecture.schemas.common import Difficulty, Importance
 from doc2lecture.schemas.stage1 import (
     BookStructure,
     ChapterKnowledge,
@@ -168,6 +168,52 @@ def compute_and_validate_curriculum(
                 f"Curriculum over-fragmented: planned {len(lessons)} lessons for {total_kps} knowledge points "
                 f"(max allowed: {max_reasonable_lessons}, target >= 2 KPs per lesson). "
                 "Merge closely related knowledge points into cohesive 6-15 min lessons."
+            )
+
+    # Anti-cramming & curriculum coherence gates
+    overloaded_lessons: list[str] = []
+    mechanical_5_count = 0
+    uniform_10_count = 0
+    for _, _, lesson in lessons:
+        n_kps = len(lesson.knowledge_points)
+        hard_kps = sum(
+            1
+            for kid in lesson.knowledge_points
+            if kid in kp_map and kp_map[kid].difficulty == Difficulty.HARD
+        )
+        if n_kps >= 6 or (hard_kps >= 4 and lesson.duration_minutes <= 12):
+            overloaded_lessons.append(
+                f"{lesson.lesson_id}({n_kps} KPs, {hard_kps} hard, {lesson.duration_minutes}m)"
+            )
+        if lesson.duration_minutes == 10:
+            uniform_10_count += 1
+        if n_kps == 5:
+            try:
+                nums = [int(kid.split("-")[-1]) for kid in lesson.knowledge_points]
+                if nums == list(range(nums[0], nums[0] + 5)) and (nums[0] - 1) % 5 == 0:
+                    mechanical_5_count += 1
+            except (ValueError, IndexError):
+                pass
+        for pre_id in lesson.prerequisites:
+            if pre_id not in seen_lesson_ids:
+                errors.append(
+                    f"Lesson {lesson.lesson_id} prerequisite '{pre_id}' is not a valid lesson_id."
+                )
+
+    if overloaded_lessons:
+        errors.append(
+            "Lesson overload detected (too many KPs/hard concepts crammed into one short lesson): "
+            + ", ".join(overloaded_lessons[:6])
+            + ". Split heavy lessons into focused 2~3 KP units or allocate 14~18 minutes."
+        )
+
+    if len(lessons) >= 8:
+        mech_ratio = mechanical_5_count / float(len(lessons))
+        unif_ratio = uniform_10_count / float(len(lessons))
+        if mech_ratio >= 0.70 and unif_ratio >= 0.85:
+            errors.append(
+                f"Mechanical 5-KP / uniform 10-min slicing detected ({mechanical_5_count}/{len(lessons)} lessons are sequential 5-KP blocks, "
+                f"{uniform_10_count}/{len(lessons)} are hardcoded 10m). Regroup lessons by thematic & source_section boundaries (2~3 cohesive KPs per lesson) with realistic durations."
             )
 
     return report, errors

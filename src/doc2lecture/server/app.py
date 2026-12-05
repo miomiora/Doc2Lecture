@@ -106,6 +106,7 @@ from doc2lecture.schemas.stage3 import (
 from doc2lecture.stages.stage1_curriculum import (
     _backfill_plan_source_mapping,
     _format_compact_kp_digest,
+    append_project_sources,
     build_curriculum_audit_prompt,
     render_curriculum_outline_md,
     run_stage1_curriculum,
@@ -200,6 +201,7 @@ class RunStage1Request(BaseModel):
     force: bool = False
     chapters: list[str] | None = None
     auto_produce: bool | None = None
+    incremental: bool = False
 
 
 class UpdateProjectModeRequest(BaseModel):
@@ -1323,7 +1325,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             encoding="utf-8",
         )
 
-        parsed = await asyncio.to_thread(parse_source_documents, staged_paths)
+        parsed = await asyncio.to_thread(parse_source_documents, staged_paths, cache_dir=source_dir / "parsed_docs")
         parsed_out = source_dir / "parsed_pages.json"
         parsed_out.write_text(parsed.model_dump_json(indent=2), encoding="utf-8")
 
@@ -1348,6 +1350,71 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         )
         status.save(pdir)
         return {"status": "ok", "project": _summarize_project(pdir)}
+
+    @app.post("/api/projects/{project_id}/sources")
+    async def append_sources_api(
+        project_id: str,
+        file_specs_json: str = Form("[]"),
+        pasted_texts_json: str = Form("[]"),
+        files: list[UploadFile] = File(default=[]),
+    ) -> dict[str, Any]:
+        pdir = _project_dir(project_id)
+        try:
+            file_specs = json.loads(file_specs_json or "[]")
+            pasted_texts = json.loads(pasted_texts_json or "[]")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效的素材参数 JSON：{exc}") from exc
+
+        if not files and not pasted_texts:
+            raise HTTPException(status_code=400, detail="请至少上传 1 份 PDF / TXT / MD 文件，或粘贴一段纯文本。")
+
+        source_dir = pdir / "source"
+        tmp_upload_dir = source_dir / "_append_uploads"
+        tmp_upload_dir.mkdir(parents=True, exist_ok=True)
+        input_specs: list[tuple[Path, int | None, int | None]] = []
+
+        try:
+            for i, uf in enumerate(files):
+                orig_name = Path(uf.filename or f"doc_{i + 1}.txt").name
+                ext = Path(orig_name).suffix.lower()
+                if ext not in SUPPORTED_SOURCE_EXTS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"不支持的文件格式 '{orig_name}'，仅支持 PDF 与纯文本（.txt / .md）。",
+                    )
+                raw_saved = tmp_upload_dir / orig_name
+                if raw_saved.exists():
+                    raw_saved = tmp_upload_dir / f"{i:02d}_{orig_name}"
+                raw_saved.write_bytes(await uf.read())
+                spec = file_specs[i] if i < len(file_specs) and isinstance(file_specs[i], dict) else {}
+                s_page = int(spec["start_page"]) if spec.get("start_page") else None
+                e_page = int(spec["end_page"]) if spec.get("end_page") else None
+                input_specs.append((raw_saved, s_page, e_page))
+
+            for j, item in enumerate(pasted_texts):
+                content = str((item or {}).get("content", "")).strip()
+                if not content:
+                    continue
+                raw_title = str((item or {}).get("title", "")).strip() or f"pasted_note_{j + 1}"
+                safe_stem = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_\-]", "_", raw_title)[:48] or f"note_{j + 1}"
+                raw_saved = tmp_upload_dir / f"{safe_stem}.md"
+                raw_saved.write_text(content, encoding="utf-8")
+                input_specs.append((raw_saved, None, None))
+
+            if not input_specs:
+                raise HTTPException(status_code=400, detail="没有有效的非空资料内容。")
+
+            parsed, new_rels = await asyncio.to_thread(append_project_sources, pdir, input_specs)
+        finally:
+            shutil.rmtree(tmp_upload_dir, ignore_errors=True)
+
+        return {
+            "status": "ok",
+            "added_files": new_rels,
+            "total_source_files": len(parsed.source_files),
+            "total_pages": parsed.total_pages,
+            "project": _summarize_project(pdir),
+        }
 
     @app.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str) -> dict[str, Any]:
@@ -1917,6 +1984,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 llm,
                 chapter_filter=ch_filter,
                 force=req.force,
+                incremental=req.incremental,
                 on_progress=lambda msg: job.log(msg, stage="stage1"),
             )
             all_lids = [les.lesson_id for _, _, les in plan.iter_lessons()]
