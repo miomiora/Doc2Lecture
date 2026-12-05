@@ -32,14 +32,19 @@ from doc2lecture.config import (
     ASRProvider,
     AppConfig,
     LLMConfig,
+    LLMPreset,
     ReasoningEffort,
     TTSProvider,
     config_write_lock,
     get_repo_root,
     load_app_config,
+    load_llm_presets_store,
     make_live_llm_config_loader,
     mask_secret,
+    new_llm_preset_id,
     notify_config_changed,
+    resolve_active_llm_preset_id,
+    save_llm_presets_store,
     upsert_dotenv_file,
 )
 from doc2lecture.engine.batch_queue import (
@@ -333,6 +338,26 @@ class UpdateSettingsRequest(BaseModel):
     llm_visual_reasoning_effort: ReasoningEffort | None = None
     llm_max_tokens: int | None = None
     pronunciation_terms: dict[str, str] | None = None
+
+
+class SaveLLMPresetRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=200)
+    base_url: str = Field(..., min_length=1)
+    default_model: str = Field(..., min_length=1)
+    auxiliary_model: str | None = None
+    api_key: str | None = None
+    inherit_current_api_key: bool = False
+    clear_api_key: bool = False
+    visual_base_url: str | None = None
+    visual_model: str | None = None
+    visual_api_key: str | None = None
+    inherit_current_visual_api_key: bool = False
+    clear_visual_api_key: bool = False
+    reasoning_effort: ReasoningEffort = "none"
+    visual_reasoning_effort: ReasoningEffort = "none"
+    max_tokens: int = 131072
+    apply_immediately: bool = False
 
 
 class DownloadModelsRequest(BaseModel):
@@ -734,8 +759,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         cfg_dump["asr"]["api_key"] = None
         cfg_dump["asr"]["resolved_base_url"] = cfg.asr.resolve_base_url()
         cfg_dump["asr"]["resolved_model"] = cfg.asr.resolve_model()
+        llm_presets, recorded_active_preset_id = load_llm_presets_store(repo_root)
+        active_llm_preset_id = resolve_active_llm_preset_id(cfg.llm, llm_presets, recorded_active_preset_id)
         return {
             "config": cfg_dump,
+            "llm_presets": [p.to_public_dict() for p in llm_presets],
+            "active_llm_preset_id": active_llm_preset_id,
             "llm_secrets": {
                 "primary_key_configured": bool(primary_key),
                 "primary_key_masked": mask_secret(primary_key),
@@ -1068,6 +1097,145 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             pdict_path.write_text(json.dumps(pdict, ensure_ascii=False, indent=2), encoding="utf-8")
 
         return await get_settings()
+
+    def _build_preset_apply_request(preset: LLMPreset) -> UpdateSettingsRequest:
+        raw_key = (preset.api_key or "").strip()
+        raw_vis_key = (preset.visual_api_key or "").strip()
+        return UpdateSettingsRequest(
+            llm_base_url=preset.base_url.strip(),
+            llm_default_model=preset.default_model.strip(),
+            llm_auxiliary_model=(preset.auxiliary_model or "").strip(),
+            llm_api_key=raw_key or None,
+            llm_visual_base_url=(preset.visual_base_url or "").strip(),
+            llm_visual_model=(preset.visual_model or "").strip(),
+            llm_visual_api_key=raw_vis_key or None,
+            clear_visual_api_key=not bool(raw_vis_key),
+            llm_reasoning_effort=preset.reasoning_effort,
+            llm_visual_reasoning_effort=preset.visual_reasoning_effort,
+            llm_max_tokens=max(1024, min(262144, int(preset.max_tokens))),
+        )
+
+    def _resolve_preset_fields(
+        req: SaveLLMPresetRequest,
+        existing: LLMPreset | None = None,
+    ) -> LLMPreset:
+        name = req.name.strip()
+        base_url = req.base_url.strip()
+        default_model = req.default_model.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="预设名称不能为空。")
+        if not base_url:
+            raise HTTPException(status_code=400, detail="主接口 Base URL 不能为空。")
+        if not default_model:
+            raise HTTPException(status_code=400, detail="纯文字写稿模型 ID 不能为空。")
+
+        cur_cfg = load_app_config()
+        if req.clear_api_key:
+            resolved_api_key: str | None = None
+        elif req.api_key is not None and req.api_key.strip():
+            resolved_api_key = req.api_key.strip()
+        elif req.inherit_current_api_key:
+            resolved_api_key = cur_cfg.llm.resolve_api_key().strip() or (existing.api_key if existing else None)
+        else:
+            resolved_api_key = existing.api_key if existing else None
+
+        if req.clear_visual_api_key:
+            resolved_vis_key: str | None = None
+        elif req.visual_api_key is not None and req.visual_api_key.strip():
+            resolved_vis_key = req.visual_api_key.strip()
+        elif req.inherit_current_visual_api_key:
+            resolved_vis_key = cur_cfg.llm.resolve_visual_own_api_key().strip() or (
+                existing.visual_api_key if existing else None
+            )
+        else:
+            resolved_vis_key = existing.visual_api_key if existing else None
+
+        now_iso = local_now_iso()
+        return LLMPreset(
+            id=existing.id if existing else new_llm_preset_id(),
+            name=name,
+            description=req.description.strip(),
+            base_url=base_url,
+            default_model=default_model,
+            auxiliary_model=(req.auxiliary_model or "").strip() or None,
+            api_key=resolved_api_key,
+            visual_base_url=(req.visual_base_url or "").strip() or None,
+            visual_model=(req.visual_model or "").strip() or None,
+            visual_api_key=resolved_vis_key,
+            reasoning_effort=req.reasoning_effort,
+            visual_reasoning_effort=req.visual_reasoning_effort,
+            max_tokens=max(1024, min(262144, int(req.max_tokens))),
+            created_at=(existing.created_at if existing and existing.created_at else now_iso),
+            updated_at=now_iso,
+        )
+
+    @app.get("/api/settings/llm-presets")
+    async def list_llm_presets() -> dict[str, Any]:
+        cfg = load_app_config()
+        presets, recorded_active_id = load_llm_presets_store(repo_root)
+        return {
+            "presets": [p.to_public_dict() for p in presets],
+            "active_preset_id": resolve_active_llm_preset_id(cfg.llm, presets, recorded_active_id),
+        }
+
+    @app.post("/api/settings/llm-presets")
+    async def create_llm_preset(req: SaveLLMPresetRequest) -> dict[str, Any]:
+        presets, recorded_active_id = load_llm_presets_store(repo_root)
+        preset = _resolve_preset_fields(req, existing=None)
+        presets.append(preset)
+        next_active = preset.id if req.apply_immediately else recorded_active_id
+        save_llm_presets_store(presets, active_preset_id=next_active, repo_root=repo_root)
+        if req.apply_immediately:
+            await update_settings(_build_preset_apply_request(preset))
+        return {
+            "preset": preset.to_public_dict(),
+            "settings": await get_settings(),
+        }
+
+    @app.put("/api/settings/llm-presets/{preset_id}")
+    async def update_llm_preset(preset_id: str, req: SaveLLMPresetRequest) -> dict[str, Any]:
+        presets, recorded_active_id = load_llm_presets_store(repo_root)
+        target_idx = next((idx for idx, item in enumerate(presets) if item.id == preset_id), -1)
+        if target_idx < 0:
+            raise HTTPException(status_code=404, detail=f"未找到 LLM 预设：{preset_id}")
+        updated = _resolve_preset_fields(req, existing=presets[target_idx])
+        presets[target_idx] = updated
+        next_active = updated.id if req.apply_immediately else recorded_active_id
+        save_llm_presets_store(presets, active_preset_id=next_active, repo_root=repo_root)
+        if req.apply_immediately:
+            await update_settings(_build_preset_apply_request(updated))
+        return {
+            "preset": updated.to_public_dict(),
+            "settings": await get_settings(),
+        }
+
+    @app.delete("/api/settings/llm-presets/{preset_id}")
+    async def delete_llm_preset(preset_id: str) -> dict[str, Any]:
+        presets, recorded_active_id = load_llm_presets_store(repo_root)
+        remaining = [item for item in presets if item.id != preset_id]
+        if len(remaining) == len(presets):
+            raise HTTPException(status_code=404, detail=f"未找到 LLM 预设：{preset_id}")
+        next_active = None if recorded_active_id == preset_id else recorded_active_id
+        save_llm_presets_store(remaining, active_preset_id=next_active, repo_root=repo_root)
+        return {
+            "deleted_id": preset_id,
+            "settings": await get_settings(),
+        }
+
+    @app.post("/api/settings/llm-presets/{preset_id}/apply")
+    async def apply_llm_preset(preset_id: str) -> dict[str, Any]:
+        presets, _ = load_llm_presets_store(repo_root)
+        preset = next((item for item in presets if item.id == preset_id), None)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"未找到 LLM 预设：{preset_id}")
+        save_llm_presets_store(presets, active_preset_id=preset.id, repo_root=repo_root)
+        settings_payload = await update_settings(_build_preset_apply_request(preset))
+        return {
+            "applied_preset": preset.to_public_dict(),
+            "used_preset_api_key": bool((preset.api_key or "").strip()),
+            "used_preset_visual_api_key": bool((preset.visual_api_key or "").strip()),
+            "settings": settings_payload,
+        }
 
     # -------------------------------------------------------------------------
     # Runtime Health, Persistent Logs & Incidents

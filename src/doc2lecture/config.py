@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
+import json
 import os
 from pathlib import Path
 import threading
 from typing import Any, Literal
 from urllib.parse import urlparse
+import uuid
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -723,6 +726,159 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             merged[k] = v
     return merged
+
+
+class LLMPreset(BaseModel):
+    """Saved local LLM configuration preset (stored in gitignored configs/llm_presets.local.json)."""
+
+    id: str
+    name: str
+    description: str = ""
+    base_url: str = "https://api.deepseek.com"
+    default_model: str = "deepseek-v4-pro"
+    auxiliary_model: str | None = None
+    api_key: str | None = None
+    visual_base_url: str | None = None
+    visual_model: str | None = None
+    visual_api_key: str | None = None
+    reasoning_effort: ReasoningEffort = "none"
+    visual_reasoning_effort: ReasoningEffort = "none"
+    max_tokens: int = 131072
+    created_at: str = ""
+    updated_at: str = ""
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize preset for API/UI consumption without ever exposing raw API keys."""
+        raw_key = (self.api_key or "").strip()
+        raw_vis_key = (self.visual_api_key or "").strip()
+        return {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "base_url": self.base_url,
+            "default_model": self.default_model,
+            "auxiliary_model": self.auxiliary_model,
+            "visual_base_url": self.visual_base_url,
+            "visual_model": self.visual_model,
+            "reasoning_effort": self.reasoning_effort,
+            "visual_reasoning_effort": self.visual_reasoning_effort,
+            "max_tokens": self.max_tokens,
+            "has_api_key": bool(raw_key),
+            "api_key_masked": mask_secret(raw_key),
+            "has_visual_api_key": bool(raw_vis_key),
+            "visual_api_key_masked": mask_secret(raw_vis_key),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    def matches_live_llm(self, cfg: LLMConfig) -> bool:
+        """Return True if the live LLMConfig matches this preset's endpoints, models, options, and stored keys."""
+        live_vis_model = (cfg.role_models.get("visual_coder") or "").strip()
+        live_vis_effort = cfg.role_reasoning_effort.get("visual_coder") or cfg.reasoning_effort
+        if (
+            self.base_url.strip() != cfg.resolve_base_url().strip()
+            or self.default_model.strip() != (cfg.default_model or "").strip()
+            or (self.auxiliary_model or "").strip() != (cfg.resolve_auxiliary_model() or "").strip()
+            or (self.visual_base_url or "").strip() != (cfg.resolve_visual_own_base_url() or "").strip()
+            or (self.visual_model or "").strip() != live_vis_model
+            or self.reasoning_effort != cfg.reasoning_effort
+            or self.visual_reasoning_effort != live_vis_effort
+            or int(self.max_tokens) != int(cfg.max_tokens)
+        ):
+            return False
+
+        preset_key = (self.api_key or "").strip()
+        if preset_key and preset_key != cfg.resolve_api_key().strip():
+            return False
+
+        preset_vis_key = (self.visual_api_key or "").strip()
+        live_vis_key = cfg.resolve_visual_own_api_key().strip()
+        if preset_vis_key:
+            if live_vis_key != preset_vis_key:
+                return False
+        elif live_vis_key:
+            return False
+        return True
+
+
+def _local_iso_now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def new_llm_preset_id() -> str:
+    return f"preset_{uuid.uuid4().hex[:10]}"
+
+
+def get_llm_presets_path(repo_root: Path | None = None) -> Path:
+    root = repo_root or get_repo_root()
+    return root / "configs" / "llm_presets.local.json"
+
+
+def load_llm_presets_store(repo_root: Path | None = None) -> tuple[list[LLMPreset], str | None]:
+    """Load saved local LLM presets and the last applied preset ID."""
+    path = get_llm_presets_path(repo_root)
+    with _CONFIG_LOCK:
+        if not path.exists():
+            return [], None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return [], None
+    if not isinstance(raw, dict):
+        return [], None
+    presets: list[LLMPreset] = []
+    for item in raw.get("presets") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            presets.append(LLMPreset.model_validate(item))
+        except Exception:
+            continue
+    active_id = raw.get("active_preset_id")
+    active_str = str(active_id).strip() if active_id else None
+    return presets, active_str or None
+
+
+def save_llm_presets_store(
+    presets: list[LLMPreset],
+    active_preset_id: str | None = None,
+    repo_root: Path | None = None,
+) -> None:
+    """Persist local LLM presets atomically under _CONFIG_LOCK."""
+    path = get_llm_presets_path(repo_root)
+    payload = {
+        "schema_version": 1,
+        "updated_at": _local_iso_now(),
+        "active_preset_id": active_preset_id,
+        "presets": [p.model_dump() for p in presets],
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with _CONFIG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".local.json.tmp")
+        tmp_path.write_text(text, encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+
+
+def resolve_active_llm_preset_id(
+    cfg: LLMConfig,
+    presets: list[LLMPreset],
+    recorded_active_id: str | None = None,
+) -> str | None:
+    """Return the preset ID matching the current live LLMConfig (preferring recorded_active_id)."""
+    if recorded_active_id:
+        for p in presets:
+            if p.id == recorded_active_id and p.matches_live_llm(cfg):
+                return p.id
+    for p in presets:
+        if p.matches_live_llm(cfg):
+            return p.id
+    return None
 
 
 def get_repo_root() -> Path:

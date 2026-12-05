@@ -1,18 +1,23 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  BookmarkPlus,
+  Check,
   Cloud,
   Cpu,
   Download,
   Eye,
   EyeOff,
   KeyRound,
+  Layers,
   Mic,
+  Pencil,
   Plus,
   Save,
   ShieldCheck,
   Trash2,
   Volume2,
+  Zap,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import {
@@ -20,6 +25,7 @@ import {
   Button,
   Card,
   CardHeader,
+  Modal,
   SegmentedControl,
   Topbar,
   useToast,
@@ -28,6 +34,7 @@ import type {
   ASRProvider,
   EnvHealth,
   JobRecord,
+  LLMPresetItem,
   ReasoningEffort,
   SettingsResponse,
   StoryboardMode,
@@ -109,6 +116,111 @@ const ONLINE_ASR_PRESETS: Array<{
   },
 ];
 
+interface LlmVendorTemplate {
+  label: string;
+  name: string;
+  description: string;
+  baseUrl: string;
+  defaultModel: string;
+  auxiliaryModel: string;
+  visualBaseUrl: string;
+  visualModel: string;
+  reasoningEffort: ReasoningEffort;
+  visualReasoningEffort: ReasoningEffort;
+  maxTokens: number;
+}
+
+const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
+  {
+    label: 'DeepSeek Pro + Flash',
+    name: 'DeepSeek Pro + Flash（性价比主力）',
+    description: 'V4 Pro 写稿编大纲，Flash 负责提取/审计/分镜与 Stage 4 视觉代码',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-v4-pro',
+    auxiliaryModel: 'deepseek-flash',
+    visualBaseUrl: '',
+    visualModel: 'deepseek-flash',
+    reasoningEffort: 'none',
+    visualReasoningEffort: 'none',
+    maxTokens: 131072,
+  },
+  {
+    label: 'DeepSeek V3 通用',
+    name: 'DeepSeek V3（deepseek-chat）',
+    description: '全流程使用 deepseek-chat，纯文本高性价比',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-chat',
+    auxiliaryModel: '',
+    visualBaseUrl: '',
+    visualModel: 'deepseek-chat',
+    reasoningEffort: 'none',
+    visualReasoningEffort: 'none',
+    maxTokens: 65536,
+  },
+  {
+    label: '阿里云百炼 Qwen',
+    name: '阿里云百炼 Qwen 组合',
+    description: 'qwen3-max 写稿，qwen-plus 辅助，qwen3-coder-plus 生成视觉代码',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    defaultModel: 'qwen3-max',
+    auxiliaryModel: 'qwen-plus',
+    visualBaseUrl: '',
+    visualModel: 'qwen3-coder-plus',
+    reasoningEffort: 'none',
+    visualReasoningEffort: 'none',
+    maxTokens: 65536,
+  },
+  {
+    label: 'MiniMax M3',
+    name: 'MiniMax M3 组合',
+    description: 'MiniMax 自适应思考模式（思考强度 low 兼顾速度与质量）',
+    baseUrl: 'https://api.minimax.cn/v1',
+    defaultModel: 'MiniMax-M3.1-Flash',
+    auxiliaryModel: '',
+    visualBaseUrl: '',
+    visualModel: 'MiniMax-M3.1-Flash',
+    reasoningEffort: 'low',
+    visualReasoningEffort: 'low',
+    maxTokens: 131072,
+  },
+  {
+    label: 'OpenRouter',
+    name: 'OpenRouter（Claude + Gemini）',
+    description: 'Claude Sonnet 写稿与视觉代码，Gemini Flash 辅助提取/分镜',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4',
+    auxiliaryModel: 'google/gemini-2.5-flash',
+    visualBaseUrl: '',
+    visualModel: 'anthropic/claude-sonnet-4',
+    reasoningEffort: 'none',
+    visualReasoningEffort: 'none',
+    maxTokens: 65536,
+  },
+  {
+    label: '硅基流动',
+    name: '硅基流动 DeepSeek-V3',
+    description: 'SiliconFlow OpenAI 兼容接口',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    defaultModel: 'deepseek-ai/DeepSeek-V3',
+    auxiliaryModel: '',
+    visualBaseUrl: '',
+    visualModel: 'deepseek-ai/DeepSeek-V3',
+    reasoningEffort: 'none',
+    visualReasoningEffort: 'none',
+    maxTokens: 65536,
+  },
+];
+
+function formatUrlHost(raw?: string | null): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  try {
+    return new URL(s).host || s;
+  } catch {
+    return s.replace(/^https?:\/\//, '').split('/')[0] || s;
+  }
+}
+
 export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProps) {
   const { toast } = useToast();
   const [data, setData] = useState<SettingsResponse | null>(null);
@@ -175,8 +287,68 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [newTerm, setNewTerm] = useState('');
   const [newReplacement, setNewReplacement] = useState('');
 
+  // Saved LLM configuration presets (one-click switch)
+  const [llmPresets, setLlmPresets] = useState<LLMPresetItem[]>([]);
+  const [activeLlmPresetId, setActiveLlmPresetId] = useState<string | null>(null);
+  const [applyingPresetId, setApplyingPresetId] = useState<string | null>(null);
+  const [deletingPresetId, setDeletingPresetId] = useState<string | null>(null);
+  const [confirmDeletePresetId, setConfirmDeletePresetId] = useState<string | null>(null);
+
+  // Create / edit LLM preset modal state
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [presetSaving, setPresetSaving] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const [presetDesc, setPresetDesc] = useState('');
+  const [presetBaseUrl, setPresetBaseUrl] = useState('https://api.deepseek.com');
+  const [presetDefaultModel, setPresetDefaultModel] = useState('');
+  const [presetAuxModel, setPresetAuxModel] = useState('');
+  const [presetApiKeyInput, setPresetApiKeyInput] = useState('');
+  const [presetShowApiKey, setPresetShowApiKey] = useState(false);
+  const [presetInheritApiKey, setPresetInheritApiKey] = useState(false);
+  const [presetClearApiKey, setPresetClearApiKey] = useState(false);
+  const [presetExistingApiKeyMasked, setPresetExistingApiKeyMasked] = useState('');
+  const [presetVisualBaseUrl, setPresetVisualBaseUrl] = useState('');
+  const [presetVisualModel, setPresetVisualModel] = useState('');
+  const [presetVisualApiKeyInput, setPresetVisualApiKeyInput] = useState('');
+  const [presetShowVisualApiKey, setPresetShowVisualApiKey] = useState(false);
+  const [presetInheritVisualApiKey, setPresetInheritVisualApiKey] = useState(false);
+  const [presetClearVisualApiKey, setPresetClearVisualApiKey] = useState(false);
+  const [presetExistingVisualApiKeyMasked, setPresetExistingVisualApiKeyMasked] = useState('');
+  const [presetReasoningEffort, setPresetReasoningEffort] = useState<ReasoningEffort>('none');
+  const [presetVisualReasoningEffort, setPresetVisualReasoningEffort] = useState<ReasoningEffort>('none');
+  const [presetMaxTokens, setPresetMaxTokens] = useState<number>(131072);
+
+  function syncLlmFieldsFromSettings(res: SettingsResponse) {
+    setData(res);
+    setLlmPresets(res.llm_presets || []);
+    setActiveLlmPresetId(res.active_llm_preset_id || null);
+    setLlmBaseUrl(res.config.llm?.base_url || 'https://api.deepseek.com');
+    setLlmDefaultModel(res.config.llm?.default_model || '');
+    setLlmAuxiliaryModel(
+      res.config.llm?.auxiliary_model || res.config.llm?.role_models?.book_analyst || '',
+    );
+    setLlmVisualBaseUrl(res.config.llm?.visual_base_url || '');
+    setLlmVisualModel(res.config.llm?.role_models?.visual_coder || '');
+    const eff = (res.config.llm?.reasoning_effort as ReasoningEffort) || 'none';
+    setLlmReasoningEffort(eff);
+    setLlmVisualReasoningEffort(
+      (res.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) || eff,
+    );
+    setLlmMaxTokens(
+      typeof res.config.llm?.max_tokens === 'number' && res.config.llm.max_tokens >= 1024
+        ? res.config.llm.max_tokens
+        : 131072,
+    );
+    setLlmApiKeyInput('');
+    setLlmVisualApiKeyInput('');
+    setClearVisualKey(false);
+  }
+
   function applySettingsResponse(res: SettingsResponse) {
     setData(res);
+    setLlmPresets(res.llm_presets || []);
+    setActiveLlmPresetId(res.active_llm_preset_id || null);
     setThemeId(res.style_guide.style_id || 'STYLE-LECTURE-LIGHT-01');
     setSubtitleMode((res.config.video?.subtitle_mode as 'burn' | 'soft') || 'burn');
     setMaxSubChars(res.config.video?.max_subtitle_chars_per_line || 24);
@@ -421,6 +593,217 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
       delete copy[k];
       return copy;
     });
+  }
+
+  function applyVendorTemplateToModal(tpl: LlmVendorTemplate) {
+    setPresetName(tpl.name);
+    setPresetDesc(tpl.description);
+    setPresetBaseUrl(tpl.baseUrl);
+    setPresetDefaultModel(tpl.defaultModel);
+    setPresetAuxModel(tpl.auxiliaryModel);
+    setPresetVisualBaseUrl(tpl.visualBaseUrl);
+    setPresetVisualModel(tpl.visualModel);
+    setPresetReasoningEffort(tpl.reasoningEffort);
+    setPresetVisualReasoningEffort(tpl.visualReasoningEffort);
+    setPresetMaxTokens(tpl.maxTokens);
+    setPresetInheritApiKey(false);
+    setPresetInheritVisualApiKey(false);
+  }
+
+  function openCreatePresetModal(tpl?: LlmVendorTemplate) {
+    setEditingPresetId(null);
+    setPresetName(tpl ? tpl.name : '');
+    setPresetDesc(tpl ? tpl.description : '');
+    setPresetBaseUrl(tpl ? tpl.baseUrl : 'https://api.deepseek.com');
+    setPresetDefaultModel(tpl ? tpl.defaultModel : '');
+    setPresetAuxModel(tpl ? tpl.auxiliaryModel : '');
+    setPresetApiKeyInput('');
+    setPresetShowApiKey(false);
+    setPresetInheritApiKey(false);
+    setPresetClearApiKey(false);
+    setPresetExistingApiKeyMasked('');
+    setPresetVisualBaseUrl(tpl ? tpl.visualBaseUrl : '');
+    setPresetVisualModel(tpl ? tpl.visualModel : '');
+    setPresetVisualApiKeyInput('');
+    setPresetShowVisualApiKey(false);
+    setPresetInheritVisualApiKey(false);
+    setPresetClearVisualApiKey(false);
+    setPresetExistingVisualApiKeyMasked('');
+    setPresetReasoningEffort(tpl ? tpl.reasoningEffort : 'none');
+    setPresetVisualReasoningEffort(tpl ? tpl.visualReasoningEffort : 'none');
+    setPresetMaxTokens(tpl ? tpl.maxTokens : 131072);
+    setPresetModalOpen(true);
+  }
+
+  function openSaveCurrentAsPresetModal() {
+    const host = formatUrlHost(llmBaseUrl) || 'LLM';
+    const modelShort = llmDefaultModel.trim() || 'default';
+    setEditingPresetId(null);
+    setPresetName(`${host} · ${modelShort}`.slice(0, 60));
+    setPresetDesc('');
+    setPresetBaseUrl(llmBaseUrl.trim() || 'https://api.deepseek.com');
+    setPresetDefaultModel(llmDefaultModel.trim());
+    setPresetAuxModel(llmAuxiliaryModel.trim());
+    setPresetApiKeyInput(llmApiKeyInput.trim());
+    setPresetShowApiKey(false);
+    setPresetInheritApiKey(Boolean(data?.llm_secrets?.primary_key_configured && !llmApiKeyInput.trim()));
+    setPresetClearApiKey(false);
+    setPresetExistingApiKeyMasked('');
+    setPresetVisualBaseUrl(llmVisualBaseUrl.trim());
+    setPresetVisualModel(llmVisualModel.trim());
+    setPresetVisualApiKeyInput(clearVisualKey ? '' : llmVisualApiKeyInput.trim());
+    setPresetShowVisualApiKey(false);
+    setPresetInheritVisualApiKey(
+      Boolean(data?.llm_secrets?.visual_key_configured && !clearVisualKey && !llmVisualApiKeyInput.trim()),
+    );
+    setPresetClearVisualApiKey(false);
+    setPresetExistingVisualApiKeyMasked('');
+    setPresetReasoningEffort(llmReasoningEffort);
+    setPresetVisualReasoningEffort(llmVisualReasoningEffort);
+    setPresetMaxTokens(llmMaxTokens);
+    setPresetModalOpen(true);
+  }
+
+  function openEditPresetModal(preset: LLMPresetItem) {
+    setEditingPresetId(preset.id);
+    setPresetName(preset.name);
+    setPresetDesc(preset.description || '');
+    setPresetBaseUrl(preset.base_url);
+    setPresetDefaultModel(preset.default_model);
+    setPresetAuxModel(preset.auxiliary_model || '');
+    setPresetApiKeyInput('');
+    setPresetShowApiKey(false);
+    setPresetInheritApiKey(false);
+    setPresetClearApiKey(false);
+    setPresetExistingApiKeyMasked(preset.has_api_key ? preset.api_key_masked : '');
+    setPresetVisualBaseUrl(preset.visual_base_url || '');
+    setPresetVisualModel(preset.visual_model || '');
+    setPresetVisualApiKeyInput('');
+    setPresetShowVisualApiKey(false);
+    setPresetInheritVisualApiKey(false);
+    setPresetClearVisualApiKey(false);
+    setPresetExistingVisualApiKeyMasked(preset.has_visual_api_key ? preset.visual_api_key_masked : '');
+    setPresetReasoningEffort(preset.reasoning_effort || 'none');
+    setPresetVisualReasoningEffort(preset.visual_reasoning_effort || 'none');
+    setPresetMaxTokens(preset.max_tokens || 131072);
+    setPresetModalOpen(true);
+  }
+
+  async function handleSavePreset(applyImmediately: boolean) {
+    const trimmedName = presetName.trim();
+    const trimmedUrl = presetBaseUrl.trim();
+    const trimmedModel = presetDefaultModel.trim();
+    if (!trimmedName) {
+      toast('请填写预设名称', 'error');
+      return;
+    }
+    if (!trimmedUrl) {
+      toast('请填写主接口 API Base URL', 'error');
+      return;
+    }
+    if (!trimmedModel) {
+      toast('请填写纯文字写稿模型 ID', 'error');
+      return;
+    }
+    setPresetSaving(true);
+    try {
+      const payload = {
+        name: trimmedName,
+        description: presetDesc.trim(),
+        base_url: trimmedUrl,
+        default_model: trimmedModel,
+        auxiliary_model: presetAuxModel.trim(),
+        api_key: presetClearApiKey ? undefined : presetApiKeyInput.trim() || undefined,
+        inherit_current_api_key: !presetClearApiKey && !presetApiKeyInput.trim() && presetInheritApiKey,
+        clear_api_key: presetClearApiKey,
+        visual_base_url: presetVisualBaseUrl.trim(),
+        visual_model: presetVisualModel.trim(),
+        visual_api_key: presetClearVisualApiKey ? undefined : presetVisualApiKeyInput.trim() || undefined,
+        inherit_current_visual_api_key:
+          !presetClearVisualApiKey && !presetVisualApiKeyInput.trim() && presetInheritVisualApiKey,
+        clear_visual_api_key: presetClearVisualApiKey,
+        reasoning_effort: presetReasoningEffort,
+        visual_reasoning_effort: presetVisualReasoningEffort,
+        max_tokens: presetMaxTokens,
+        apply_immediately: applyImmediately,
+      };
+      const endpoint = editingPresetId
+        ? `/api/settings/llm-presets/${encodeURIComponent(editingPresetId)}`
+        : '/api/settings/llm-presets';
+      const res = await apiRequest<{ preset: LLMPresetItem; settings: SettingsResponse }>(endpoint, {
+        method: editingPresetId ? 'PUT' : 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (applyImmediately) {
+        syncLlmFieldsFromSettings(res.settings);
+        await onRefreshEnv(false);
+        toast(
+          res.preset.has_api_key
+            ? `已保存并一键应用预设「${res.preset.name}」，配置与密钥已热生效！`
+            : `已保存并应用预设「${res.preset.name}」（未保存独立主 Key，已沿用当前主 Key）`,
+          'success',
+        );
+      } else {
+        setData(res.settings);
+        setLlmPresets(res.settings.llm_presets || []);
+        setActiveLlmPresetId(res.settings.active_llm_preset_id || null);
+        toast(
+          editingPresetId ? `已更新预设「${res.preset.name}」` : `已新增预设「${res.preset.name}」，随时可一键应用`,
+          'success',
+        );
+      }
+      setPresetModalOpen(false);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPresetSaving(false);
+    }
+  }
+
+  async function handleApplyPreset(preset: LLMPresetItem) {
+    setApplyingPresetId(preset.id);
+    setConfirmDeletePresetId(null);
+    try {
+      const res = await apiRequest<{
+        applied_preset: LLMPresetItem;
+        used_preset_api_key: boolean;
+        used_preset_visual_api_key: boolean;
+        settings: SettingsResponse;
+      }>(`/api/settings/llm-presets/${encodeURIComponent(preset.id)}/apply`, {
+        method: 'POST',
+      });
+      syncLlmFieldsFromSettings(res.settings);
+      await onRefreshEnv(false);
+      toast(
+        res.used_preset_api_key
+          ? `已一键应用预设「${preset.name}」，接口/模型与密钥已立即全局生效！`
+          : `已一键应用预设「${preset.name}」（该预设未存独立主 Key，已沿用当前主 Key）`,
+        'success',
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setApplyingPresetId(null);
+    }
+  }
+
+  async function handleDeletePreset(preset: LLMPresetItem) {
+    setDeletingPresetId(preset.id);
+    try {
+      const res = await apiRequest<{ deleted_id: string; settings: SettingsResponse }>(
+        `/api/settings/llm-presets/${encodeURIComponent(preset.id)}`,
+        { method: 'DELETE' },
+      );
+      setData(res.settings);
+      setLlmPresets(res.settings.llm_presets || []);
+      setActiveLlmPresetId(res.settings.active_llm_preset_id || null);
+      setConfirmDeletePresetId(null);
+      toast(`已删除预设「${preset.name}」`, 'info');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setDeletingPresetId(null);
+    }
   }
 
   const isOnlineTts = ttsProvider !== 'local';
@@ -1256,6 +1639,213 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                 )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {/* Block 0: Saved LLM Presets for One-Click Switching */}
+                  <div
+                    className="para-card"
+                    style={{
+                      marginBottom: 0,
+                      background: '#F8FAFC',
+                      borderColor: '#DBEAFE',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 13 }}>
+                          <Layers size={14} color="#2563EB" />
+                          <span>LLM 预设配置（一键切换生效）</span>
+                          {llmPresets.length > 0 && <Badge tone="blue">{llmPresets.length} 套</Badge>}
+                        </div>
+                        <div className="card-sub" style={{ marginTop: 2 }}>
+                          可保存多套接口、模型分工、思考强度与独立 API Key（仅存本地忽略文件），一键切换并立即热重载
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<BookmarkPlus size={13} />}
+                          onClick={openSaveCurrentAsPresetModal}
+                        >
+                          存当前为预设
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Plus size={13} />}
+                          onClick={() => openCreatePresetModal()}
+                        >
+                          新增预设
+                        </Button>
+                      </div>
+                    </div>
+
+                    {llmPresets.length === 0 ? (
+                      <div
+                        style={{
+                          border: '1px dashed #CBD5E1',
+                          borderRadius: 10,
+                          padding: '12px 14px',
+                          background: '#FFFFFF',
+                        }}
+                      >
+                        <div className="card-sub" style={{ marginBottom: 8 }}>
+                          还没有保存任何预设配置。点击上方「存当前为预设」保留当前可用配置，或基于常用厂商模板快速新建一套预设：
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {LLM_VENDOR_TEMPLATES.map((tpl) => (
+                            <Button
+                              key={tpl.label}
+                              size="sm"
+                              variant="ghost"
+                              icon={<Plus size={12} />}
+                              onClick={() => openCreatePresetModal(tpl)}
+                            >
+                              {tpl.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {llmPresets.map((preset) => {
+                          const isActive = activeLlmPresetId === preset.id;
+                          const isConfirmingDelete = confirmDeletePresetId === preset.id;
+                          const primaryHost = formatUrlHost(preset.base_url);
+                          const visualHost = formatUrlHost(preset.visual_base_url);
+                          return (
+                            <div
+                              key={preset.id}
+                              style={{
+                                borderRadius: 10,
+                                border: `1px solid ${isActive ? '#60A5FA' : '#E2E8F0'}`,
+                                background: isActive ? '#EFF6FF' : '#FFFFFF',
+                                padding: '10px 12px',
+                                transition: 'border-color 0.14s, background 0.14s',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                                  <strong style={{ fontSize: 13 }}>{preset.name}</strong>
+                                  {isActive && (
+                                    <Badge tone="blue">
+                                      <Check size={11} /> 当前生效
+                                    </Badge>
+                                  )}
+                                  {preset.has_api_key ? (
+                                    <Badge tone="green">
+                                      <KeyRound size={10} /> {preset.api_key_masked}
+                                    </Badge>
+                                  ) : (
+                                    <Badge tone="amber">未存主 Key</Badge>
+                                  )}
+                                  {preset.has_visual_api_key && (
+                                    <Badge tone="green">视觉独立 Key</Badge>
+                                  )}
+                                </div>
+
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                                  {isConfirmingDelete ? (
+                                    <>
+                                      <Button
+                                        size="sm"
+                                        variant="danger"
+                                        loading={deletingPresetId === preset.id}
+                                        onClick={() => void handleDeletePreset(preset)}
+                                      >
+                                        确认删除
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        onClick={() => setConfirmDeletePresetId(null)}
+                                      >
+                                        取消
+                                      </Button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Button
+                                        size="sm"
+                                        variant={isActive ? 'secondary' : 'primary'}
+                                        loading={applyingPresetId === preset.id}
+                                        icon={<Zap size={12} />}
+                                        onClick={() => void handleApplyPreset(preset)}
+                                      >
+                                        {isActive ? '重新应用' : '一键应用'}
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        title="编辑预设"
+                                        onClick={() => openEditPresetModal(preset)}
+                                      >
+                                        <Pencil size={13} />
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        title="删除预设"
+                                        onClick={() => setConfirmDeletePresetId(preset.id)}
+                                      >
+                                        <Trash2 size={13} />
+                                      </Button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: 11.5,
+                                  color: '#475569',
+                                  marginTop: 5,
+                                  lineHeight: 1.5,
+                                  wordBreak: 'break-all',
+                                }}
+                              >
+                                写稿: <strong>{preset.default_model}</strong>
+                                {preset.auxiliary_model ? (
+                                  <>
+                                    {' · '}辅助: <strong>{preset.auxiliary_model}</strong>
+                                  </>
+                                ) : null}
+                                {' · '}视觉: <strong>{preset.visual_model || preset.default_model}</strong>
+                                {' · '}思考: {preset.reasoning_effort}/{preset.visual_reasoning_effort}
+                                {' · '}上限: {Math.round(preset.max_tokens / 1024)}K
+                                {primaryHost ? ` · ${primaryHost}` : ''}
+                                {visualHost && visualHost !== primaryHost ? ` (视觉→${visualHost})` : ''}
+                              </div>
+
+                              {preset.description && (
+                                <div className="card-sub" style={{ marginTop: 3 }}>
+                                  {preset.description}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Model 1 & 2: Pure Text Writing Model vs Other Auxiliary Models */}
                   <div className="para-card" style={{ marginBottom: 0 }}>
                     <div
@@ -1586,6 +2176,331 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           </div>
         )}
       </main>
+      <Modal
+        open={presetModalOpen}
+        onClose={() => {
+          if (!presetSaving) setPresetModalOpen(false);
+        }}
+        maxWidth={740}
+        title={editingPresetId ? '编辑 LLM 预设配置' : '新增 LLM 预设配置'}
+        subtitle="预设保存在本地 configs/llm_presets.local.json（已加入 .gitignore，不会提交至代码库）"
+        footer={
+          <>
+            <Button variant="ghost" disabled={presetSaving} onClick={() => setPresetModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              loading={presetSaving}
+              icon={<Save size={14} />}
+              onClick={() => void handleSavePreset(false)}
+            >
+              {editingPresetId ? '保存修改' : '仅保存预设'}
+            </Button>
+            <Button
+              variant="primary"
+              loading={presetSaving}
+              icon={<Zap size={14} />}
+              onClick={() => void handleSavePreset(true)}
+            >
+              保存并一键应用
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {/* Vendor quick-fill strip */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            <span className="card-sub">常用厂商快填：</span>
+            {LLM_VENDOR_TEMPLATES.map((tpl) => (
+              <Button
+                key={tpl.label}
+                size="sm"
+                variant="ghost"
+                onClick={() => applyVendorTemplateToModal(tpl)}
+              >
+                {tpl.label}
+              </Button>
+            ))}
+          </div>
+
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div>
+              <label className="field-label">预设名称 *</label>
+              <input
+                className="input"
+                placeholder="例如：DeepSeek 主力 / OpenRouter Claude / 百炼 Qwen"
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="field-label">备注说明（可选）</label>
+              <input
+                className="input"
+                placeholder="例如：夜间批量跑课 / 精修高画质"
+                value={presetDesc}
+                onChange={(e) => setPresetDesc(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {/* Primary endpoint block */}
+          <div className="para-card" style={{ marginBottom: 0 }}>
+            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10 }}>
+              1. 主接口（纯文字写稿 & 辅助任务模型）
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div>
+                <label className="field-label">主接口 API Base URL *</label>
+                <input
+                  className="input mono"
+                  placeholder="https://api.deepseek.com"
+                  value={presetBaseUrl}
+                  onChange={(e) => setPresetBaseUrl(e.target.value)}
+                />
+              </div>
+              <div className="grid-2" style={{ gap: 10 }}>
+                <div>
+                  <label className="field-label">纯文字写稿模型 ID *</label>
+                  <input
+                    className="input mono"
+                    placeholder="deepseek-v4-pro"
+                    value={presetDefaultModel}
+                    onChange={(e) => setPresetDefaultModel(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">其他辅助任务模型 ID（可选）</label>
+                  <input
+                    className="input mono"
+                    placeholder="留空则回退同写稿模型"
+                    value={presetAuxModel}
+                    onChange={(e) => setPresetAuxModel(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <label className="field-label">主接口 API Key（一键切换时自动同步至 .env）</label>
+                  {presetExistingApiKeyMasked && !presetClearApiKey && (
+                    <button
+                      type="button"
+                      style={{
+                        border: 'none',
+                        background: 'none',
+                        color: '#DC2626',
+                        fontSize: 11,
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                      onClick={() => {
+                        setPresetClearApiKey(true);
+                        setPresetApiKeyInput('');
+                        setPresetInheritApiKey(false);
+                      }}
+                    >
+                      清除已存主 Key
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type={presetShowApiKey ? 'text' : 'password'}
+                    className="input mono"
+                    autoComplete="off"
+                    disabled={presetClearApiKey}
+                    placeholder={
+                      presetClearApiKey
+                        ? '已标记清除，保存后移除此预设的独立主 Key'
+                        : presetExistingApiKeyMasked
+                          ? `已保存 ${presetExistingApiKeyMasked}（留空保持不变，填写则覆盖）`
+                          : presetInheritApiKey && data?.llm_secrets?.primary_key_configured
+                            ? `将自动继承当前生效主 Key (${data.llm_secrets.primary_key_masked})，填写新值则覆盖`
+                            : '输入该预设对应的 sk-... API Key（可留空，应用时沿用当前主 Key）'
+                    }
+                    value={presetApiKeyInput}
+                    onChange={(e) => {
+                      setPresetApiKeyInput(e.target.value);
+                      if (e.target.value.trim()) {
+                        setPresetInheritApiKey(false);
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title={presetShowApiKey ? '隐藏密钥' : '显示密钥'}
+                    onClick={() => setPresetShowApiKey((v) => !v)}
+                  >
+                    {presetShowApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </Button>
+                </div>
+                {!editingPresetId && data?.llm_secrets?.primary_key_configured && !presetApiKeyInput.trim() && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={presetInheritApiKey}
+                      onChange={(e) => setPresetInheritApiKey(e.target.checked)}
+                    />
+                    <span>
+                      自动捕获当前正在使用的主 Key（<span className="mono">{data.llm_secrets.primary_key_masked}</span>）存入此预设
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Visual endpoint block */}
+          <div className="para-card" style={{ marginBottom: 0 }}>
+            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10 }}>
+              2. 视觉代码模型（Stage 4 visual_coder，可选独立接口与 Key）
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="grid-2" style={{ gap: 10 }}>
+                <div>
+                  <label className="field-label">视觉独立 Base URL（留空复用主接口）</label>
+                  <input
+                    className="input mono"
+                    placeholder="留空则复用上方主接口"
+                    value={presetVisualBaseUrl}
+                    onChange={(e) => setPresetVisualBaseUrl(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">视觉代码模型 ID（留空同写稿模型）</label>
+                  <input
+                    className="input mono"
+                    placeholder="deepseek-flash / claude-sonnet-4 等"
+                    value={presetVisualModel}
+                    onChange={(e) => setPresetVisualModel(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <label className="field-label">视觉独立 API Key（留空则复用主接口 Key）</label>
+                  {presetExistingVisualApiKeyMasked && !presetClearVisualApiKey && (
+                    <button
+                      type="button"
+                      style={{
+                        border: 'none',
+                        background: 'none',
+                        color: '#DC2626',
+                        fontSize: 11,
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                      onClick={() => {
+                        setPresetClearVisualApiKey(true);
+                        setPresetVisualApiKeyInput('');
+                        setPresetInheritVisualApiKey(false);
+                      }}
+                    >
+                      清除已存视觉独立 Key
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type={presetShowVisualApiKey ? 'text' : 'password'}
+                    className="input mono"
+                    autoComplete="off"
+                    disabled={presetClearVisualApiKey}
+                    placeholder={
+                      presetClearVisualApiKey
+                        ? '已标记清除，应用此预设时将复用主 Key'
+                        : presetExistingVisualApiKeyMasked
+                          ? `已保存 ${presetExistingVisualApiKeyMasked}（留空保持不变）`
+                          : presetInheritVisualApiKey && data?.llm_secrets?.visual_key_configured
+                            ? `将自动继承当前视觉独立 Key (${data.llm_secrets.visual_key_masked})`
+                            : '留空则自动复用主接口 Key'
+                    }
+                    value={presetVisualApiKeyInput}
+                    onChange={(e) => {
+                      setPresetVisualApiKeyInput(e.target.value);
+                      if (e.target.value.trim()) {
+                        setPresetInheritVisualApiKey(false);
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title={presetShowVisualApiKey ? '隐藏密钥' : '显示密钥'}
+                    onClick={() => setPresetShowVisualApiKey((v) => !v)}
+                  >
+                    {presetShowVisualApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </Button>
+                </div>
+                {!editingPresetId && data?.llm_secrets?.visual_key_configured && !presetVisualApiKeyInput.trim() && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={presetInheritVisualApiKey}
+                      onChange={(e) => setPresetInheritVisualApiKey(e.target.checked)}
+                    />
+                    <span>
+                      自动捕获当前生效的视觉独立 Key（<span className="mono">{data.llm_secrets.visual_key_masked}</span>）存入此预设
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Reasoning & max tokens */}
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div>
+              <label className="field-label">写稿/审计思考强度</label>
+              <select
+                className="input mono"
+                value={presetReasoningEffort}
+                onChange={(e) => setPresetReasoningEffort(e.target.value as ReasoningEffort)}
+              >
+                <option value="none">none（关闭思考，极省 Token）</option>
+                <option value="low">low（轻量思考）</option>
+                <option value="medium">medium（均衡）</option>
+                <option value="high">high（深度思考）</option>
+                <option value="auto">auto（跟随厂商默认）</option>
+              </select>
+            </div>
+            <div>
+              <label className="field-label">视觉代码思考强度</label>
+              <select
+                className="input mono"
+                value={presetVisualReasoningEffort}
+                onChange={(e) => setPresetVisualReasoningEffort(e.target.value as ReasoningEffort)}
+              >
+                <option value="none">none（关闭思考，极速省费）</option>
+                <option value="low">low（轻量思考）</option>
+                <option value="medium">medium（均衡）</option>
+                <option value="high">high（深度思考）</option>
+                <option value="auto">auto（跟随厂商默认）</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="field-label">单次输出上限（max_tokens）</label>
+            <select
+              className="input mono"
+              value={String(presetMaxTokens)}
+              onChange={(e) => setPresetMaxTokens(Number(e.target.value) || 131072)}
+            >
+              {![131072, 65536, 32768, 16384, 8192].includes(presetMaxTokens) && (
+                <option value={String(presetMaxTokens)}>{presetMaxTokens}（自定义）</option>
+              )}
+              <option value="131072">131072（128K · 默认防截断）</option>
+              <option value="65536">65536（64K）</option>
+              <option value="32768">32768（32K）</option>
+              <option value="16384">16384（16K）</option>
+              <option value="8192">8192（8K）</option>
+            </select>
+          </div>
+        </div>
+      </Modal>
     </>
   );
 }

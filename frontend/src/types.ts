@@ -712,6 +712,26 @@ export interface LlmSecretsStatus {
   visual_uses_primary_key: boolean;
 }
 
+export interface LLMPresetItem {
+  id: string;
+  name: string;
+  description?: string;
+  base_url: string;
+  default_model: string;
+  auxiliary_model?: string | null;
+  visual_base_url?: string | null;
+  visual_model?: string | null;
+  reasoning_effort: ReasoningEffort;
+  visual_reasoning_effort: ReasoningEffort;
+  max_tokens: number;
+  has_api_key: boolean;
+  api_key_masked: string;
+  has_visual_api_key: boolean;
+  visual_api_key_masked: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface AudioSecretsStatus {
   tts_key_configured: boolean;
   tts_key_masked: string;
@@ -769,6 +789,8 @@ export interface SettingsResponse {
       max_tokens?: number;
     };
   };
+  llm_presets?: LLMPresetItem[];
+  active_llm_preset_id?: string | null;
   llm_secrets?: LlmSecretsStatus;
   audio_secrets?: AudioSecretsStatus;
   style_guide: { style_id?: string; style_name?: string; palette?: Record<string, string> };

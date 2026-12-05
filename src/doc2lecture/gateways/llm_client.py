@@ -1042,6 +1042,11 @@ class OpenAICompatClient:
                     if lower_cap is not None:
                         self._max_tokens_cap_map[mt_key] = lower_cap
                         continue
+                # Never misclassify unsupported image/multimodal errors as reasoning_effort failures.
+                if exc.status_code in (400, 422) and any(
+                    tok in err_low for tok in ("image_url", "vision", "multimodal", "unknown variant", "image")
+                ):
+                    raise
                 if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
                     self._reasoning_param_supported[r_key] = False
                     continue

@@ -465,3 +465,230 @@ def test_web_settings_global_propagation_online_audio_and_no_shadowing(tmp_path:
     same_host_llm = LLMConfig(base_url="https://api.minimax.cn/v1", api_key="sk-mm-shared")
     same_host_tts = TTSConfig(provider="minimax", base_url="https://api.minimax.cn/v1")
     assert same_host_tts.resolve_api_key(same_host_llm) == "sk-mm-shared"
+
+
+def test_llm_presets_crud_one_click_apply_and_secret_isolation(tmp_path: Path, monkeypatch) -> None:
+    import doc2lecture.config as cfg_mod
+    import doc2lecture.server.app as server_app_mod
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "configs").mkdir(parents=True, exist_ok=True)
+    proj_root = fake_repo / "projects"
+    existing_proj = proj_root / "course_a"
+    existing_proj.mkdir(parents=True, exist_ok=True)
+
+    initial_yaml = {
+        "llm": {
+            "base_url": "https://api.deepseek.com",
+            "api_key_env": "D2L_LLM_API_KEY",
+            "default_model": "deepseek-v4-pro",
+            "auxiliary_model": "deepseek-flash",
+            "visual_base_url": None,
+            "role_models": {"visual_coder": "deepseek-flash", "visual_qa": None},
+            "reasoning_effort": "none",
+            "role_reasoning_effort": {"visual_coder": "none"},
+            "max_tokens": 131072,
+        },
+        "pipeline": {"storyboard_mode": "pro"},
+        "tts": {"provider": "local", "voice_id": "teacher_01"},
+        "video": {"profile": "1080p30"},
+    }
+    (fake_repo / "configs" / "default_config.yaml").write_text(
+        yaml.safe_dump(initial_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (existing_proj / "config.yaml").write_text(
+        yaml.safe_dump(initial_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (fake_repo / ".env").write_text(
+        'D2L_LLM_BASE_URL="https://api.deepseek.com"\n'
+        'D2L_LLM_MODEL="deepseek-v4-pro"\n'
+        'D2L_LLM_AUXILIARY_MODEL="deepseek-flash"\n'
+        'D2L_LLM_MODEL_VISUAL_CODER="deepseek-flash"\n'
+        'D2L_LLM_API_KEY="sk-deepseek-main-1111"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cfg_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(server_app_mod, "get_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(cfg_mod, "_DOTENV_MANAGED_VALUES", {})
+    monkeypatch.setenv("D2L_DISABLE_AUTO_RESUME", "1")
+    for k in (
+        "D2L_LLM_BASE_URL",
+        "D2L_LLM_MODEL",
+        "D2L_LLM_AUXILIARY_MODEL",
+        "D2L_LLM_API_KEY",
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
+        "D2L_LLM_MODEL_VISUAL_CODER",
+        "D2L_LLM_REASONING_EFFORT",
+        "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+        "D2L_LLM_MAX_TOKENS",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    app = create_web_app(projects_root=proj_root)
+    client = TestClient(app)
+
+    # 1. Save current active DeepSeek config as Preset A (inheriting active .env key without round-tripping secret)
+    res_a = client.post(
+        "/api/settings/llm-presets",
+        json={
+            "name": "DeepSeek 主力",
+            "description": "日常批量生产",
+            "base_url": "https://api.deepseek.com",
+            "default_model": "deepseek-v4-pro",
+            "auxiliary_model": "deepseek-flash",
+            "inherit_current_api_key": True,
+            "visual_base_url": "",
+            "visual_model": "deepseek-flash",
+            "reasoning_effort": "none",
+            "visual_reasoning_effort": "none",
+            "max_tokens": 131072,
+        },
+    )
+    assert res_a.status_code == 200, res_a.text
+    preset_a = res_a.json()["preset"]
+    assert preset_a["has_api_key"] is True
+    assert preset_a["api_key_masked"] == "sk-d****1111"
+    assert "api_key" not in preset_a
+    assert "sk-deepseek-main-1111" not in res_a.text
+    assert res_a.json()["settings"]["active_llm_preset_id"] == preset_a["id"]
+
+    # 2. Create Preset B with distinct provider + separate visual endpoint & key, WITHOUT applying yet
+    res_b = client.post(
+        "/api/settings/llm-presets",
+        json={
+            "name": "百炼写稿 + 中转视觉",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "default_model": "qwen3-max",
+            "auxiliary_model": "qwen-plus",
+            "api_key": "sk-dashscope-primary-2222",
+            "visual_base_url": "https://openrouter.ai/api/v1",
+            "visual_model": "anthropic/claude-sonnet-4",
+            "visual_api_key": "sk-openrouter-visual-3333",
+            "reasoning_effort": "low",
+            "visual_reasoning_effort": "medium",
+            "max_tokens": 65536,
+            "apply_immediately": False,
+        },
+    )
+    assert res_b.status_code == 200, res_b.text
+    preset_b = res_b.json()["preset"]
+    assert preset_b["has_api_key"] is True
+    assert preset_b["has_visual_api_key"] is True
+    assert "sk-dashscope-primary-2222" not in res_b.text
+    assert "sk-openrouter-visual-3333" not in res_b.text
+    # Active config still remains Preset A
+    assert res_b.json()["settings"]["active_llm_preset_id"] == preset_a["id"]
+
+    # 3. One-click apply Preset B -> propagates to .env, default_config.yaml, existing project config.yaml & config generation!
+    gen_before = cfg_mod.get_config_generation()
+    apply_b = client.post(f"/api/settings/llm-presets/{preset_b['id']}/apply")
+    assert apply_b.status_code == 200, apply_b.text
+    assert cfg_mod.get_config_generation() > gen_before
+    apply_b_json = apply_b.json()
+    assert apply_b_json["used_preset_api_key"] is True
+    assert apply_b_json["used_preset_visual_api_key"] is True
+    assert apply_b_json["settings"]["active_llm_preset_id"] == preset_b["id"]
+    assert "sk-dashscope-primary-2222" not in apply_b.text
+    assert "sk-openrouter-visual-3333" not in apply_b.text
+
+    live_cfg_b = cfg_mod.load_app_config(project_dir=existing_proj)
+    assert live_cfg_b.llm.resolve_base_url() == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert live_cfg_b.llm.default_model == "qwen3-max"
+    assert live_cfg_b.llm.resolve_auxiliary_model() == "qwen-plus"
+    assert live_cfg_b.llm.resolve_api_key() == "sk-dashscope-primary-2222"
+    assert live_cfg_b.llm.resolve_visual_own_base_url() == "https://openrouter.ai/api/v1"
+    assert live_cfg_b.llm.model_for_role("visual_coder") == "anthropic/claude-sonnet-4"
+    assert live_cfg_b.llm.resolve_visual_own_api_key() == "sk-openrouter-visual-3333"
+    assert live_cfg_b.llm.reasoning_effort == "low"
+    assert live_cfg_b.llm.reasoning_effort_for_role("visual_coder") == "medium"
+    assert live_cfg_b.llm.max_tokens == 65536
+    # Never leak raw secrets into tracked YAML files
+    assert "sk-dashscope-primary-2222" not in (fake_repo / "configs" / "default_config.yaml").read_text(encoding="utf-8")
+    assert "sk-openrouter-visual-3333" not in (existing_proj / "config.yaml").read_text(encoding="utf-8")
+
+    # 4. One-click switch back to Preset A -> restores DeepSeek key & clears stale D2L_VISUAL_LLM_API_KEY!
+    apply_a = client.post(f"/api/settings/llm-presets/{preset_a['id']}/apply")
+    assert apply_a.status_code == 200, apply_a.text
+    assert apply_a.json()["settings"]["active_llm_preset_id"] == preset_a["id"]
+    live_cfg_a = cfg_mod.load_app_config(project_dir=existing_proj)
+    assert live_cfg_a.llm.resolve_base_url() == "https://api.deepseek.com"
+    assert live_cfg_a.llm.default_model == "deepseek-v4-pro"
+    assert live_cfg_a.llm.resolve_api_key() == "sk-deepseek-main-1111"
+    assert live_cfg_a.llm.resolve_visual_own_base_url() is None
+    assert live_cfg_a.llm.resolve_visual_own_api_key() == ""
+    assert live_cfg_a.llm.reasoning_effort == "none"
+    assert live_cfg_a.llm.reasoning_effort_for_role("visual_coder") == "none"
+    assert live_cfg_a.llm.max_tokens == 131072
+
+    # 5. Update Preset B name without passing keys -> preserves stored keys
+    upd_b = client.put(
+        f"/api/settings/llm-presets/{preset_b['id']}",
+        json={
+            "name": "百炼写稿 + Claude 视觉（改名）",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "default_model": "qwen3-max",
+            "auxiliary_model": "qwen-plus",
+            "visual_base_url": "https://openrouter.ai/api/v1",
+            "visual_model": "anthropic/claude-sonnet-4",
+            "reasoning_effort": "low",
+            "visual_reasoning_effort": "medium",
+            "max_tokens": 65536,
+        },
+    )
+    assert upd_b.status_code == 200, upd_b.text
+    assert upd_b.json()["preset"]["name"] == "百炼写稿 + Claude 视觉（改名）"
+    assert upd_b.json()["preset"]["has_api_key"] is True
+    assert upd_b.json()["preset"]["has_visual_api_key"] is True
+
+    # 6. Delete Preset B
+    del_b = client.delete(f"/api/settings/llm-presets/{preset_b['id']}")
+    assert del_b.status_code == 200, del_b.text
+    assert len(del_b.json()["settings"]["llm_presets"]) == 1
+    assert del_b.json()["settings"]["llm_presets"][0]["id"] == preset_a["id"]
+
+
+@pytest.mark.asyncio
+async def test_non_vision_400_does_not_disable_reasoning_param(tmp_path: Path) -> None:
+    from openai import BadRequestError
+    from pydantic import BaseModel
+
+    from doc2lecture.gateways.llm_client import OpenAICompatClient
+
+    class _DummyAudit(BaseModel):
+        is_passed: bool = True
+
+    img = tmp_path / "frame.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    cfg = LLMConfig(
+        base_url="https://api.deepseek.com",
+        api_key="sk-test",
+        default_model="deepseek-flash",
+        reasoning_effort="none",
+    )
+    client = OpenAICompatClient(cfg)
+    calls = {"n": 0}
+
+    async def _fake_exec(self, *, role, model, cfg, kwargs):
+        calls["n"] += 1
+        req = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+        resp = httpx.Response(400, request=req, json={"error": {"message": "unknown variant `image_url`, expected `text`"}})
+        raise BadRequestError("unknown variant `image_url`", response=resp, body=None)
+
+    client._execute_completion = _fake_exec.__get__(client, OpenAICompatClient)
+
+    with pytest.raises(BadRequestError):
+        await client.complete_vision_structured(
+            role="visual_qa",
+            system_prompt="audit",
+            user_prompt="check frame",
+            image_paths=[img],
+            response_model=_DummyAudit,
+        )
+
+    assert calls["n"] == 1
+    r_key = "https://api.deepseek.com|deepseek-flash"
+    assert client._reasoning_param_supported.get(r_key, True) is True
