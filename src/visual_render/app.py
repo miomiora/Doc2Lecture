@@ -683,6 +683,62 @@ _LAYOUT_AUDIT_JS = """
 """
 
 
+_MOTION_PROGRESSION_JS = """
+() => {
+  const root = document.querySelector('.d2l-main, main') || document.body;
+  const ignoreSel = '.d2l-bar, #bar, .d2l-header, header, .d2l-dots, .d2l-footer, footer, script, style, defs';
+  const els = Array.from(root.querySelectorAll('*'));
+  let visibleContentCount = 0;
+  const sigParts = [];
+
+  for (const el of els) {
+    if (el.closest && el.closest(ignoreSel)) continue;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'svg' || tag === 'g' || tag === 'defs' || tag === 'marker') continue;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    const op = parseFloat(st.opacity);
+    const effOp = Number.isFinite(op) ? op : 1;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+
+    // Count visible non-header content items (cards, text blocks, SVG shapes)
+    const hasText = Boolean((el.textContent || '').trim());
+    if (effOp >= 0.35 && r.top >= 155 && r.bottom <= 960 && (hasText || tag === 'rect' || tag === 'circle' || tag === 'path')) {
+      visibleContentCount += 1;
+    }
+
+    // Track meaningful animated properties (exclude continuously spinning stroke-dashoffset / background dots)
+    const isTracked =
+      Boolean(el.id) ||
+      (el.classList && (el.classList.contains('d2l-card') || el.classList.contains('d2l-active') || el.classList.contains('active') || el.classList.contains('d2l-banner'))) ||
+      tag === 'path' || tag === 'rect' || tag === 'circle';
+    if (!isTracked) continue;
+
+    const cls = el.classList ? Array.from(el.classList).sort().join('.') : '';
+    const part = [
+      tag,
+      el.id || '',
+      cls,
+      Math.round(effOp * 10),
+      Math.round(r.width / 8),
+      Math.round(r.height / 8),
+      st.backgroundColor || '',
+      st.borderColor || '',
+      (el.textContent || '').trim().slice(0, 18),
+    ].join('|');
+    sigParts.push(part);
+    if (sigParts.length >= 80) break;
+  }
+
+  return {
+    visibleContentCount,
+    signature: sigParts.join(';'),
+  };
+}
+"""
+
+
 async def _attach_offline_guard(page: Any) -> list[str]:
     blocked_urls: list[str] = []
 
@@ -853,6 +909,20 @@ async def render_html_to_frames(
 
         if check_layout:
             dur_sec = duration_ms / 1000.0
+            # First-frame non-blank guard: after the 0.35s opening transition, main content must be visible
+            early_probe = round(min(0.45, max(0.05, dur_sec * 0.12)), 3)
+            await page.evaluate(
+                "async (t) => { await window.renderAt(t); await new Promise(r => requestAnimationFrame(() => r())); }",
+                early_probe,
+            )
+            early_snap = await page.evaluate(_MOTION_PROGRESSION_JS)
+            if isinstance(early_snap, dict) and early_snap.get("visibleContentCount", 0) == 0:
+                raise ValueError(
+                    f"Opening frame check failed at t={early_probe}s: main content area is completely blank/invisible. "
+                    "Reveal the primary framework immediately at t=0.0s (within <=0.35s) instead of leaving an empty shell."
+                )
+
+            probe_sigs: dict[float, str] = {}
             for frac in (0.15, 0.35, 0.55, 0.75, 0.92):
                 t_probe = round(dur_sec * frac, 3)
                 await page.evaluate(
@@ -862,6 +932,20 @@ async def render_html_to_frames(
                 collision_err = await page.evaluate(_LAYOUT_AUDIT_JS, {"width": width, "height": height})
                 if collision_err:
                     raise ValueError(f"Layout collision check failed at t={t_probe}s: {collision_err}")
+                if duration_ms >= 12000 and frac in (0.15, 0.55, 0.92):
+                    snap = await page.evaluate(_MOTION_PROGRESSION_JS)
+                    if isinstance(snap, dict) and snap.get("signature"):
+                        probe_sigs[frac] = str(snap["signature"])
+
+            if (
+                duration_ms >= 12000
+                and len(probe_sigs) == 3
+                and probe_sigs[0.15] == probe_sigs[0.55] == probe_sigs[0.92]
+            ):
+                raise ValueError(
+                    f"Animation progression check failed: main content remained completely static from t={dur_sec * 0.15:.1f}s to t={dur_sec * 0.92:.1f}s "
+                    f"in a {dur_sec:.1f}s scene. Drive staged card reveals and `.d2l-active` focus switches across the speech timing_cues."
+                )
 
         for idx in range(total_frames):
             t_sec = idx / float(fps)

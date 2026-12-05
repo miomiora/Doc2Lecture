@@ -591,6 +591,113 @@ def test_split_long_paragraph_aligns_boundaries_to_real_sentence_pauses() -> Non
     assert slots[1].speech_beats[0].start_s <= 1.0
 
 
+def test_deterministic_card_lexical_sync_and_position_guard() -> None:
+    from doc2lecture.compilers.visual_templates import (
+        _extract_beat_starts,
+        is_deterministic_card_eligible,
+    )
+    from doc2lecture.schemas.stage3 import AssetSpec
+
+    mid_summary = AssetSpec(
+        asset_id="ASSET-012",
+        scene_ids=["SCENE-012"],
+        asset_type="html_anim",
+        visual_type="summary_card",
+        title="中段小结",
+        description="中段要点回顾",
+        duration_ms=15000,
+    )
+    # Without scene context (legacy 1-arg call) -> True; with mid-lesson scene context -> False
+    assert is_deterministic_card_eligible(mid_summary) is True
+    assert is_deterministic_card_eligible(mid_summary, scene_index=11, total_scenes=20) is False
+    assert is_deterministic_card_eligible(mid_summary, scene_index=19, total_scenes=20) is True
+
+    # Lexical beat matching syncs each card to the cue where its topic is actually spoken
+    cues = (
+        "- 语音 [0.00s ~ 4.00s]（建议视觉提前触发 t=0.00s）：「我们先看 RAG 检索流程」\n"
+        "- 语音 [4.50s ~ 10.00s]（建议视觉提前触发 t=4.35s）：「接着看上下文组装细节」\n"
+        "- 语音 [11.00s ~ 18.00s]（建议视觉提前触发 t=10.85s）：「最后看工具权限校验」\n"
+    )
+    starts = _extract_beat_starts(cues, 3, 20.0, items=["RAG 检索", "上下文组装", "工具权限"])
+    assert starts == [0.0, 4.35, 10.85]
+
+
+def test_validate_animation_timing_sync_catches_bad_duration_and_frozen_triggers() -> None:
+    from doc2lecture.engine.gates import validate_animation_timing_sync
+
+    cues = (
+        "- 语音 [0.00s ~ 5.00s]（建议视觉提前触发 t=0.00s）：「第一段」\n"
+        "- 语音 [15.00s ~ 24.00s]（建议视觉提前触发 t=14.85s）：「后半段核心内容」\n"
+    )
+    good_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div>"
+        "<script>(function(){var D=25.0;window.renderAt=function(t){D2L.reveal(a,t,0.0);D2L.reveal(b,t,14.85);};})();</script>"
+        "</body></html>"
+    )
+    assert validate_animation_timing_sync(good_html, lang="html", duration_s=25.0, timing_cues=cues) == []
+
+    bad_early_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div>"
+        "<script>(function(){var D=25.0;window.renderAt=function(t){D2L.reveal(a,t,0.2);D2L.reveal(b,t,1.2);};})();</script>"
+        "</body></html>"
+    )
+    early_errs = validate_animation_timing_sync(bad_early_html, lang="html", duration_s=25.0, timing_cues=cues)
+    assert any("finish too early" in e for e in early_errs)
+
+    bad_d_and_overflow_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div>"
+        "<script>(function(){var D=10.0;window.renderAt=function(t){D2L.reveal(a,t,0.2);D2L.reveal(b,t,42.0);};})();</script>"
+        "</body></html>"
+    )
+    ov_errs = validate_animation_timing_sync(bad_d_and_overflow_html, lang="html", duration_s=25.0, timing_cues=cues)
+    assert any("declared total duration" in e for e in ov_errs)
+    assert any("exceed scene duration" in e for e in ov_errs)
+
+
+def test_stage4_spec_hash_and_legacy_duration_cache_invalidation(tmp_path: Path) -> None:
+    from doc2lecture.schemas.stage3 import AssetSpec
+    from doc2lecture.stages.stage4_production import (
+        _compact_json,
+        _compute_asset_spec_hash,
+        _is_asset_cached_on_disk,
+        _write_asset_spec_hash,
+    )
+
+    assets_dir = tmp_path / "assets"
+    frames_dir = assets_dir / "ASSET-001_frames"
+    frames_dir.mkdir(parents=True)
+    (assets_dir / "ASSET-001_preview.png").write_bytes(b"PNG")
+    # Pre-populate frames for a 12s @ 30fps scene (360 frames)
+    (frames_dir / "frame_00001.png").write_bytes(b"PNG")
+    (frames_dir / "frame_00360.png").write_bytes(b"PNG")
+
+    asset = AssetSpec(
+        asset_id="ASSET-001",
+        scene_ids=["SCENE-001"],
+        asset_type="html_anim",
+        visual_type="concept_diagram",
+        title="旧版标题",
+        description="旧版画面",
+        duration_ms=12000,
+    )
+    # 1. Legacy HTML without sidecar whose var D=36.0 diverges from 12.15s MUST invalidate cache
+    stale_html = "<!DOCTYPE html><html><body><div id='a'></div><script>var D=36.0;window.renderAt=function(t){};</script></body></html>"
+    (assets_dir / "ASSET-001.html").write_text(stale_html, encoding="utf-8")
+    assert _is_asset_cached_on_disk(asset, assets_dir, fps=30) is False
+
+    # 2. Matching D + matching spec sidecar hits cache; updated narration/description invalidates cache
+    fresh_html = "<!DOCTYPE html><html><body><div id='a'></div><script>var D=12.15;window.renderAt=function(t){};</script></body></html>"
+    (assets_dir / "ASSET-001.html").write_text(fresh_html, encoding="utf-8")
+    h1 = _compute_asset_spec_hash(_compact_json(asset.model_dump(exclude_none=True)), "cue-v1")
+    _write_asset_spec_hash(assets_dir, "ASSET-001", h1)
+    assert _is_asset_cached_on_disk(asset, assets_dir, fps=30, expected_spec_hash=h1) is True
+
+    h2 = _compute_asset_spec_hash(_compact_json(asset.model_dump(exclude_none=True)), "cue-v2-changed")
+    assert _is_asset_cached_on_disk(asset, assets_dir, fps=30, expected_spec_hash=h2) is False
+
+
+
+
 
 
 

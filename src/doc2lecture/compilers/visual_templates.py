@@ -16,11 +16,30 @@ from doc2lecture.schemas.stage3 import AssetSpec
 from visual_render.stage_runtime import STAGE_RUNTIME_JS, build_stage_runtime_css, resolve_palette
 
 _CUE_TIME_RE = re.compile(r"t=(\d+(?:\.\d+)?)s")
+_CUE_LINE_RE = re.compile(r"t=(\d+(?:\.\d+)?)s\)：\s*「([^」]+)」")
+_WORD_OR_CJK_RE = re.compile(r"[a-z0-9]{2,}|[\u4e00-\u9fff]+", re.IGNORECASE)
 
 
-def is_deterministic_card_eligible(asset: AssetSpec) -> bool:
-    """Return True when an asset can be rendered deterministically without spending LLM tokens."""
-    return asset.visual_type in ("title_card", "summary_card")
+def is_deterministic_card_eligible(
+    asset: AssetSpec,
+    *,
+    scene_index: int | None = None,
+    total_scenes: int | None = None,
+) -> bool:
+    """Return True when an asset can be rendered deterministically without spending LLM tokens.
+
+    When scene position is known in a multi-scene lesson, restricts `title_card` to the opening
+    scene and `summary_card` to the closing scene so mid-lesson scenes or rich narrative diagrams
+    are never flattened into generic bullet cards.
+    """
+    if asset.visual_type not in ("title_card", "summary_card"):
+        return False
+    if scene_index is not None and total_scenes is not None and total_scenes >= 3:
+        if asset.visual_type == "title_card" and scene_index > 0:
+            return False
+        if asset.visual_type == "summary_card" and scene_index < total_scenes - 1:
+            return False
+    return True
 
 
 def _clean_text(raw: str, max_len: int) -> str:
@@ -62,16 +81,84 @@ def _extract_card_items(
     return candidates[:max_items]
 
 
-def _extract_beat_starts(timing_cues: str, item_count: int, dur_s: float) -> list[float]:
-    """Derive evenly paced or speech-anchored trigger timestamps (seconds) for card reveals."""
+def _extract_terms(text: str) -> set[str]:
+    terms: set[str] = set()
+    for tok in _WORD_OR_CJK_RE.findall((text or "").lower()):
+        if tok.isascii():
+            terms.add(tok)
+        else:
+            if len(tok) <= 2:
+                terms.add(tok)
+            else:
+                for i in range(len(tok) - 1):
+                    terms.add(tok[i : i + 2])
+    return terms
+
+
+def _extract_beat_starts(
+    timing_cues: str,
+    item_count: int,
+    dur_s: float,
+    items: list[str] | None = None,
+) -> list[float]:
+    """Derive speech-anchored trigger timestamps (seconds) aligned to when each card item is spoken."""
     if item_count <= 0:
         return []
+    max_t = max(0.5, dur_s - 0.5)
+
+    # Prefer lexical cue matching so each card highlights right as its topic is actually spoken
+    cue_pairs = [
+        (float(t_s), txt)
+        for t_s, txt in _CUE_LINE_RE.findall(timing_cues or "")
+        if 0.0 <= float(t_s) <= max_t
+    ]
+    if items and len(items) == item_count and cue_pairs:
+        cue_terms = [_extract_terms(txt) for _, txt in cue_pairs]
+        matched_ts: list[float | None] = [None] * item_count
+        min_cue_idx = 0
+        for idx, item in enumerate(items):
+            it_terms = _extract_terms(item)
+            if not it_terms:
+                continue
+            best_score = 0
+            best_cidx = -1
+            for cidx in range(min_cue_idx, len(cue_pairs)):
+                overlap = len(it_terms & cue_terms[cidx])
+                if overlap > best_score:
+                    best_score = overlap
+                    best_cidx = cidx
+            if best_score > 0 and best_cidx >= 0:
+                matched_ts[idx] = round(cue_pairs[best_cidx][0], 2)
+                min_cue_idx = min(len(cue_pairs) - 1, best_cidx + 1)
+
+        if any(v is not None for v in matched_ts):
+            span = max(0.8, min(dur_s * 0.78, dur_s - 1.0))
+            resolved: list[float] = []
+            for idx in range(item_count):
+                if matched_ts[idx] is not None:
+                    resolved.append(float(matched_ts[idx]))  # type: ignore[arg-type]
+                    continue
+                # Interpolate smoothly between nearest matched left/right neighbors
+                left_idx = next((j for j in range(idx - 1, -1, -1) if matched_ts[j] is not None), -1)
+                right_idx = next((j for j in range(idx + 1, item_count) if matched_ts[j] is not None), -1)
+                left_t = float(matched_ts[left_idx]) if left_idx >= 0 else 0.2  # type: ignore[arg-type]
+                right_t = float(matched_ts[right_idx]) if right_idx >= 0 else span  # type: ignore[arg-type]
+                steps_span = (right_idx if right_idx >= 0 else item_count) - (left_idx if left_idx >= 0 else -1)
+                pos_in_span = idx - (left_idx if left_idx >= 0 else -1)
+                interp = left_t + (right_t - left_t) * (pos_in_span / max(steps_span, 1))
+                resolved.append(round(max(0.0, min(max_t, interp)), 2))
+            # Enforce strict monotonic non-decreasing order
+            for i in range(1, len(resolved)):
+                if resolved[i] < resolved[i - 1]:
+                    resolved[i] = round(min(max_t, resolved[i - 1] + 0.35), 2)
+            return resolved
+
     parsed = [float(m) for m in _CUE_TIME_RE.findall(timing_cues or "")]
-    parsed = [t for t in sorted(set(parsed)) if 0.0 <= t <= max(0.5, dur_s - 0.5)]
+    parsed = [t for t in sorted(set(parsed)) if 0.0 <= t <= max_t]
     if len(parsed) >= item_count:
         step = len(parsed) / float(item_count)
         return [round(parsed[min(len(parsed) - 1, int(i * step))], 2) for i in range(item_count)]
-    # Start first card promptly at t=0.25s so frame 0 / early frames never feel empty
+    # Start first card promptly at t=0.2s so frame 0 / early frames never feel empty
     span = max(0.8, min(dur_s * 0.72, dur_s - 1.2))
     if item_count == 1:
         return [0.2]
@@ -99,7 +186,7 @@ def render_deterministic_card_html(
     kps = [str(k) for k in (asset.knowledge_ids or [])[:4]]
     max_items = 6 if is_summary else 4
     items = _extract_card_items(asset, kp_lookup, max_items=max_items, max_chars=26 if not is_summary else 32)
-    starts = _extract_beat_starts(timing_cues, len(items), dur_s)
+    starts = _extract_beat_starts(timing_cues, len(items), dur_s, items=items)
 
     base_css = build_stage_runtime_css(style_guide)
     accent_colors = [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import math
@@ -21,6 +22,7 @@ from doc2lecture.compilers.visual_templates import (
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import (
     GateError,
+    validate_animation_timing_sync,
     validate_html_anim_code,
     validate_remotion_tsx_code,
     validate_svg_code,
@@ -483,14 +485,49 @@ def _load_cached_svg_fallback(asset: AssetSpec, project_assets_dir: Path) -> Pro
         return None
 
 
+def _spec_hash_path(project_assets_dir: Path, asset_id: str) -> Path:
+    return project_assets_dir / f"{asset_id}.spec.sha256"
+
+
+def _compute_asset_spec_hash(asset_compact: str, timing_cues: str) -> str:
+    h = hashlib.sha256()
+    h.update(asset_compact.encode("utf-8"))
+    h.update(b"\n--CUES--\n")
+    h.update((timing_cues or "").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _write_asset_spec_hash(project_assets_dir: Path, asset_id: str, spec_hash: str) -> None:
+    try:
+        _spec_hash_path(project_assets_dir, asset_id).write_text(spec_hash, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _is_spec_hash_fresh(project_assets_dir: Path, asset_id: str, expected_spec_hash: str | None) -> bool:
+    """If a spec sidecar exists on disk, require an exact match so stale assets from prior storyboards never reuse."""
+    if not expected_spec_hash:
+        return True
+    p = _spec_hash_path(project_assets_dir, asset_id)
+    if not p.exists():
+        return True
+    try:
+        return p.read_text(encoding="utf-8").strip() == expected_spec_hash
+    except OSError:
+        return False
+
+
 def _is_asset_cached_on_disk(
     asset: AssetSpec,
     project_assets_dir: Path,
     fps: int,
     *,
     allow_svg_fallback: bool = True,
+    expected_spec_hash: str | None = None,
 ) -> bool:
     """Fast check whether an LLM-authored asset will hit disk cache without making any LLM call."""
+    if not _is_spec_hash_fresh(project_assets_dir, asset.asset_id, expected_spec_hash):
+        return False
     try:
         if asset.asset_type == "svg":
             svg_file = project_assets_dir / f"{asset.asset_id}.svg"
@@ -512,11 +549,18 @@ def _is_asset_cached_on_disk(
             if (
                 html_file.exists()
                 and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
-                and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
                 and (frames_dir / "frame_00001.png").exists()
                 and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
             ):
-                return True
+                html_txt = html_file.read_text(encoding="utf-8")
+                if not validate_html_anim_code(html_txt):
+                    # Guard legacy cached HTML (without sidecar) against stale mismatched duration D
+                    m_d = re.search(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[;,\n]", html_txt)
+                    if m_d:
+                        dur_s = max(1.0, (asset.duration_ms + 150) / 1000.0)
+                        if abs(float(m_d.group(1)) - dur_s) > max(2.0, dur_s * 0.15):
+                            return False
+                    return True
             return bool(allow_svg_fallback and _load_cached_svg_fallback(asset, project_assets_dir) is not None)
         if asset.asset_type == "remotion_motion":
             tsx_file = project_assets_dir / f"{asset.asset_id}.tsx"
@@ -557,6 +601,8 @@ async def _produce_single_asset(
     enable_patch_repair: bool = True,
     repair_reasoning_effort: str | None = None,
     svg_fallback_rounds: int = 2,
+    scene_index: int | None = None,
+    total_scenes: int | None = None,
 ) -> ProducedAsset:
     """Isolated single-asset context: deterministic card template or LLM code -> static safety gate -> render -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
@@ -575,6 +621,8 @@ async def _produce_single_asset(
     if not asset_dict.get("required_elements"):
         asset_dict.pop("required_elements", None)
     asset_compact = _compact_json(asset_dict)
+    asset_spec_hash = _compute_asset_spec_hash(asset_compact, timing_cues)
+    spec_cache_fresh = _is_spec_hash_fresh(project_assets_dir, asset.asset_id, asset_spec_hash)
     first_llm_notified = False
 
     def _notify_first_llm() -> None:
@@ -689,12 +737,15 @@ async def _produce_single_asset(
     # -------------------------------------------------------------------------
     # Zero-token deterministic whiteboard templates for title_card & summary_card
     # -------------------------------------------------------------------------
-    if enable_deterministic_card_templates and is_deterministic_card_eligible(asset):
+    if enable_deterministic_card_templates and is_deterministic_card_eligible(
+        asset, scene_index=scene_index, total_scenes=total_scenes
+    ):
         if asset.asset_type == "svg":
             svg_file = project_assets_dir / f"{asset.asset_id}.svg"
             png_file = project_assets_dir / f"{asset.asset_id}.png"
             if (
                 not force
+                and spec_cache_fresh
                 and svg_file.exists()
                 and png_file.exists()
                 and png_file.stat().st_size > 0
@@ -735,6 +786,7 @@ async def _produce_single_asset(
                         project_assets_dir=project_assets_dir,
                     )
                     _notify_first_llm()
+                    _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
                     return ProducedAsset(
                         asset_id=asset.asset_id,
                         scene_ids=asset.scene_ids,
@@ -757,6 +809,7 @@ async def _produce_single_asset(
             expected_min_frames = max(1, round((asset.duration_ms / 1000.0) * fps))
             if (
                 not force
+                and spec_cache_fresh
                 and html_file.exists()
                 and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
                 and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
@@ -800,6 +853,7 @@ async def _produce_single_asset(
                         project_assets_dir=project_assets_dir,
                     )
                     _notify_first_llm()
+                    _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
                     return ProducedAsset(
                         asset_id=asset.asset_id,
                         scene_ids=asset.scene_ids,
@@ -963,6 +1017,7 @@ async def _produce_single_asset(
 
         if (
             not force
+            and spec_cache_fresh
             and svg_file.exists()
             and png_file.exists()
             and png_file.stat().st_size > 0
@@ -1064,6 +1119,7 @@ async def _produce_single_asset(
                         last_error = code_error_feedback
                         _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
+                _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -1112,26 +1168,33 @@ async def _produce_single_asset(
 
         if (
             not force
+            and spec_cache_fresh
             and html_file.exists()
             and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
-            and not validate_html_anim_code(html_file.read_text(encoding="utf-8"))
             and (frames_dir / "frame_00001.png").exists()
             and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
         ):
-            return ProducedAsset(
-                asset_id=asset.asset_id,
-                scene_ids=asset.scene_ids,
-                asset_type="html_anim",
-                source_code_path=str(html_file),
-                rendered_path=str(frames_dir),
-                staged_timeline_source_type="frames",
-                staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
-                width=asset.width,
-                height=asset.height,
-                duration_ms=render_ms,
-                render_status="SUCCESS",
-            )
-        if not force and allow_svg_fallback:
+            cached_html = html_file.read_text(encoding="utf-8")
+            m_d_cached = re.search(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[;,\n]", cached_html)
+            d_ok = True
+            if m_d_cached:
+                dur_s_chk = max(1.0, render_ms / 1000.0)
+                d_ok = abs(float(m_d_cached.group(1)) - dur_s_chk) <= max(2.0, dur_s_chk * 0.15)
+            if d_ok and not validate_html_anim_code(cached_html):
+                return ProducedAsset(
+                    asset_id=asset.asset_id,
+                    scene_ids=asset.scene_ids,
+                    asset_type="html_anim",
+                    source_code_path=str(html_file),
+                    rendered_path=str(frames_dir),
+                    staged_timeline_source_type="frames",
+                    staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
+                    width=asset.width,
+                    height=asset.height,
+                    duration_ms=render_ms,
+                    render_status="SUCCESS",
+                )
+        if not force and spec_cache_fresh and allow_svg_fallback:
             cached_fb = _load_cached_svg_fallback(asset, project_assets_dir)
             if cached_fb is not None:
                 return cached_fb
@@ -1193,9 +1256,11 @@ async def _produce_single_asset(
             prev_error_sig = cur_err_sig
             prev_code = raw_html_code
             html_code = inject_d2l_stage_runtime(raw_html_code, style_guide)
-            static_errs = validate_html_anim_code(html_code)
+            static_errs = validate_html_anim_code(html_code) + validate_animation_timing_sync(
+                html_code, lang="html", duration_s=dur_s, timing_cues=timing_cues
+            )
             if static_errs:
-                code_error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
+                code_error_feedback = "静态 HTML 动效与节拍校验未通过：\n- " + "\n- ".join(static_errs)
                 last_error = code_error_feedback
                 _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次静态校验未通过：{static_errs[0][:120]}")
                 continue
@@ -1222,6 +1287,7 @@ async def _produce_single_asset(
                         _say(f"⚠ [D1] {asset.asset_id} (html_anim) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
                 _clear_svg_fallback_meta(project_assets_dir, asset.asset_id)
+                _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -1272,6 +1338,7 @@ async def _produce_single_asset(
 
         if (
             not force
+            and spec_cache_fresh
             and tsx_file.exists()
             and mp4_file.exists()
             and mp4_file.stat().st_size > 0
@@ -1290,7 +1357,7 @@ async def _produce_single_asset(
                 duration_ms=duration_seconds * 1000,
                 render_status="SUCCESS",
             )
-        if not force and allow_svg_fallback:
+        if not force and spec_cache_fresh and allow_svg_fallback:
             cached_fb = _load_cached_svg_fallback(asset, project_assets_dir)
             if cached_fb is not None:
                 return cached_fb
@@ -1350,9 +1417,11 @@ async def _produce_single_asset(
             last_failure_was_llm = False
             prev_error_sig = cur_err_sig
             prev_code = tsx_code
-            static_errs = validate_remotion_tsx_code(tsx_code)
+            static_errs = validate_remotion_tsx_code(tsx_code) + validate_animation_timing_sync(
+                tsx_code, lang="tsx", duration_s=float(duration_seconds), timing_cues=timing_cues
+            )
             if static_errs:
-                code_error_feedback = "静态 Remotion TSX 校验未通过：\n- " + "\n- ".join(static_errs)
+                code_error_feedback = "静态 Remotion TSX 与节拍校验未通过：\n- " + "\n- ".join(static_errs)
                 last_error = code_error_feedback
                 _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次静态校验未通过：{static_errs[0][:120]}")
                 continue
@@ -1386,6 +1455,7 @@ async def _produce_single_asset(
                         _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次视觉质检需修复：{v_fb[:120]}")
                         continue
                 _clear_svg_fallback_meta(project_assets_dir, asset.asset_id)
+                _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
                 return ProducedAsset(
                     asset_id=asset.asset_id,
                     scene_ids=asset.scene_ids,
@@ -1547,12 +1617,16 @@ async def run_stage4_production(
 
         # Group uncached LLM-authored assets by asset_type so each type warms the provider's KV prefix cache
         # with 1st real LLM call before fanning out parallel workers (even on partial lesson resumes).
+        scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
+        scene_idx_by_id = {sc.scene_id: idx for idx, sc in enumerate(storyboard.scenes)}
+        total_scene_count = len(storyboard.scenes)
         warmup_events: dict[str, asyncio.Event] = {}
         warmup_leader_ids: set[str] = set()
         if use_warmup:
             by_type: dict[str, list[AssetSpec]] = {}
             for a in asset_manifest.assets:
-                if use_tpl and is_deterministic_card_eligible(a):
+                s_idx = scene_idx_by_id.get(a.scene_ids[0]) if a.scene_ids else None
+                if use_tpl and is_deterministic_card_eligible(a, scene_index=s_idx, total_scenes=total_scene_count):
                     continue
                 if not eff_asset_force and _is_asset_cached_on_disk(a, assets_dir, config.video.fps):
                     continue
@@ -1565,8 +1639,11 @@ async def run_stage4_production(
         async def _bounded_produce(a: AssetSpec) -> ProducedAsset:
             nonlocal done_assets
             sc = scene_by_id.get(a.scene_ids[0]) if a.scene_ids else None
+            s_idx = scene_idx_by_id.get(a.scene_ids[0]) if a.scene_ids else None
             cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
-            is_tpl_asset = use_tpl and is_deterministic_card_eligible(a)
+            is_tpl_asset = use_tpl and is_deterministic_card_eligible(
+                a, scene_index=s_idx, total_scenes=total_scene_count
+            )
             evt = None if is_tpl_asset else warmup_events.get(a.asset_type)
             is_leader = a.asset_id in warmup_leader_ids
 
@@ -1599,6 +1676,8 @@ async def run_stage4_production(
                             enable_patch_repair=bool(config.pipeline.stage4_patch_repair),
                             repair_reasoning_effort=config.pipeline.stage4_repair_reasoning_effort,
                             svg_fallback_rounds=config.pipeline.stage4_svg_fallback_rounds,
+                            scene_index=s_idx,
+                            total_scenes=total_scene_count,
                         )
                         done_assets += 1
                         pct = 10 + int((done_assets / total_assets) * 66)

@@ -167,7 +167,7 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 资产类型选型策略（`asset_type`）：
 1. `remotion_motion`（Remotion 动效引擎，单镜时长 <= 55s）：
    - 优先用于核心机制循环演示、关键算法/系统演化过程（`motion_clip` / 关键 `flowchart` / 核心 `architecture`）。
-   - 每节课精选 1~3 个最具表现力的核心原理镜头使用 `remotion_motion`；开场标题页（`title_card`）与结尾总结页（`summary_card`）请使用 `html_anim`（系统内置高颜值确定性白板模板，零重绘故障且节奏精准）。
+   - 每节课精选 1~3 个最具表现力的核心原理镜头使用 `remotion_motion`；`title_card` 仅用于开场总览镜（`SCENE-001`），`summary_card` 仅用于结尾回顾镜（最后一镜），均使用 `html_anim`（走确定性白板模板，零重绘故障）；若 `SCENE-001` 直接讲具体工程案例或对比故事，请选 `concept_diagram` / `comparison` 而非 `title_card`。
 2. `html_anim`（Playwright 确定性 `window.renderAt(t)` HTML/SVG 逐帧动画）：
    - 适合开场标题、总结回顾、技术架构图、消息历史/调用 ID 映射、多轮时序流、公式/对比表、故障排查流程、指标卡片与代码追踪。
    - 通过时间驱动的分步显现、焦点高亮、连线数据脉冲与进度条，让视觉与口播节奏自然同步。

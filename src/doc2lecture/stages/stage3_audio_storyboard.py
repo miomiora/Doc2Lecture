@@ -498,7 +498,10 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 scene_render_ms = base_span
 
             chosen_type: AssetType = design.asset_type if design else "html_anim"
-            if config.pipeline.enable_deterministic_card_templates and v_type in ("title_card", "summary_card"):
+            is_edge_card = (v_type == "title_card" and idx == 0) or (
+                v_type == "summary_card" and idx == total_scenes - 1
+            )
+            if config.pipeline.enable_deterministic_card_templates and is_edge_card:
                 chosen_type = "html_anim"
             elif chosen_type == "remotion_motion":
                 if scene_render_ms > 58_000 or remotion_count >= max_remotion_scenes:

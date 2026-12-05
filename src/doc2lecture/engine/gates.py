@@ -371,3 +371,120 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
         errors.append("Remotion scene must not call Math.random() (parallel frame rendering must be deterministic).")
 
     return errors
+
+
+_HTML_D_DECL_RE = re.compile(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[;,\n]")
+_CUE_TRIGGER_RE = re.compile(r"t=(\d+(?:\.\d+)?)s")
+_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+_HTML_TIME_TRIGGER_PATTERNS = (
+    re.compile(r"D2L\.(?:reveal|fade|prog)\s*\([^,]+,\s*[a-zA-Z_$][\w$]*\s*,\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"\b(?:t|sec)\s*>=?\s*(\d+(?:\.\d+)?)"),
+)
+_TSX_TIME_TRIGGER_PATTERNS = (
+    re.compile(r"\bt\s*>=?\s*(\d+(?:\.\d+)?)"),
+)
+_ARRAY_TIMES_RE = re.compile(
+    r"\b(?:HIGHLIGHT_TIMES|BEAT_TIMES|STARTS)\s*=\s*\[([0-9.,\s]+)\]"
+)
+
+
+def _extract_user_script_body(code: str, lang: str) -> str:
+    if lang != "html":
+        return code
+    parts: list[str] = []
+    for attrs, body in _SCRIPT_TAG_RE.findall(code or ""):
+        if "d2l-stage-runtime-js" in attrs:
+            continue
+        parts.append(body)
+    return "\n".join(parts)
+
+
+def validate_animation_timing_sync(
+    code: str,
+    *,
+    lang: str,
+    duration_s: float,
+    timing_cues: str = "",
+) -> list[str]:
+    """Static timing sanity check ensuring Stage 4 animation triggers stay synced with scene duration & cues."""
+    if duration_s < 3.0 or not timing_cues.strip():
+        return []
+
+    errors: list[str] = []
+    body = _extract_user_script_body(code, lang)
+    if not body.strip():
+        return []
+
+    if lang == "html":
+        m_d = _HTML_D_DECL_RE.search(body)
+        if m_d:
+            declared_d = float(m_d.group(1))
+            tol = max(2.0, duration_s * 0.15)
+            if abs(declared_d - duration_s) > tol:
+                errors.append(
+                    f"HTML animation declared total duration D={declared_d:.2f}s, which diverges from scene duration {duration_s:.2f}s "
+                    f"(allowed ±{tol:.1f}s). Set `var D = {duration_s:.2f};` so progress & beat triggers match audio."
+                )
+
+    patterns = _HTML_TIME_TRIGGER_PATTERNS if lang == "html" else _TSX_TIME_TRIGGER_PATTERNS
+    triggers: list[float] = []
+    for pat in patterns:
+        for val in pat.findall(body):
+            try:
+                fval = float(val)
+                if 0.0 <= fval <= 180.0:
+                    triggers.append(fval)
+            except ValueError:
+                continue
+    # Only interpret HIGHLIGHT_TIMES / STARTS as seconds when code is HTML or compares `t >=` (not frame indices)
+    if lang == "html" or re.search(r"\bt\s*>=?\s*(?:HIGHLIGHT_TIMES|BEAT_TIMES|STARTS)", body):
+        for arr_txt in _ARRAY_TIMES_RE.findall(body):
+            for tok in arr_txt.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                try:
+                    fval = float(tok)
+                    if 0.0 <= fval <= 180.0:
+                        triggers.append(fval)
+                except ValueError:
+                    continue
+
+    if not triggers:
+        return errors
+
+    # Check 1: triggers strictly beyond scene end (never fire on screen!)
+    out_of_range = sorted({round(v, 2) for v in triggers if v > duration_s + 2.5})
+    if out_of_range:
+        errors.append(
+            f"Animation trigger timestamp(s) {out_of_range[:4]} exceed scene duration {duration_s:.2f}s and will never appear. "
+            "Align all trigger times to relative seconds inside [0, D] from speech timing_cues."
+        )
+
+    # Check 2: for >= 15s scenes with late speech cues, catch scenes whose triggers all finish in the first few seconds
+    # (Skip if code also uses custom helper arrays/functions with numeric literals >= min_expected, to avoid false positives.)
+    cue_ts = [float(x) for x in _CUE_TRIGGER_RE.findall(timing_cues)]
+    has_late_cues = bool(cue_ts and max(cue_ts) >= duration_s * 0.5)
+    uses_normalized_progress = bool(
+        re.search(r"\bprogress\s*>=?|\bt\s*/\s*D\b|frame\s*/\s*durationInFrames", body)
+    )
+    if duration_s >= 15.0 and has_late_cues and not uses_normalized_progress:
+        max_trig = max(triggers)
+        min_expected = max(3.5, duration_s * 0.25)
+        if max_trig < min_expected:
+            # Check whether code defines a custom data-driven schedule (e.g. `{start: 16.81}` / `prog(t, 14.57, ...)`)
+            custom_late = [
+                float(m)
+                for m in re.findall(
+                    r"(?:\b(?:start|startSec|hl|hs|s|at|begin|trigger)\s*:\s*|\bprog\s*\(\s*t\s*,\s*)(\d+(?:\.\d+)?)",
+                    body,
+                )
+                if min_expected <= float(m) <= duration_s + 2.0
+            ]
+            if not custom_late:
+                errors.append(
+                    f"Animation triggers finish too early (max trigger t={max_trig:.2f}s for a {duration_s:.1f}s scene with speech cues up to {max(cue_ts):.1f}s). "
+                    "Distribute card reveals and focus highlights across the full speech timing_cues timeline."
+                )
+
+    return errors
