@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from doc2lecture.compilers.material_builder import (
     build_material_pack,
@@ -86,6 +87,99 @@ def _format_lesson_context_prefix(
     mat_json = _compact_json(material.model_dump(exclude=exclude_fields))
     label = "完整教学资料包（含知识点要求与原书页原文）" if include_excerpts else "教学资料包知识点要求"
     return f"当前课程规格（lesson_spec）：\n{spec_json}\n\n{label}：\n{mat_json}"
+
+
+def _truncate_text(text: str, limit: int = 240) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _format_prior_audit_history(
+    prior_audits: list[AuditReport],
+    round_idx: int,
+    *,
+    is_arbitration: bool = False,
+) -> str:
+    """Append concise prior-round audit memory at the prompt tail (preserves KV prefix cache)."""
+    if not prior_audits:
+        return ""
+    lines: list[str] = []
+    for rep in prior_audits:
+        blocking = rep.blocking_issues
+        non_blocking = [
+            iss for iss in rep.issues if iss.status == "open" and iss not in blocking
+        ]
+        lines.append(f"- 第 {rep.round_index} 轮审核（verdict={rep.verdict}）：")
+        for iss in blocking:
+            desc = _truncate_text(iss.description, 220)
+            act = _truncate_text(iss.recommended_action, 220)
+            lines.append(
+                f"  * [阻断 {iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {desc}"
+                + (f" -> 修改要求：{act}" if act else "")
+            )
+        for iss in non_blocking[:6]:
+            desc = _truncate_text(iss.description, 140)
+            lines.append(
+                f"  * [非阻断 {iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {desc}（已判定非阻断，禁止升级为阻断）"
+            )
+
+    body = "\n".join(lines)
+    if is_arbitration:
+        return (
+            f"\n\n【前序审核与修订记录（终审仲裁模式，共 {len(prior_audits)} 轮）】\n"
+            f"辅助审核模型连续 {len(prior_audits)} 轮仍未放行，以下为全部前序轮次（含刚结束一轮的辅助模型异议）：\n"
+            f"{body}\n\n"
+            "【终审仲裁要求】\n"
+            "1. 请以原书原文（source_page_excerpts）与本课 lesson_spec 为唯一最高准绳，独立复核上述最新异议是否确属明确硬伤；\n"
+            "2. 特别警惕辅助模型在多轮复审中自相矛盾、来回拉锯，或对背景段元数据、措辞偏好、原书未细分的边界解读过度挑刺；\n"
+            "3. 若讲稿已忠实覆盖全部目标知识点、与原书事实一致且无严重口播污染，请直接判定 PASS（可附带 minor/suggestion 建议）；仅当仍存在确凿硬伤时维持 NEEDS_REVISION。"
+        )
+
+    return (
+        f"\n\n【前序审核与修订记录（第 {round_idx} 轮复审防抖约束）】\n"
+        f"以下为前序轮次已提出且已交由讲稿专家修订的记录：\n"
+        f"{body}\n\n"
+        "【复审硬纪律】\n"
+        "1. 本轮重点核验上一轮阻断项是否已按要求落实，以及修订是否引入新的明确硬伤；\n"
+        "2. 严禁自相矛盾来回拉锯：若讲稿已忠实落实上一轮修改要求且与原书原文不冲突，不得推翻上一轮要求并将其再次判为 major/critical；\n"
+        "3. 严禁范围蔓延：不得将上一轮已放行段落或已标为 minor/suggestion 的细微偏好在本轮临时升级为 major/critical 阻断。"
+    )
+
+
+def _resolve_auditor_arbitration_model(llm: Any, config: AppConfig) -> tuple[str | None, str]:
+    """Return (primary_writer_model, auditor_model) when auxiliary auditor can escalate on final round."""
+    try:
+        params = inspect.signature(llm.complete_structured).parameters
+        supports_override = "model_override" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_override = False
+    if not supports_override:
+        return None, ""
+
+    live_cfg = None
+    loader = getattr(llm, "_config_loader", None)
+    if callable(loader):
+        try:
+            live_cfg = loader()
+        except Exception:
+            live_cfg = None
+    eff_llm_cfg = live_cfg or getattr(llm, "config", None) or config.llm
+
+    # Respect explicit user pinning of script_auditor in role_models
+    if (eff_llm_cfg.role_models.get("script_auditor") or "").strip():
+        return None, ""
+
+    auditor_model = eff_llm_cfg.model_for_role("script_auditor")
+    writer_model = eff_llm_cfg.model_for_role("script_writer")
+    if not writer_model or auditor_model == writer_model:
+        return None, auditor_model
+    if eff_llm_cfg.resolve_base_url_for_role("script_auditor") != eff_llm_cfg.resolve_base_url_for_role("script_writer"):
+        return None, auditor_model
+    return writer_model, auditor_model
 
 
 def merge_dual_script_audits(
@@ -241,6 +335,7 @@ async def run_stage2_script(
 
         rev_log = RevisionLog(lesson_id=lesson_id)
         max_rounds = max(1, config.pipeline.max_stage2_repair_rounds)
+        prior_audits: list[AuditReport] = []
         last_audit: AuditReport | None = None
 
         for round_idx in range(1, max_rounds + 1):
@@ -258,6 +353,7 @@ async def run_stage2_script(
                         fingerprint=b2_audit.to_fingerprint(note=f"rounds={round_idx}"),
                     )
                     l_status.save(lesson_dir)
+                    write_lesson_usage_report(project_dir, lesson_id)
                     raise GateError("B2_script_gate", gate_errs)
                 rev_prompt = (
                     f"{lesson_ctx_prefix}\n\n"
@@ -275,7 +371,8 @@ async def run_stage2_script(
 
             # Technical + Pedagogical Audit (B3): unified single-call by default (cuts audit tokens ~50%+)
             script_compact = _compact_json(script.model_dump())
-            audit_input = f"{lesson_ctx_prefix}\n\n待审核讲稿（v{script.version}）：\n{script_compact}"
+            history_block = _format_prior_audit_history(prior_audits, round_idx)
+            audit_input = f"{lesson_ctx_prefix}\n\n待审核讲稿（v{script.version}）：\n{script_compact}{history_block}"
             if config.pipeline.unified_script_audit:
                 _emit(
                     f"[B3] 第 {round_idx}/{max_rounds} 轮：正在执行技术与教学联合审核（v{script.version}，共 {len(script.paragraphs)} 段）...",
@@ -292,13 +389,15 @@ async def run_stage2_script(
                 merged_audit.round_index = round_idx
                 if len(merged_audit.blocking_issues) > 0:
                     merged_audit.verdict = AuditVerdict.NEEDS_REVISION
+                else:
+                    merged_audit.verdict = AuditVerdict.PASS
             else:
                 _emit(
                     f"[B3] 第 {round_idx}/{max_rounds} 轮：正在并行执行技术审核与教学评审（v{script.version}，共 {len(script.paragraphs)} 段）...",
                     min(85, 50 + round_idx * 12),
                 )
                 ped_ctx = _format_lesson_context_prefix(spec, material, include_excerpts=False)
-                ped_input = f"{ped_ctx}\n\n待审核讲稿（v{script.version}）：\n{script_compact}"
+                ped_input = f"{ped_ctx}\n\n待审核讲稿（v{script.version}）：\n{script_compact}{history_block}"
                 tech_audit, ped_audit = await asyncio.gather(
                     llm.complete_structured(
                         role="script_auditor",
@@ -317,6 +416,39 @@ async def run_stage2_script(
             round_audit_path = s2_dir / f"script_audit_round{round_idx}.json"
             round_audit_path.write_text(merged_audit.model_dump_json(indent=2), encoding="utf-8")
             last_audit = merged_audit
+            prior_audits.append(merged_audit)
+
+            # On final round, if a lighter auxiliary auditor still failed to converge, run one arbitration
+            # check with the primary writing model before halting the whole lesson in NEEDS_REVIEW.
+            if not merged_audit.is_passed and round_idx == max_rounds:
+                arb_model, aux_model = _resolve_auditor_arbitration_model(llm, config)
+                if arb_model:
+                    _emit(
+                        f"⚖ [B3] 辅助审核模型（{aux_model}）连续 {max_rounds} 轮仍未放行，"
+                        f"升级主模型（{arb_model}）对照原书原文与前序记录执行终审仲裁...",
+                        92,
+                    )
+                    arb_history = _format_prior_audit_history(prior_audits, round_idx + 1, is_arbitration=True)
+                    arb_input = f"{lesson_ctx_prefix}\n\n待审核讲稿（v{script.version}）：\n{script_compact}{arb_history}"
+                    arb_audit = await llm.complete_structured(
+                        role="script_auditor",
+                        system_prompt=UNIFIED_SCRIPT_AUDITOR_SYSTEM,
+                        user_prompt=arb_input,
+                        response_model=AuditReport,
+                        model_override=arb_model,
+                    )
+                    arb_audit.stage = "stage2_script"
+                    arb_audit.target_id = lesson_id
+                    arb_audit.round_index = round_idx
+                    if len(arb_audit.blocking_issues) > 0:
+                        arb_audit.verdict = AuditVerdict.NEEDS_REVISION
+                    else:
+                        arb_audit.verdict = AuditVerdict.PASS
+                    (s2_dir / "script_audit_arbitration.json").write_text(
+                        arb_audit.model_dump_json(indent=2), encoding="utf-8"
+                    )
+                    merged_audit = arb_audit
+                    last_audit = arb_audit
 
             if merged_audit.is_passed:
                 _emit(f"[B3] 讲稿 v{script.version} 通过技术与教学双审！", 98)
@@ -339,14 +471,33 @@ async def run_stage2_script(
             if round_idx < max_rounds:
                 blocking = merged_audit.blocking_issues
                 target_pids = sorted({tid for iss in blocking for tid in iss.target_ids if tid.startswith("P-")})
+                pids_label = ", ".join(target_pids) if target_pids else "全文"
+                _emit(
+                    f"⚠ [B3] 第 {round_idx}/{max_rounds} 轮发现 {len(blocking)} 项阻断问题（段落：{pids_label}），"
+                    "正在对照原书原文进行局部修订...",
+                    min(90, 56 + round_idx * 12),
+                )
                 issues_txt = "\n".join(
-                    f"- [{iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {iss.description} -> 修改要求：{iss.recommended_action}"
+                    f"- [{iss.issue_id} | {iss.severity} | 段落={iss.target_ids}] {iss.description}"
+                    + (f"（原书依据：{iss.evidence}）" if iss.evidence else "")
+                    + f" -> 修改要求：{iss.recommended_action}"
                     for iss in blocking
                 )
+                prev_rev_note = ""
+                if rev_log.records:
+                    prev_lines = [
+                        f"- 第 {rec.round_index} 轮已修订段落={rec.modified_paragraph_ids}（{rec.summary}）"
+                        for rec in rev_log.records
+                    ]
+                    prev_rev_note = (
+                        "\n\n【前序修订提醒（请保留前序合理修正，避免来回改写）】\n"
+                        + "\n".join(prev_lines)
+                    )
                 rev_prompt = (
-                    f"{_format_lesson_context_prefix(spec, material, include_excerpts=False)}\n\n"
+                    f"{lesson_ctx_prefix}\n\n"
                     f"当前讲稿（v{script.version}）：\n{script_compact}\n\n"
-                    f"【审核阻断性问题清单（请重点局部修订问题段落）】\n{issues_txt}"
+                    f"【审核阻断性问题清单（请对照上方原书原文重点局部修订问题段落）】\n{issues_txt}"
+                    f"{prev_rev_note}"
                 )
                 script = await llm.complete_structured(
                     role="script_writer",
@@ -384,4 +535,5 @@ async def run_stage2_script(
     l_status.unresolved_issues = unresolved
     l_status.current_stage = "stage2_needs_review"
     l_status.save(lesson_dir)
+    write_lesson_usage_report(project_dir, lesson_id)
     raise GateError("B4_script_revision_limit", unresolved)

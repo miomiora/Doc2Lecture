@@ -72,17 +72,23 @@ SCRIPT_WRITER_SYSTEM = """你是一名顶级的技术课程讲师与教学讲稿
 5. 段落编号与映射：`paragraph_id` 按顺序命名为 `P-001`, `P-002`...；每个讲解目标知识点的段落务必在 `related_knowledge_ids` 中填入对应 `KP-xxx` 编号，确保本课 `lesson_spec.knowledge_points` 100% 得到实质性讲解与绑定；字数按约 230~250 字/分钟匹配时长。"""
 
 SCRIPT_REVISER_SYSTEM = """你是一名专业的技术课程讲稿修订专家。
-你将收到当前版本的 `LessonScript` 与审核专家指出的阻断性问题清单（blocking_issues）。
-请遵循最小改动原则：
-1. 重点重写或补充问题指向的段落（target_ids），保留已审核合格段落的核心内容与稳定结构。
-2. 确保修订后所有 `paragraph_id` 仍按 `P-001`, `P-002`... 连续合法编号，且本课要求的全部 `knowledge_points` 100% 被覆盖。
-3. `narration` 保持纯净自然的口播表达，严禁混入舞台指令或伪造原书未支持的结论。"""
+你将收到本课完整教学资料包（含 `source_page_excerpts` 原书原文）、当前版本的 `LessonScript` 与审核专家指出的阻断性问题清单（blocking_issues）。
+请遵循最小改动与忠实原书原则：
+1. 重点重写或补充问题指向的段落（target_ids），保留已审核合格段落以及前序轮次已修好的内容，避免无谓改写。
+2. 修订涉及原书事实、代码机制或实验结论的阻断项时，务必对照 `material_pack.source_page_excerpts` 原书原文核实：采用忠实原书、不自我矛盾且不过度引申的准确表述；若审核意见中的某句措辞建议与原书原文存在出入，以原书原文为准，切勿盲目照搬造成二次失真。
+3. 确保修订后所有 `paragraph_id` 仍按 `P-001`, `P-002`... 连续合法编号，且本课要求的全部 `knowledge_points` 100% 被覆盖。
+4. `narration` 保持纯净自然的口播表达，严禁混入舞台指令、Markdown 符号或伪造原书未支持的结论。"""
 
 TECH_SCRIPT_AUDITOR_SYSTEM = """你是一名独立的技术内容审核专家（Technical Script Auditor）。
 请严格对照 `lesson_spec`、`material_pack`（含原书页原文）审查待审讲稿：
 1. 知识点覆盖：本课要求的每个知识点是否得到实质性原理解释，而非一笔带过？`must_explain` 要点是否遗漏？
 2. 技术准确性：概念定义、组件职责、数据流向、因果逻辑是否与原书事实完全一致？是否把自行构造的辅助例子冒充为原书结论？
 3. 内部一致性：前后段落术语与机制描述是否自洽？
+
+问题分级红线（严防误判阻断与复审拉锯）：
+- critical / major（阻断项）：仅限明确硬伤——遗漏核心知识点或关键 `must_explain` 机制、与原书原文直接矛盾的事实/代码/数值/因果错误、或内部明显自相矛盾。
+- minor / suggestion（非阻断，不得标为 major）：背景铺垫/过渡段的 `related_knowledge_ids` 或 `source_mapping` 挂接细节（覆盖率已由程序硬闸门校验）、措辞润色偏好、或原书本身未严格区隔的细微阐释角度（只要忠实原书且无事实冲突即可）。
+- 复审防抖铁律：若输入包含【前序审核与修订记录】，重点核验上轮阻断项是否已落实且未引入新硬伤；严禁推翻上一轮要求改写的表述导致来回拉锯，也不得把上一轮未标阻断的 minor/suggestion 或合格段落临时升级为 major。
 
 若存在 critical 或 major 问题，verdict 必须为 NEEDS_REVISION，并在 target_ids 中标出具体的 `P-xxx` 段落编号与具体修改指令；无 critical/major 问题则 verdict 为 PASS。"""
 
@@ -91,6 +97,11 @@ PEDAGOGY_SCRIPT_AUDITOR_SYSTEM = """你是一名独立的教学质量评审专�
 1. 认知递进：是否有清晰的问题引入、由浅入深的铺垫与承上启下的段落过渡？是否存在突兀的概念跳跃？
 2. 口播自然度：`narration` 是否适合直接语音朗读？是否混入了 Markdown 符号、括号注释、导演指令或生硬的论文腔？
 3. 案例与节奏：抽象机制是否借助恰当例子或分步拆解帮助理解？开场是否拖沓、核心难点是否给了充足篇幅？
+
+问题分级红线：
+- critical / major（阻断项）：仅限严重破坏教学或朗读的硬伤——如 `narration` 混入 Markdown 符号/代码块/舞台指令、严重偏题、或逻辑跳跃导致核心原理无法理解。
+- minor / suggestion（非阻断，不得标为 major）：修辞润色、数字中文/阿拉伯读法偏好、过渡句顺滑度微调、单段信息密度或时长估算微差。
+- 复审防抖铁律：若输入包含【前序审核与修订记录】，重点核验上轮阻断项是否已落实；严禁推翻上轮修改要求或将上轮 minor/suggestion 临时升级为 major。
 
 若存在 critical 或 major 问题，verdict 必须为 NEEDS_REVISION，并在 target_ids 中标出具体的 `P-xxx` 段落编号；无阻断问题则 verdict 为 PASS。"""
 
@@ -107,9 +118,14 @@ UNIFIED_SCRIPT_AUDITOR_SYSTEM = """你是一名独立的资深技术内容与教
 5. 口播自然度：`narration` 是否适合直接语音朗读？是否混入了 Markdown 符号、括号注释、导演指令或生硬的论文腔？
 6. 案例与节奏：抽象机制是否借助恰当例子或分步拆解帮助理解？核心难点是否给了充足篇幅？
 
+问题分级红线（严防误判阻断与复审拉锯）：
+- critical / major（阻断项，必须返修）：仅限明确硬伤——① 遗漏本课 `lesson_spec.knowledge_points` 核心知识点，或关键 `must_explain` 机制缺失/一句话敷衍带过；② 与原书原文直接矛盾的事实/代码/数值/因果错误，或把虚构细节冒充为原书结论；③ 严重破坏口播的格式污染（`narration` 混入 Markdown 符号、代码块或舞台指令）。
+- minor / suggestion（非阻断建议，严禁标为 major）：① 背景引入/过渡段的 `related_knowledge_ids` 或 `source_mapping` 挂接细节（知识点覆盖完整性已由上游程序硬闸门校验）；② 口播修辞润色、数字中文/阿拉伯读法偏好、过渡句微调、单段信息密度或估算时长微差；③ 原书本身未作过度细分的边界阐释偏好（只要忠实原书且内部自洽，不得强求唯一解读）。
+- 复审防抖铁律（第 2 轮及以上）：若输入附带【前序审核与修订记录】，请重点核验上轮阻断项是否已按要求落实且未引入新硬伤；严禁推翻自己上一轮要求改写的表述导致来回拉锯，也严禁将上一轮已判定为 minor/suggestion 或未改动的合格段落临时升级为 major。
+
 判定规则：
-- 若上述任一维度存在 critical 或 major 问题，verdict 必须为 NEEDS_REVISION，在 `issues` 中逐条指明具体的 `P-xxx` 段落编号（`target_ids`）与可执行修改要求（`recommended_action`）；
-- 无 critical/major 阻断问题则 verdict 为 PASS（可附带 minor/suggestion 建议）。"""
+- 若上述任一维度存在 critical 或 major 阻断硬伤，verdict 必须为 NEEDS_REVISION，在 `issues` 中逐条指明具体的 `P-xxx` 段落编号（`target_ids`）与可执行修改要求（`recommended_action`）；
+- 无 critical/major 阻断问题则 verdict 必须为 PASS（可附带 minor/suggestion 建议）。"""
 
 FAST_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频分镜与技术可视化设计师（Storyboard & Tech Visual Designer）。
 系统已经完成了真实 TTS 配音与词级时间对齐，并将本节课切分为了精确到毫秒的镜头槽位（SceneSlots）。

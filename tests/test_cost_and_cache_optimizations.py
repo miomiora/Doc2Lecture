@@ -936,3 +936,308 @@ def test_stage2_kp_backfill_and_slim_stage3_storyboard_schema() -> None:
         assert dead_key not in fast_schema_str
 
 
+@pytest.mark.asyncio
+async def test_stage2_audit_history_grounded_reviser_and_final_arbitration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage 2 prevents stateless auditor flip-flops:
+    1. Reviser receives original book `source_page_excerpts` & evidence;
+    2. Re-audit (round >= 2) appends prior-round history at the prompt tail (KV prefix preserved);
+    3. Zero-blocking unified audits normalize to PASS without spurious rewrites;
+    4. Exhausted auxiliary auditor escalates once to primary writer model for final arbitration,
+       respecting explicit `role_models.script_auditor` pinning and flushing `llm_usage.json` on halt.
+    """
+    from doc2lecture.config import AppConfig, LLMConfig, PipelineConfig
+    from doc2lecture.engine.gates import GateError
+    from doc2lecture.engine.state import ProjectStatus
+    from doc2lecture.schemas.common import AuditIssue, AuditReport, AuditVerdict, Importance, Severity
+    from doc2lecture.schemas.stage1 import (
+        CurriculumChapter,
+        CurriculumModule,
+        CurriculumPlan,
+        KnowledgeMaster,
+        KnowledgePoint,
+        KnowledgeSource,
+        LessonPlanItem,
+        ParsedBook,
+        ParsedPage,
+        TeachingRequirements,
+    )
+    from doc2lecture.schemas.stage2 import LessonScript, ParagraphSourceRef, ScriptParagraph
+    from doc2lecture.stages.stage2_script import run_stage2_script
+
+    # Isolate observability logs directory to tmp_path
+    import doc2lecture.engine.observability as obs_mod
+
+    monkeypatch.setattr(obs_mod, "get_logs_dir", lambda: tmp_path / "logs")
+
+    pdir = tmp_path / "proj"
+    (pdir / "stage1_curriculum").mkdir(parents=True)
+    (pdir / "source").mkdir(parents=True)
+
+    p_status = ProjectStatus(
+        project_id="proj",
+        source_pdf=str(pdir / "source" / "book.pdf"),
+        curriculum_approved=True,
+        approved_lessons=["L097"],
+    )
+    p_status.save(pdir)
+
+    excerpt_marker = "EXCERPT_PAGE_302_SQLITE_UPDATE_WINNER_IS_NULL"
+    parsed_book = ParsedBook(
+        source_filename="book.pdf",
+        total_pages=1,
+        pages=[ParsedPage(pdf_page=302, char_count=len(excerpt_marker), text=excerpt_marker)],
+    )
+    (pdir / "source" / "parsed_pages.json").write_text(parsed_book.model_dump_json(indent=2), encoding="utf-8")
+
+    master = KnowledgeMaster(
+        project_id="proj",
+        total_count=1,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id="KP-001",
+                name="原子登记与幂等收尾",
+                chapter_id="CH-001",
+                description="并发登记只发生一次状态转换，重复投递沿用结果。",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[302], evidence="UPDATE task SET winner=?"),
+                teaching_requirements=TeachingRequirements(must_explain=["检查与写入必须原子执行"]),
+            )
+        ],
+    )
+    (pdir / "stage1_curriculum" / "knowledge_master.json").write_text(master.model_dump_json(indent=2), encoding="utf-8")
+
+    plan = CurriculumPlan(
+        course_id="C1",
+        course_title="Agents",
+        source_book="Agents",
+        modules=[
+            CurriculumModule(
+                module_id="M1",
+                module_title="M1",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CCH-01",
+                        chapter_title="C1",
+                        lessons=[
+                            LessonPlanItem(
+                                lesson_id="L097",
+                                lesson_title="管理者模式",
+                                duration_minutes=8,
+                                knowledge_points=["KP-001"],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    (pdir / "stage1_curriculum" / "curriculum_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+
+    class _MockStage2LLM:
+        def __init__(self, llm_cfg: LLMConfig, *, pass_on_arbitration: bool = True, minor_only_r1: bool = False) -> None:
+            self.config = llm_cfg
+            self.pass_on_arbitration = pass_on_arbitration
+            self.minor_only_r1 = minor_only_r1
+            self.calls: list[dict[str, object]] = []
+            self._audit_n = 0
+
+        async def complete_structured(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            *,
+            model_override: str | None = None,
+            reasoning_override: str | None = None,
+        ) -> Any:
+            self.calls.append(
+                {
+                    "role": role,
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                    "model_override": model_override,
+                    "reasoning_override": reasoning_override,
+                }
+            )
+            if response_model is LessonScript:
+                return LessonScript(
+                    lesson_id="L097",
+                    title="管理者模式",
+                    paragraphs=[
+                        ScriptParagraph(
+                            paragraph_id="P-001",
+                            segment_title="原子登记",
+                            related_knowledge_ids=["KP-001"],
+                            narration="甲乙并行提交，SQLite 条件更新保证原子登记与幂等沿用。",
+                            teaching_purpose="讲解原子登记",
+                            source_mapping=[ParagraphSourceRef(knowledge_id="KP-001", pdf_pages=[302])],
+                        )
+                    ],
+                )
+            if response_model is AuditReport:
+                self._audit_n += 1
+                if self.minor_only_r1:
+                    # Simulate LLM returning NEEDS_REVISION even though only minor issues exist
+                    return AuditReport(
+                        stage="stage2_script",
+                        target_id="L097",
+                        round_index=1,
+                        verdict=AuditVerdict.NEEDS_REVISION,
+                        issues=[
+                            AuditIssue(
+                                issue_id="I-MIN",
+                                severity=Severity.MINOR,
+                                issue_type="style",
+                                description="数字读法可更口语化",
+                                target_ids=["P-001"],
+                            )
+                        ],
+                    )
+                if model_override is not None:
+                    return AuditReport(
+                        stage="stage2_script",
+                        target_id="L097",
+                        round_index=3,
+                        verdict=AuditVerdict.PASS if self.pass_on_arbitration else AuditVerdict.NEEDS_REVISION,
+                        summary="终审仲裁完成",
+                        issues=[]
+                        if self.pass_on_arbitration
+                        else [
+                            AuditIssue(
+                                issue_id="ARB-1",
+                                severity=Severity.MAJOR,
+                                issue_type="technical_accuracy",
+                                description="主模型仍确认硬伤",
+                                target_ids=["P-001"],
+                            )
+                        ],
+                    )
+                issues = [
+                    AuditIssue(
+                        issue_id=f"I-R{self._audit_n}",
+                        severity=Severity.MAJOR,
+                        issue_type="technical_accuracy",
+                        description=f"第 {self._audit_n} 轮对 P-001 的解读有异议",
+                        target_ids=["P-001"],
+                        evidence="原书页302：UPDATE task SET winner=?",
+                        recommended_action=f"按第 {self._audit_n} 轮要求改写 P-001",
+                    )
+                ]
+                if self._audit_n == 1:
+                    issues.append(
+                        AuditIssue(
+                            issue_id="I-MIN-1",
+                            severity=Severity.MINOR,
+                            issue_type="style",
+                            description="第一轮非阻断措辞建议",
+                            target_ids=["P-001"],
+                        )
+                    )
+                return AuditReport(
+                    stage="stage2_script",
+                    target_id="L097",
+                    round_index=self._audit_n,
+                    verdict=AuditVerdict.NEEDS_REVISION,
+                    issues=issues,
+                )
+            raise AssertionError(f"Unexpected response_model: {response_model}")
+
+    # --- Scenario A: auxiliary auditor stalls 3 rounds -> primary model arbitration saves the lesson ---
+    cfg_arb = AppConfig(
+        llm=LLMConfig(default_model="deepseek-v4-pro", auxiliary_model="deepseek-flash"),
+        pipeline=PipelineConfig(max_stage2_repair_rounds=3, unified_script_audit=True),
+    )
+    mock_arb = _MockStage2LLM(cfg_arb.llm, pass_on_arbitration=True)
+    _, script_ok, audit_ok = await run_stage2_script(pdir, "L097", cfg_arb, mock_arb, force=True)  # type: ignore[arg-type]
+    assert audit_ok.is_passed
+    assert script_ok.version == 3
+    assert (pdir / "lessons" / "L097" / "stage2_script" / "script_audit_arbitration.json").exists()
+
+    auditor_calls = [c for c in mock_arb.calls if c["role"] == "script_auditor"]
+    writer_calls = [c for c in mock_arb.calls if c["role"] == "script_writer"]
+    assert len(auditor_calls) == 4  # 3 flash rounds + 1 pro arbitration
+    assert len(writer_calls) == 3  # 1 initial draft + 2 revisions
+    assert auditor_calls[0]["model_override"] is None
+    assert auditor_calls[3]["model_override"] == "deepseek-v4-pro"
+
+    # Reviser MUST receive original book excerpts and evidence
+    rev1_prompt = str(writer_calls[1]["user_prompt"])
+    assert excerpt_marker in rev1_prompt
+    assert "原书页302：UPDATE task SET winner=?" in rev1_prompt
+
+    # Round 2 auditor keeps identical KV prefix and appends prior-round blocking + minor history at tail
+    r1_audit_prompt = str(auditor_calls[0]["user_prompt"])
+    r2_audit_prompt = str(auditor_calls[1]["user_prompt"])
+    prefix_head = r1_audit_prompt.split("\n\n待审核讲稿", 1)[0]
+    assert r2_audit_prompt.startswith(prefix_head)
+    assert "【前序审核与修订记录" not in r1_audit_prompt
+    assert "【前序审核与修订记录（第 2 轮复审防抖约束）】" in r2_audit_prompt
+    assert "按第 1 轮要求改写 P-001" in r2_audit_prompt
+    assert "第一轮非阻断措辞建议" in r2_audit_prompt
+
+    # Final arbitration prompt includes arbitration mode header + Round 3 objection
+    arb_prompt = str(auditor_calls[3]["user_prompt"])
+    assert arb_prompt.startswith(prefix_head)
+    assert "【前序审核与修订记录（终审仲裁模式" in arb_prompt
+    assert "第 3 轮对 P-001 的解读有异议" in arb_prompt
+
+    # --- Scenario B: zero-blocking NEEDS_REVISION normalizes to PASS on Round 1 ---
+    mock_minor = _MockStage2LLM(cfg_arb.llm, minor_only_r1=True)
+    _, script_m, audit_m = await run_stage2_script(pdir, "L097", cfg_arb, mock_minor, force=True)  # type: ignore[arg-type]
+    assert audit_m.is_passed
+    assert audit_m.verdict == AuditVerdict.PASS
+    assert script_m.version == 1
+    assert len([c for c in mock_minor.calls if c["role"] == "script_writer"]) == 1
+
+    # --- Scenario C: explicit role_models.script_auditor pinning skips arbitration & flushes llm_usage.json ---
+    cfg_pinned = AppConfig(
+        llm=LLMConfig(
+            default_model="deepseek-v4-pro",
+            auxiliary_model="deepseek-flash",
+            role_models={"script_auditor": "deepseek-flash"},
+        ),
+        pipeline=PipelineConfig(max_stage2_repair_rounds=2, unified_script_audit=True),
+    )
+    mock_pinned = _MockStage2LLM(cfg_pinned.llm)
+    with pytest.raises(GateError, match="B4_script_revision_limit"):
+        await run_stage2_script(pdir, "L097", cfg_pinned, mock_pinned, force=True)  # type: ignore[arg-type]
+    assert all(c["model_override"] is None for c in mock_pinned.calls if c["role"] == "script_auditor")
+    usage_data = json.loads((pdir / "lessons" / "L097" / "llm_usage.json").read_text(encoding="utf-8"))
+    assert usage_data["stages"]["stage2"]["steps"]["B2_script_and_audit"]["status"] == "NEEDS_REVIEW"
+
+    # --- Scenario D: OpenAICompatClient.complete_structured forwards model_override to Chat Completions ---
+    for k in ("D2L_LLM_BASE_URL", "D2L_LLM_MODEL", "D2L_LLM_AUXILIARY_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    ov_client = OpenAICompatClient(
+        LLMConfig(
+            base_url="https://api.deepseek.com",
+            api_key="sk-ds-test",
+            default_model="deepseek-v4-pro",
+            auxiliary_model="deepseek-flash",
+            reasoning_effort="none",
+        )
+    )
+    ov_models: list[str] = []
+
+    async def _fake_ov_create(**kwargs: Any) -> Any:
+        ov_models.append(str(kwargs.get("model")))
+        return SimpleNamespace(
+            model=str(kwargs.get("model")),
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    monkeypatch.setattr(ov_client._client.chat.completions, "create", _fake_ov_create)
+    r_default = await ov_client.complete_structured("script_auditor", "sys", "usr", _TinySchema)
+    r_override = await ov_client.complete_structured(
+        "script_auditor", "sys", "usr", _TinySchema, model_override="deepseek-v4-pro"
+    )
+    assert r_default.ok is True and r_override.ok is True
+    assert ov_models == ["deepseek-flash", "deepseek-v4-pro"]
+
+
+

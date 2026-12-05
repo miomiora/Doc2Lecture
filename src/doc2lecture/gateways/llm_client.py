@@ -373,6 +373,9 @@ class LLMGatewayProtocol(Protocol):
         system_prompt: str,
         user_prompt: str,
         response_model: type[TModel],
+        *,
+        model_override: str | None = None,
+        reasoning_override: str | None = None,
     ) -> TModel: ...
 
     async def complete_code(
@@ -917,6 +920,9 @@ class OpenAICompatClient:
         system_prompt: str,
         user_prompt: str,
         response_model: type[TModel],
+        *,
+        model_override: str | None = None,
+        reasoning_override: str | None = None,
     ) -> TModel:
         # Compact JSON Schema saves ~25-35% prompt tokens on every structured call without losing semantics
         schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
@@ -935,7 +941,13 @@ class OpenAICompatClient:
         cfg_init = self._resolve_live_config(role, log_change=False)
         max_attempts = max(1, int(cfg_init.max_retries) + 1)
         for attempt in range(max_attempts):
-            raw_content = await self._chat_call(role=role, messages=messages, want_json=True)
+            raw_content = await self._chat_call(
+                role=role,
+                messages=messages,
+                want_json=True,
+                model=model_override,
+                reasoning_override=reasoning_override,
+            )
             json_str = extract_json_payload(raw_content)
             try:
                 return response_model.model_validate_json(json_str)
