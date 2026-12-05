@@ -109,26 +109,40 @@ def build_stage_runtime_css(style_guide: dict[str, Any] | None = None) -> str:
         "background:var(--d2l-bg);color:var(--d2l-text);"
         "font-family:'Noto Sans SC','Inter',sans-serif;-webkit-font-smoothing:antialiased;}\n"
         ".d2l-stage{position:relative;width:1920px;height:1080px;display:flex;flex-direction:column;overflow:hidden;background:var(--d2l-bg);}\n"
-        ".d2l-dots{position:absolute;inset:0;background-image:radial-gradient(var(--d2l-border) 1.2px,transparent 1.2px);background-size:32px 32px;opacity:.55;pointer-events:none;}\n"
-        ".d2l-bar{position:absolute;top:0;left:0;height:5px;width:0;background:var(--d2l-accent);z-index:10;}\n"
-        ".d2l-header{flex:none;height:165px;padding:42px 88px 8px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;z-index:2;}\n"
+        ".d2l-dots{position:absolute;inset:0;background-image:radial-gradient(var(--d2l-border) 1.2px,transparent 1.2px);background-size:32px 32px;opacity:.55;pointer-events:none;z-index:0;}\n"
+        ".d2l-bar{position:absolute;top:0;left:0;height:5px;width:0;background:var(--d2l-accent);z-index:20;}\n"
+        ".d2l-header{position:relative;flex:none;height:165px;padding:42px 88px 8px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;z-index:3;}\n"
         ".d2l-h1{margin:0;font-size:48px;font-weight:700;line-height:1.2;color:var(--d2l-text);text-align:center;}\n"
         ".d2l-subline{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;}\n"
         ".d2l-sub{font-size:24px;line-height:1.3;color:var(--d2l-text-2);}\n"
         ".d2l-kp{font-family:'JetBrains Mono',monospace;font-size:17px;line-height:22px;color:var(--d2l-accent);"
         "background:var(--d2l-hi-bg);border:1.5px solid #BFDBFE;padding:3px 13px;border-radius:999px;white-space:nowrap;}\n"
-        ".d2l-main{flex:1;max-height:730px;padding:18px 88px;display:flex;align-items:center;justify-content:center;gap:28px;z-index:1;min-height:0;}\n"
+        ".d2l-main{position:relative;flex:1;max-height:730px;padding:18px 88px;display:flex;align-items:center;justify-content:center;gap:28px;z-index:2;min-height:0;}\n"
         ".d2l-footer{flex:none;height:145px;margin-top:auto;}\n"
-        ".d2l-card{background:var(--d2l-card);border:1.5px solid var(--d2l-border);border-radius:18px;"
+        ".d2l-card{position:relative;z-index:5;background:var(--d2l-card);border:1.5px solid var(--d2l-border);border-radius:18px;"
         "box-shadow:0 6px 20px rgba(15,23,42,.06);padding:22px 26px;}\n"
         ".d2l-card.d2l-active{border-color:var(--d2l-accent);background:var(--d2l-hi-bg);box-shadow:0 10px 26px rgba(37,99,235,.12);}\n"
         ".d2l-pill{display:inline-flex;align-items:center;gap:8px;padding:5px 14px;border-radius:999px;"
         "font-size:18px;font-weight:600;line-height:24px;white-space:nowrap;background:var(--d2l-hi-bg);color:var(--d2l-accent);border:1.5px solid #BFDBFE;}\n"
         ".d2l-mono{font-family:'JetBrains Mono',monospace;}\n"
+        ".d2l-canvas{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;}\n"
+        ".d2l-svg-layer{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;}\n"
+        ".d2l-split{position:relative;width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,240px) minmax(0,1fr);align-items:center;gap:28px;z-index:5;}\n"
+        ".d2l-split-mid{position:relative;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;min-width:0;}\n"
+        ".d2l-cols-2{position:relative;width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;gap:48px;z-index:5;}\n"
+        ".d2l-cols-3{position:relative;width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch;gap:28px;z-index:5;}\n"
+        ".d2l-flow{position:relative;width:100%;display:flex;align-items:stretch;justify-content:center;gap:24px;z-index:5;}\n"
+        ".d2l-flow>.d2l-card{flex:1;min-width:0;}\n"
+        ".d2l-grid-2{position:relative;width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;z-index:5;}\n"
+        ".d2l-banner{position:relative;z-index:5;display:inline-flex;align-items:center;justify-content:center;gap:10px;padding:12px 26px;border-radius:14px;"
+        "font-size:22px;font-weight:700;line-height:1.3;background:var(--d2l-hi-bg);border:1.5px solid #BFDBFE;color:var(--d2l-accent);}\n"
     )
 
 
-_USES_RUNTIME_RE = re.compile(r"\bD2L\b|d2l-(?:stage|header|main|footer|card|bar|dots|h1|kp|pill|active)", re.IGNORECASE)
+_USES_RUNTIME_RE = re.compile(
+    r"\bD2L\b|d2l-(?:stage|header|main|footer|card|bar|dots|h1|kp|pill|active|canvas|svg-layer|split|cols-2|cols-3|flow|grid-2|banner)",
+    re.IGNORECASE,
+)
 
 
 def inject_d2l_stage_runtime(html_code: str, style_guide: dict[str, Any] | None = None) -> str:

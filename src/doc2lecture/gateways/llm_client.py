@@ -378,6 +378,8 @@ class LLMGatewayProtocol(Protocol):
         system_prompt: str,
         user_prompt: str,
         expected_tag: str | None = None,
+        *,
+        reasoning_override: str | None = None,
     ) -> str: ...
 
     async def complete_vision_structured(
@@ -936,12 +938,19 @@ class OpenAICompatClient:
         system_prompt: str,
         user_prompt: str,
         expected_tag: str | None = None,
+        *,
+        reasoning_override: str | None = None,
     ) -> str:
         messages = [
             {"role": "system", "content": system_prompt.strip()},
             {"role": "user", "content": user_prompt},
         ]
-        raw = await self._chat_call(role=role, messages=messages, want_json=False)
+        raw = await self._chat_call(
+            role=role,
+            messages=messages,
+            want_json=False,
+            reasoning_override=reasoning_override,
+        )
         return extract_code_payload(raw, expected_tag=expected_tag)
 
     async def complete_vision_structured(

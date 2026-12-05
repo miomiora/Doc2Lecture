@@ -481,3 +481,145 @@ async def test_layout_audit_respects_opaque_card_and_svg_pill_occlusion_while_ca
         await shutdown_browser_pool()
 
 
+@pytest.mark.asyncio
+async def test_layout_primitives_split_passes_and_collision_reports_css_root_cause(tmp_path: Path) -> None:
+    """Built-in .d2l-split/.d2l-split-mid/.d2l-banner primitives pass layout audit; gap:0 + absolute overlay reports root cause."""
+    from visual_render.app import render_html_to_png, shutdown_browser_pool
+    from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+    # Reproduce exact ASSET-008 failure: flex gap:0 two-column + position:absolute center badge
+    broken_html = tmp_path / "broken_split.html"
+    broken_html.write_text(
+        inject_d2l_stage_runtime(
+            """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+            .stage-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;gap:0;}
+            .col{width:40%;}
+            .col .d2l-card{height:280px;}
+            .mid-note{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:6;background:#FFFFFF;border:1.5px solid #E2E8F0;border-radius:14px;padding:12px 20px;font-size:21px;font-weight:700;white-space:nowrap;}
+            </style></head><body>
+            <div class="d2l-stage"><div class="d2l-header"><h1 class="d2l-h1">语义冲突</h1></div>
+            <div class="d2l-main"><div class="stage-wrap" id="stageWrap">
+              <div class="col"><div class="d2l-card" id="cardA">Agent A 重编图片编号</div></div>
+              <div class="col"><div class="d2l-card" id="cardB">Agent B 修改章节引用</div></div>
+              <div class="mid-note" id="midNote">关联：图 ↔ 文</div>
+            </div></div><div class="d2l-footer"></div></div></body></html>"""
+        ),
+        encoding="utf-8",
+    )
+
+    # Same scene built with new standard layout primitives (.d2l-canvas + .d2l-split + .d2l-split-mid + .d2l-banner)
+    clean_split_html = tmp_path / "clean_split.html"
+    clean_split_html.write_text(
+        inject_d2l_stage_runtime(
+            """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+            <div class="d2l-stage">
+              <div class="d2l-dots"></div>
+              <div class="d2l-header"><h1 class="d2l-h1">语义冲突：图文对应失效</h1></div>
+              <div class="d2l-main">
+                <div class="d2l-canvas">
+                  <svg class="d2l-svg-layer" viewBox="0 0 1744 690">
+                    <path d="M 620 260 L 1120 260" fill="none" stroke="#2563EB" stroke-width="3" stroke-dasharray="10 8"/>
+                  </svg>
+                  <div class="d2l-split">
+                    <div class="d2l-card" id="cardA"><h3>Agent A 重编图片编号</h3><p>figures/fig-07 → 12</p></div>
+                    <div class="d2l-split-mid"><div class="d2l-card" id="midNote">关联：图 ↔ 文</div></div>
+                    <div class="d2l-card" id="cardB"><h3>Agent B 修改章节引用</h3><p>chapters/ch-03 仍引用 07</p></div>
+                  </div>
+                  <div class="d2l-banner">合并无文本冲突，但图文对应失效</div>
+                </div>
+              </div>
+              <div class="d2l-footer"></div>
+            </div></body></html>"""
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        with pytest.raises(ValueError) as exc_info:
+            await render_html_to_png(broken_html, tmp_path / "broken_split.png", check_layout=True)
+        err_msg = str(exc_info.value)
+        assert "box collision" in err_msg
+        assert "Root cause:" in err_msg
+        assert "position:absolute" in err_msg
+        assert "gap=0px" in err_msg
+
+        ok_res = await render_html_to_png(clean_split_html, tmp_path / "clean_split.png", check_layout=True)
+        assert ok_res["status"] == "ok"
+    finally:
+        await shutdown_browser_pool()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_fallback_svg_all_visual_types_pass_playwright_audit(tmp_path: Path) -> None:
+    """Universal Level-3 deterministic fallback SVG must pass static XML + real Playwright layout audit across visual types."""
+    from doc2lecture.compilers.visual_templates import render_deterministic_fallback_svg
+    from doc2lecture.engine.gates import validate_svg_code
+    from doc2lecture.schemas.stage3 import AssetSpec
+    from visual_render.app import render_svg_to_png, shutdown_browser_pool
+
+    cases = [
+        AssetSpec(
+            asset_id="FB-001",
+            scene_ids=["SCENE-001"],
+            asset_type="html_anim",
+            visual_type="concept_diagram",
+            title="语义冲突：图文对应失效与共享文件系统并发修改风险分析",
+            description="左侧显示 Agent A 重编图片编号，右侧显示 Agent B 修改章节引用原编号，合并无文本冲突但语义已破坏。",
+            composition="左右分栏",
+            on_screen_text=[
+                "Agent A 重编全书图片编号 07 → 12",
+                "Agent B 修改章节仍引用原编号 fig-07",
+                "Git 合并零文本冲突但语义彻底失效",
+                "需要跨文件引用校验与原子提交保护",
+            ],
+            knowledge_ids=["KP-CH010-047"],
+            duration_ms=25000,
+        ),
+        AssetSpec(
+            asset_id="FB-002",
+            scene_ids=["SCENE-002"],
+            asset_type="html_anim",
+            visual_type="flowchart",
+            title="乐观锁：原子检查版本并写入",
+            description="通过读取版本号、本地修改、提交时校验版本号、冲突回退重试四步避免后写覆盖。",
+            composition="四步横向流程",
+            on_screen_text=["读取当前版本号 v7", "独立编辑本地工作副本", "原子提交校验 version==7", "不一致则拒绝并重新合并"],
+            knowledge_ids=["KP-CH010-048"],
+            duration_ms=22000,
+        ),
+        AssetSpec(
+            asset_id="FB-003",
+            scene_ids=["SCENE-003"],
+            asset_type="html_anim",
+            visual_type="comparison",
+            title="崩溃故障 vs 拜占庭故障深度对比",
+            description="系统性比较显式崩溃与静默语义偏航在检测手段、传播特征与工程容错上的本质差异。",
+            composition="左右对比",
+            on_screen_text=[
+                "崩溃故障：进程退出/超时易探测",
+                "拜占庭故障：返回合法格式但语义错误",
+                "崩溃检测：心跳与退出码即可识别",
+                "拜占庭检测：需语义断言与交叉验证",
+                "崩溃恢复：幂等重试即可恢复",
+                "拜占庭恢复：需隔离上下文并回滚状态",
+            ],
+            knowledge_ids=["KP-CH010-045"],
+            duration_ms=24000,
+        ),
+    ]
+
+    try:
+        for idx, spec in enumerate(cases):
+            svg_code = render_deterministic_fallback_svg("L100", spec)
+            assert validate_svg_code(svg_code) == []
+            svg_path = tmp_path / f"fb_{idx}.svg"
+            png_path = tmp_path / f"fb_{idx}.png"
+            svg_path.write_text(svg_code, encoding="utf-8")
+            res = await render_svg_to_png(svg_path, png_path, check_layout=True)
+            assert res["status"] == "ok"
+            assert png_path.exists() and png_path.stat().st_size > 1000
+    finally:
+        await shutdown_browser_pool()
+
+
+

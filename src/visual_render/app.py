@@ -343,6 +343,50 @@ _LAYOUT_AUDIT_JS = """
     return { left, right, top, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
   }
 
+  function describeCollisionRootCause(aEl, bEl, aRect, bRect) {
+    const chainA = getDomChain(aEl);
+    const chainB = getDomChain(bEl);
+    let lca = document.body;
+    const minLen = Math.min(chainA.length, chainB.length);
+    for (let i = 0; i < minLen; i++) {
+      if (chainA[i] === chainB[i]) lca = chainA[i];
+      else break;
+    }
+    const hints = [];
+    function findAbsHolder(chain) {
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (chain[i] === lca || chain[i] === document.body) break;
+        const pos = window.getComputedStyle(chain[i]).position;
+        if (pos === 'absolute' || pos === 'fixed') return chain[i];
+      }
+      return null;
+    }
+    const absA = findAbsHolder(chainA);
+    const absB = findAbsHolder(chainB);
+    if (absA) hints.push(`${ownerLabel(absA)} uses position:${window.getComputedStyle(absA).position}`);
+    if (absB && absB !== absA) hints.push(`${ownerLabel(absB)} uses position:${window.getComputedStyle(absB).position}`);
+
+    if (lca && lca !== document.body && lca !== document.documentElement) {
+      const lcaSt = window.getComputedStyle(lca);
+      const disp = lcaSt.display || '';
+      if (disp.includes('flex') || disp.includes('grid')) {
+        const colGap = parseFloat(lcaSt.columnGap) || 0;
+        const rowGap = parseFloat(lcaSt.rowGap) || 0;
+        if (colGap < 16 && rowGap < 16) {
+          hints.push(`container ${ownerLabel(lca)} has display:${disp} with gap=${Math.round(Math.max(colGap, rowGap))}px`);
+        }
+      }
+    }
+    const nearHeader = Math.min(aRect.top, bRect.top) < 185 && Math.max(aRect.bottom, bRect.bottom) > 175;
+    if (hints.length > 0) {
+      return `Root cause: ${hints.join('; ')}. Remove position:absolute overlays on cards, place middle labels/banners in dedicated Flex/Grid tracks (e.g. .d2l-split + .d2l-split-mid or .d2l-banner), and use gap >= 24px.`;
+    }
+    if (nearHeader) {
+      return 'Separate header badges from main content cards with explicit vertical spacing (keep cards inside .d2l-main below y=185).';
+    }
+    return 'Separate sibling cards/badges into non-overlapping Flex/Grid tracks with explicit gap >= 24px and avoid overlapping transforms or negative margins.';
+  }
+
   if (!document.body) return null;
 
   const textBoxes = [];
@@ -486,7 +530,10 @@ _LAYOUT_AUDIT_JS = """
         ) {
           continue;
         }
-        return `Visible text collision (${Math.round((inter / minArea) * 100)}% overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). Avoid overlapping watermarks/cards and use Flexbox gap.`;
+        const textHint = (!a.isSvgText && !b.isSvgText)
+          ? describeCollisionRootCause(a.parent, b.parent, a.r, b.r)
+          : 'Avoid overlapping watermarks/cards/SVG labels and keep explicit spacing.';
+        return `Visible text collision (${Math.round((inter / minArea) * 100)}% overlap) between "${a.txt}" (${ownerLabel(a.parent)}) and "${b.txt}" (${ownerLabel(b.parent)}) at (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}). ${textHint}`;
       }
     }
   }
@@ -522,7 +569,8 @@ _LAYOUT_AUDIT_JS = """
         ) {
           continue;
         }
-        return `Card/badge box collision (${Math.round((inter / minArea) * 100)}% overlap) between ${ownerLabel(a.el)} (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}, w=${Math.round(a.r.width)}, h=${Math.round(a.r.height)}) and ${ownerLabel(b.el)} (x=${Math.round(b.r.left)}, y=${Math.round(b.r.top)}). Separate header badges and cards with explicit vertical/horizontal spacing.`;
+        const boxHint = describeCollisionRootCause(a.el, b.el, a.r, b.r);
+        return `Card/badge box collision (${Math.round((inter / minArea) * 100)}% overlap) between ${ownerLabel(a.el)} (x=${Math.round(a.r.left)}, y=${Math.round(a.r.top)}, w=${Math.round(a.r.width)}, h=${Math.round(a.r.height)}) and ${ownerLabel(b.el)} (x=${Math.round(b.r.left)}, y=${Math.round(b.r.top)}, w=${Math.round(b.r.width)}, h=${Math.round(b.r.height)}). ${boxHint}`;
       }
     }
   }

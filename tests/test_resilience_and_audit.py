@@ -1160,6 +1160,175 @@ def test_batch_queue_halts_immediately_on_cuda_oom_without_burning_next_lessons(
         assert any(inc["category"] == "gpu_cuda_oom" for inc in logs_r.json()["incidents"])
 
 
+@pytest.mark.asyncio
+async def test_stage4_repair_escalates_to_medium_reasoning_rewrites_on_repeat_and_uses_level3_template_fallback(
+    tmp_path: Path,
+) -> None:
+    """After 1 failed repair round, Stage 4 escalates reasoning to `medium` (same model), rewrites on repeated collision,
+    discards runaway truncated SVG output, and finally delivers via Level-3 zero-token deterministic template fallback."""
+
+    class _RunawayAndStubbornLLM:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def complete_code(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            expected_tag: str | None = None,
+            *,
+            reasoning_override: str | None = None,
+        ) -> str:
+            self.calls.append(
+                {
+                    "role": role,
+                    "tag": expected_tag,
+                    "prompt": user_prompt,
+                    "reasoning_override": reasoning_override,
+                }
+            )
+            if expected_tag == "html":
+                return (
+                    "<!DOCTYPE html><html><body><div class='d2l-stage'><div id='cardA'>A</div>"
+                    "<div id='midNote'>M</div></div><script>window.renderAt=function(t){};</script></body></html>"
+                )
+            # Level-2 static SVG fallback returns a 600-line truncated runaway SVG (no closing </svg>)
+            repeated_nodes = "\n".join(f'  <circle cx="{i}" cy="300" r="2" fill="#CBD5E1"/>' for i in range(600))
+            return (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">\n'
+                f"{repeated_nodes}\n  <rect x=\"10"
+            )
+
+    class _AlwaysCollideHtmlOkSvgMedia:
+        def __init__(self) -> None:
+            self.rendered_svgs: list[str] = []
+
+        async def render_html_frames(self, **kwargs: Any) -> tuple[Path, str]:
+            raise ValueError(
+                "Layout collision check failed at t=14.174s: Card/badge box collision (50% overlap) "
+                "between div#cardA.d2l-card (x=262, y=386, w=698, h=289) and div#midNote.mid-note (x=871, y=502, w=178, h=56)."
+            )
+
+        async def render_svg(
+            self,
+            lesson_id: str,
+            asset_id: str,
+            svg_code: str,
+            project_assets_dir: Path,
+        ) -> tuple[Path, str]:
+            self.rendered_svgs.append(svg_code)
+            out = project_assets_dir / f"{asset_id}.png"
+            out.write_bytes(b"PNG_LEVEL3_TEMPLATE")
+            return out, f"assets/{asset_id}.png"
+
+    llm = _RunawayAndStubbornLLM()
+    media = _AlwaysCollideHtmlOkSvgMedia()
+    asset = AssetSpec(
+        asset_id="ASSET-008",
+        scene_ids=["SCENE-008"],
+        asset_type="html_anim",
+        visual_type="concept_diagram",
+        title="语义冲突：图文对应失效",
+        description="左右分栏展示 Agent A 重编图片编号与 Agent B 修改章节引用造成的语义冲突。",
+        composition="左右分栏",
+        on_screen_text=["Agent A 重编图片编号", "Agent B 修改章节引用", "合并无文本冲突", "图文对应失效"],
+        knowledge_ids=["KP-CH010-047"],
+        duration_ms=25620,
+    )
+
+    produced = await _produce_single_asset(
+        lesson_id="L100",
+        asset=asset,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=tmp_path / "assets",
+        max_repair_rounds=2,
+        fps=30,
+        llm=llm,  # type: ignore[arg-type]
+        media=media,  # type: ignore[arg-type]
+        force=True,
+    )
+
+    # 1. HTML calls: attempt 0 (none) -> attempt 1 (none, numbered prev_code) -> attempt 2 (medium + clean rewrite!)
+    html_calls = [c for c in llm.calls if c["tag"] == "html"]
+    assert len(html_calls) == 3
+    assert html_calls[0]["reasoning_override"] is None
+    assert html_calls[1]["reasoning_override"] is None
+    assert "001: <!DOCTYPE html>" in html_calls[1]["prompt"]
+    assert html_calls[2]["reasoning_override"] == "medium"
+    assert "请丢弃旧布局方案并从零重构" in html_calls[2]["prompt"]
+    assert "001: <!DOCTYPE html>" not in html_calls[2]["prompt"]
+
+    # 2. Level-2 static SVG fallback: attempt 0 (none) hits runaway truncation -> attempt 1 (medium + discards broken code!)
+    svg_calls = [c for c in llm.calls if c["tag"] == "svg"]
+    assert len(svg_calls) == 2
+    assert svg_calls[0]["reasoning_override"] is None
+    assert svg_calls[1]["reasoning_override"] == "medium"
+    assert "已自动丢弃残缺源码" in svg_calls[1]["prompt"]
+    assert "001: <svg" not in svg_calls[1]["prompt"]
+
+    # 3. Level-3 zero-token deterministic template fallback rescues delivery with zero failures
+    assert produced.render_status == "SUCCESS"
+    assert produced.asset_type == "svg"
+    assert produced.staged_timeline_source_type == "image"
+    assert produced.error_message.startswith("fallback_template_from_html_anim:")
+    assert len(media.rendered_svgs) == 1
+    assert "语义冲突：图文对应失效" in media.rendered_svgs[0]
+
+
+@pytest.mark.asyncio
+async def test_complete_code_reasoning_override_keeps_model_and_lifts_non_thinking_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Escalating visual_coder via reasoning_override='medium' must keep the exact model, enable thinking, and restore 128K cap."""
+    from doc2lecture.stages.stage4_production import _resolve_escalated_reasoning_override
+
+    for eff, expected in [
+        ("none", "medium"),
+        ("low", "medium"),
+        ("medium", "medium"),
+        ("high", None),
+        ("max", None),
+    ]:
+        stub = SimpleNamespace(config=LLMConfig(reasoning_effort=eff, role_reasoning_effort={"visual_coder": eff}))
+        assert _resolve_escalated_reasoning_override(stub) == expected
+
+    cfg = LLMConfig(
+        base_url="https://api.deepseek.com",
+        default_model="deepseek-v4-pro",
+        role_models={"visual_coder": "deepseek-flash"},
+        reasoning_effort="none",
+        role_reasoning_effort={"visual_coder": "none"},
+        max_tokens=131072,
+    )
+    client = OpenAICompatClient(cfg)
+    captured_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_exec(*, role: str, model: str, cfg: LLMConfig, kwargs: dict[str, Any]) -> Any:
+        captured_kwargs.append(dict(kwargs))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="```html\n<!DOCTYPE html><html></html>\n```"))]
+        )
+
+    monkeypatch.setattr(client, "_execute_completion", _fake_exec)
+
+    await client.complete_code("visual_coder", "sys", "usr", expected_tag="html")
+    await client.complete_code("visual_coder", "sys", "usr", expected_tag="html", reasoning_override="medium")
+
+    assert len(captured_kwargs) == 2
+    # Normal call: deepseek-flash, thinking disabled, 16K non-thinking runaway cap
+    assert captured_kwargs[0]["model"] == "deepseek-flash"
+    assert captured_kwargs[0]["max_tokens"] == 16384
+    assert captured_kwargs[0].get("extra_body") == {"thinking": {"type": "disabled"}}
+    # Escalated call: SAME model deepseek-flash, thinking enabled, full 128K cap restored!
+    assert captured_kwargs[1]["model"] == "deepseek-flash"
+    assert captured_kwargs[1]["max_tokens"] == 131072
+    assert captured_kwargs[1].get("extra_body") == {"thinking": {"type": "enabled"}}
+    assert captured_kwargs[1].get("reasoning_effort") in ("medium", "high")
+
+
+
 
 
 

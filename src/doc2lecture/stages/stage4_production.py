@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +16,7 @@ from doc2lecture.compilers.visual_templates import (
     is_deterministic_card_eligible,
     render_deterministic_card_html,
     render_deterministic_card_svg,
+    render_deterministic_fallback_svg,
 )
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import (
@@ -219,10 +222,91 @@ async def _audit_asset_visuals(
     return False, feedback
 
 
-def _format_repair_block(prev_code: str, error_feedback: str, lang: str, max_chars: int = 18000) -> str:
-    """Attach exact error diagnostics and line-numbered previous code for surgical LLM self-repair."""
+_ERR_TIME_RE = re.compile(r"\bat t=\d+(?:\.\d+)?s\b")
+_ERR_COORD_RE = re.compile(r"\([^)]*(?:x=|y=|w=|h=|\d+% overlap)[^)]*\)")
+_ERR_LINE_COL_RE = re.compile(r"\bline\s+\d+(?:,\s*column\s+\d+)?\b", re.IGNORECASE)
+_ERR_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?(?:px|%|s)?\b")
+
+
+def _error_signature(error_text: str) -> str:
+    """Normalize layout/validation diagnostics into a stable root-cause signature for repeat detection."""
+    lines = [ln.strip() for ln in (error_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    head = " | ".join(lines[:2])
+    norm = _ERR_TIME_RE.sub("", head)
+    norm = _ERR_COORD_RE.sub("", norm)
+    norm = _ERR_LINE_COL_RE.sub("line N", norm)
+    norm = _ERR_NUM_RE.sub("N", norm)
+    norm = re.sub(r"\s+", " ", norm).strip().lower()
+    return norm[:200]
+
+
+def _is_truncated_or_runaway_code(code: str, error_text: str, lang: str) -> bool:
+    """Detect token-limit truncation or runaway repetition loops so broken output is never fed back."""
+    if not code or not code.strip():
+        return False
+    low_err = (error_text or "").lower()
+    low_code = code.lower()
+    if len(code) > 28000 or len(code.splitlines()) > 450:
+        return True
+    if lang == "svg":
+        if "</svg>" not in low_code:
+            return True
+        if any(tok in low_err for tok in ("unclosed token", "no element found", "premature end")):
+            return True
+    elif lang == "html":
+        if "</html>" not in low_code:
+            return True
+    return False
+
+
+def _resolve_escalated_reasoning_override(llm: Any, target_effort: str = "medium") -> str | None:
+    """Escalate reasoning to `medium` (same model) when 1st repair round fails, without downgrading high/max."""
+    cfg = getattr(llm, "config", None)
+    if cfg is not None and hasattr(cfg, "reasoning_effort_for_role"):
+        try:
+            cur = (cfg.reasoning_effort_for_role("visual_coder") or "").strip().lower()
+            if cur in ("high", "max"):
+                return None
+        except Exception:
+            pass
+    return target_effort
+
+
+def _format_repair_block(
+    prev_code: str,
+    error_feedback: str,
+    lang: str,
+    max_chars: int = 18000,
+    *,
+    force_rewrite: bool = False,
+    truncated_runaway: bool = False,
+) -> str:
+    """Attach exact error diagnostics and either surgical numbered code or a clean-rewrite directive."""
     if not error_feedback:
         return ""
+    if truncated_runaway:
+        line_cap = 140 if lang == "svg" else 200
+        return (
+            f"\n\n【上一次生成发生输出截断或陷入重复代码循环（已自动丢弃残缺源码）】\n{error_feedback}\n\n"
+            f"【必须从零重写极简完整版本】\n"
+            f"- 严禁延续上一次的残缺结构或循环生成大量重复图形/点阵元素；\n"
+            f"- 请将完整代码严格控制在 {line_cap} 行以内，只保留核心卡片、清晰短文字与必要连线，并确保根节点闭合完整。"
+        )
+    if force_rewrite:
+        layout_hint = (
+            "严禁对中间标签/底部横幅使用 position: absolute 叠在卡片上，严禁两栏 gap: 0 贴边；"
+            "左右对照+中栏说明请直接复用 .d2l-split + .d2l-split-mid，结论横幅直接用文档流 .d2l-banner。"
+            if lang == "html"
+            else "请改用更简洁清晰的分栏/网格卡片坐标排布，拉开卡片与文字间距，确保零碰撞、零截断。"
+        )
+        return (
+            f"\n\n【上一轮局部微调后仍触发完全相同的布局/质检报错，请勿沿用旧布局！】\n{error_feedback}\n\n"
+            f"【请丢弃旧布局方案并从零重构】\n"
+            f"- 局部修补已无法解决根因，请彻底更换为更稳健的排版结构重新生成完整可运行源码；\n"
+            f"- {layout_hint}"
+        )
     block = f"\n\n【上一次生成渲染报错（必须修复）】\n{error_feedback}"
     if prev_code.strip():
         lines = prev_code.splitlines()
@@ -289,7 +373,24 @@ async def _produce_single_asset(
             except Exception:
                 pass
 
-    async def _call_code_llm(system_prompt: str, user_prompt: str, expected_tag: str) -> str:
+    try:
+        _cc_params = inspect.signature(llm.complete_code).parameters
+        _supports_reasoning_override = "reasoning_override" in _cc_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _cc_params.values()
+        )
+    except (TypeError, ValueError):
+        _supports_reasoning_override = False
+
+    async def _call_code_llm(
+        system_prompt: str,
+        user_prompt: str,
+        expected_tag: str,
+        *,
+        reasoning_override: str | None = None,
+    ) -> str:
+        extra_kwargs: dict[str, Any] = {}
+        if reasoning_override is not None and _supports_reasoning_override:
+            extra_kwargs["reasoning_override"] = reasoning_override
         try:
             if llm_sem is not None:
                 async with llm_sem:
@@ -298,12 +399,14 @@ async def _produce_single_asset(
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         expected_tag=expected_tag,
+                        **extra_kwargs,
                     )
             return await llm.complete_code(
                 role="visual_coder",
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 expected_tag=expected_tag,
+                **extra_kwargs,
             )
         finally:
             _notify_first_llm()
@@ -438,8 +541,54 @@ async def _produce_single_asset(
                 except Exception as exc:
                     _say(f"⚠ [D1] {asset.asset_id} 模板动效渲染异常，回退大模型生成：{str(exc)[:100]}")
 
+    async def _try_deterministic_template_fallback(orig_type: str, orig_error: str) -> ProducedAsset | None:
+        """Level-3 zero-token deterministic whiteboard SVG fallback guaranteeing collision-free delivery."""
+        if not allow_svg_fallback or not hasattr(media, "render_svg"):
+            return None
+        _say(
+            f"⚠ [D1] {asset.asset_id} ({orig_type}) 静态 SVG 亦未通过，启用零 Token 确定性白板模板终极保底出片..."
+        )
+        svg_file = project_assets_dir / f"{asset.asset_id}.svg"
+        tpl_svg = render_deterministic_fallback_svg(
+            lesson_id=lesson_id,
+            asset=asset,
+            kp_lookup=kp_lookup,
+            style_guide=style_guide,
+        )
+        st_errs = validate_svg_code(tpl_svg, expected_width=asset.width, expected_height=asset.height)
+        if st_errs:
+            _say(f"⚠ [D1] {asset.asset_id} 确定性白板模板静态校验异常：{st_errs[0][:120]}")
+            return None
+        svg_file.write_text(tpl_svg, encoding="utf-8")
+        try:
+            rendered_png, timeline_rel = await media.render_svg(
+                lesson_id=lesson_id,
+                asset_id=asset.asset_id,
+                svg_code=tpl_svg,
+                project_assets_dir=project_assets_dir,
+            )
+            _say(f"✓ [D1] {asset.asset_id} 零 Token 确定性白板模板保底渲染成功（后续可随时在工坊单镜重绘升级）")
+            return ProducedAsset(
+                asset_id=asset.asset_id,
+                scene_ids=asset.scene_ids,
+                asset_type="svg",
+                source_code_path=str(svg_file),
+                rendered_path=str(rendered_png),
+                staged_timeline_source_type="image",
+                staged_timeline_rel_path=timeline_rel,
+                width=asset.width,
+                height=asset.height,
+                duration_ms=asset.duration_ms,
+                render_status="SUCCESS",
+                repair_attempts=max_repair_rounds + 3,
+                error_message=f"fallback_template_from_{orig_type}: {orig_error[:240]}",
+            )
+        except Exception as exc:
+            _say(f"⚠ [D1] {asset.asset_id} 确定性白板模板保底渲染异常：{str(exc)[:140]}")
+            return None
+
     async def _try_static_svg_fallback(orig_type: str, orig_error: str) -> ProducedAsset | None:
-        """Last-resort clean static SVG fallback when dynamic HTML/Remotion fails all code-repair rounds."""
+        """Level-2 clean static SVG fallback when dynamic HTML/Remotion fails all code-repair rounds."""
         if not allow_svg_fallback or not hasattr(media, "render_svg"):
             return None
         _say(
@@ -448,20 +597,39 @@ async def _produce_single_asset(
         svg_file = project_assets_dir / f"{asset.asset_id}.svg"
         fb_code_err = ""
         fb_prev_code = ""
+        fb_prev_sig = ""
         for fb_attempt in range(2):
+            fb_runaway = _is_truncated_or_runaway_code(fb_prev_code, fb_code_err, "svg")
+            fb_sig = _error_signature(fb_code_err)
+            fb_rewrite = bool(fb_attempt >= 1 and fb_prev_sig and fb_sig and fb_sig == fb_prev_sig)
+            fb_reasoning = _resolve_escalated_reasoning_override(llm, "medium") if fb_attempt >= 1 else None
+            if fb_attempt >= 1:
+                if fb_runaway:
+                    _say(
+                        f"⚠ [D1] {asset.asset_id} 保底静态 SVG 检测到输出截断/复读，已丢弃残码"
+                        + ("并开启思考模式（medium，模型不变）重写..." if fb_reasoning else "重写...")
+                    )
+                elif fb_reasoning:
+                    _say(f"[D1] {asset.asset_id} 保底静态 SVG 第 2 次修复：开启思考模式（medium，模型不变）...")
             fb_prompt = (
                 f"{shared_prefix}\n\n"
                 f"当前待制作视觉资产规格（AssetSpec，已降级为清晰静态白板 SVG）：\n{asset_compact}"
-                f"{_format_repair_block(fb_prev_code, fb_code_err, 'svg')}"
+                f"{_format_repair_block(fb_prev_code, fb_code_err, 'svg', force_rewrite=fb_rewrite, truncated_runaway=fb_runaway)}"
             )
             try:
-                svg_code = await _call_code_llm(SVG_VISUAL_CODER_SYSTEM, fb_prompt, "svg")
+                svg_code = await _call_code_llm(
+                    SVG_VISUAL_CODER_SYSTEM,
+                    fb_prompt,
+                    "svg",
+                    reasoning_override=fb_reasoning,
+                )
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
                 fb_code_err = f"保底静态 SVG 生成异常（{type(exc).__name__}）：{exc}"
                 _say(f"⚠ [D1] {asset.asset_id} 保底静态 SVG 第 {fb_attempt + 1} 次 LLM 失败：{str(exc)[:120]}")
                 return None
+            fb_prev_sig = fb_sig
             fb_prev_code = svg_code
             st_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
             if st_errs:
@@ -532,28 +700,49 @@ async def _produce_single_asset(
 
         code_error_feedback = ""
         prev_code = ""
+        prev_error_sig = ""
         last_error = ""
         llm_error_count = 0
+        last_failure_was_llm = False
         for attempt in range(max_repair_rounds + 1):
+            cur_err_sig = _error_signature(code_error_feedback)
+            is_runaway = _is_truncated_or_runaway_code(prev_code, code_error_feedback, "svg")
+            force_rewrite = bool(attempt >= 2 and prev_error_sig and cur_err_sig and cur_err_sig == prev_error_sig)
+            escalated_reasoning = _resolve_escalated_reasoning_override(llm, "medium") if attempt >= 2 else None
             prompt = (
                 f"{shared_prefix}\n\n"
                 f"当前待制作视觉资产规格（AssetSpec）：\n{asset_compact}"
-                f"{_format_repair_block(prev_code, code_error_feedback, 'svg')}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'svg', force_rewrite=force_rewrite, truncated_runaway=is_runaway)}"
             )
 
-            _say(f"[D1] {asset.asset_id} (svg): 调用视觉大模型生成代码中（第 {attempt + 1} 次）...")
+            mode_note = ""
+            if escalated_reasoning:
+                mode_note = "，开启思考模式 medium（模型不变）"
+            if is_runaway:
+                mode_note += "，丢弃截断残码重写"
+            elif force_rewrite:
+                mode_note += "，同错切换重构布局"
+            _say(f"[D1] {asset.asset_id} (svg): 调用视觉大模型生成代码中（第 {attempt + 1} 次{mode_note}）...")
             try:
-                svg_code = await _call_code_llm(SVG_VISUAL_CODER_SYSTEM, prompt, "svg")
+                svg_code = await _call_code_llm(
+                    SVG_VISUAL_CODER_SYSTEM,
+                    prompt,
+                    "svg",
+                    reasoning_override=escalated_reasoning,
+                )
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
                 llm_error_count += 1
+                last_failure_was_llm = True
                 last_error = f"视觉大模型生成 SVG 异常（{type(exc).__name__}）：{exc}"
                 _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次 LLM 失败：{str(exc)[:100]}")
                 if llm_error_count >= 2:
                     break
                 continue
             llm_error_count = 0
+            last_failure_was_llm = False
+            prev_error_sig = cur_err_sig
             prev_code = svg_code
             static_errs = validate_svg_code(svg_code, expected_width=asset.width, expected_height=asset.height)
             if static_errs:
@@ -596,6 +785,11 @@ async def _produce_single_asset(
                 code_error_feedback = f"视觉渲染引擎 (Playwright/SVG) 渲染失败：{exc}"
                 last_error = code_error_feedback
                 _say(f"⚠ [D1] {asset.asset_id} (svg) 第 {attempt + 1} 次渲染/质检失败，自动修复：{str(exc)[:140]}")
+
+        if not last_failure_was_llm:
+            tpl_res = await _try_deterministic_template_fallback("svg", last_error or code_error_feedback)
+            if tpl_res is not None:
+                return tpl_res
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -643,22 +837,39 @@ async def _produce_single_asset(
 
         code_error_feedback = ""
         prev_code = ""
+        prev_error_sig = ""
         last_error = ""
         llm_error_count = 0
         last_failure_was_llm = False
         dur_s = render_ms / 1000.0
         for attempt in range(max_repair_rounds + 1):
+            cur_err_sig = _error_signature(code_error_feedback)
+            is_runaway = _is_truncated_or_runaway_code(prev_code, code_error_feedback, "html")
+            force_rewrite = bool(attempt >= 2 and prev_error_sig and cur_err_sig and cur_err_sig == prev_error_sig)
+            escalated_reasoning = _resolve_escalated_reasoning_override(llm, "medium") if attempt >= 2 else None
             prompt = (
                 f"{shared_prefix}\n\n"
                 f"当前待制作 Pro 动态 HTML 资产规格（总渲染时长 D = {dur_s:.2f}s，fps = {fps}）：\n"
                 f"{asset_compact}\n\n"
                 f"{speech_block}"
-                f"{_format_repair_block(prev_code, code_error_feedback, 'html')}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'html', force_rewrite=force_rewrite, truncated_runaway=is_runaway)}"
             )
 
-            _say(f"[D1] {asset.asset_id} (html_anim): 调用视觉大模型生成动效代码中（第 {attempt + 1} 次）...")
+            mode_note = ""
+            if escalated_reasoning:
+                mode_note = "，开启思考模式 medium（模型不变）"
+            if is_runaway:
+                mode_note += "，丢弃截断残码重写"
+            elif force_rewrite:
+                mode_note += "，同错切换重构布局"
+            _say(f"[D1] {asset.asset_id} (html_anim): 调用视觉大模型生成动效代码中（第 {attempt + 1} 次{mode_note}）...")
             try:
-                html_code = await _call_code_llm(HTML_ANIM_CODER_SYSTEM, prompt, "html")
+                raw_html_code = await _call_code_llm(
+                    HTML_ANIM_CODER_SYSTEM,
+                    prompt,
+                    "html",
+                    reasoning_override=escalated_reasoning,
+                )
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
@@ -671,8 +882,9 @@ async def _produce_single_asset(
                 continue
             llm_error_count = 0
             last_failure_was_llm = False
-            html_code = inject_d2l_stage_runtime(html_code, style_guide)
-            prev_code = html_code
+            prev_error_sig = cur_err_sig
+            prev_code = raw_html_code
+            html_code = inject_d2l_stage_runtime(raw_html_code, style_guide)
             static_errs = validate_html_anim_code(html_code)
             if static_errs:
                 code_error_feedback = "静态 HTML 动效校验未通过：\n- " + "\n- ".join(static_errs)
@@ -724,6 +936,9 @@ async def _produce_single_asset(
             fb_res = await _try_static_svg_fallback("html_anim", last_error or code_error_feedback)
             if fb_res is not None:
                 return fb_res
+            tpl_res = await _try_deterministic_template_fallback("html_anim", last_error or code_error_feedback)
+            if tpl_res is not None:
+                return tpl_res
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -769,21 +984,38 @@ async def _produce_single_asset(
 
         code_error_feedback = ""
         prev_code = ""
+        prev_error_sig = ""
         last_error = ""
         llm_error_count = 0
         last_failure_was_llm = False
         for attempt in range(max_repair_rounds + 1):
+            cur_err_sig = _error_signature(code_error_feedback)
+            is_runaway = _is_truncated_or_runaway_code(prev_code, code_error_feedback, "tsx")
+            force_rewrite = bool(attempt >= 2 and prev_error_sig and cur_err_sig and cur_err_sig == prev_error_sig)
+            escalated_reasoning = _resolve_escalated_reasoning_override(llm, "medium") if attempt >= 2 else None
             prompt = (
                 f"{shared_prefix}\n\n"
                 f"当前待制作 Remotion scene-0.tsx 规格（总时长 {duration_seconds}s = {duration_seconds * fps} 帧，{asset.width}x{asset.height}@{fps}fps）：\n"
                 f"{asset_compact}\n\n"
                 f"{speech_block}"
-                f"{_format_repair_block(prev_code, code_error_feedback, 'tsx')}"
+                f"{_format_repair_block(prev_code, code_error_feedback, 'tsx', force_rewrite=force_rewrite, truncated_runaway=is_runaway)}"
             )
 
-            _say(f"[D1] {asset.asset_id} (remotion): 调用视觉大模型生成 TSX 代码中（第 {attempt + 1} 次）...")
+            mode_note = ""
+            if escalated_reasoning:
+                mode_note = "，开启思考模式 medium（模型不变）"
+            if is_runaway:
+                mode_note += "，丢弃截断残码重写"
+            elif force_rewrite:
+                mode_note += "，同错切换重构布局"
+            _say(f"[D1] {asset.asset_id} (remotion): 调用视觉大模型生成 TSX 代码中（第 {attempt + 1} 次{mode_note}）...")
             try:
-                tsx_code = await _call_code_llm(REMOTION_TSX_CODER_SYSTEM, prompt, "tsx")
+                tsx_code = await _call_code_llm(
+                    REMOTION_TSX_CODER_SYSTEM,
+                    prompt,
+                    "tsx",
+                    reasoning_override=escalated_reasoning,
+                )
             except (asyncio.CancelledError, FatalLLMAuthError):
                 raise
             except Exception as exc:
@@ -796,6 +1028,7 @@ async def _produce_single_asset(
                 continue
             llm_error_count = 0
             last_failure_was_llm = False
+            prev_error_sig = cur_err_sig
             prev_code = tsx_code
             static_errs = validate_remotion_tsx_code(tsx_code)
             if static_errs:
@@ -855,6 +1088,9 @@ async def _produce_single_asset(
             fb_res = await _try_static_svg_fallback("remotion_motion", last_error or code_error_feedback)
             if fb_res is not None:
                 return fb_res
+            tpl_res = await _try_deterministic_template_fallback("remotion_motion", last_error or code_error_feedback)
+            if tpl_res is not None:
+                return tpl_res
 
         return ProducedAsset(
             asset_id=asset.asset_id,
@@ -1129,11 +1365,16 @@ async def run_stage4_production(
         if "local:ffmpeg+ffprobe" not in d2_fp.engines:
             d2_fp.engines.insert(0, "local:ffmpeg+ffprobe")
 
-    fallback_warnings = [
-        f"{a.asset_id}: 已自动降级为静态白板 SVG 保底出片（{a.error_message}）"
-        for a in produced_list
-        if a.error_message.startswith("fallback_from_")
-    ]
+    fallback_warnings: list[str] = []
+    for a in produced_list:
+        if a.error_message.startswith("fallback_template_from_"):
+            fallback_warnings.append(
+                f"{a.asset_id}: 已启用零 Token 确定性白板模板终极保底出片，可随时在工坊单镜重绘升级（{a.error_message}）"
+            )
+        elif a.error_message.startswith("fallback_from_"):
+            fallback_warnings.append(
+                f"{a.asset_id}: 已自动降级为静态白板 SVG 保底出片（{a.error_message}）"
+            )
     all_warnings = list(qa_report.warning_assessment) + vision_warnings + fallback_warnings
     final_manifest = ProductionManifest(
         project_id=project_dir.name,

@@ -245,6 +245,246 @@ def render_deterministic_card_html(
 </html>"""
 
 
+def _char_visual_units(ch: str) -> float:
+    """Estimate horizontal em-width units for CJK vs ASCII characters to prevent SVG text overflow."""
+    code = ord(ch)
+    if code <= 0x7F:
+        return 0.58 if ch.isupper() or ch in "MW@#%&" else 0.52
+    return 1.02
+
+
+def _truncate_visual_units(raw: str, max_units: float) -> str:
+    txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not txt:
+        return ""
+    units = 0.0
+    out: list[str] = []
+    for ch in txt:
+        u = _char_visual_units(ch)
+        if units + u > max_units:
+            while out and units > max(1.0, max_units - 1.1):
+                units -= _char_visual_units(out.pop())
+            return "".join(out).rstrip("，。；、,.;:- ") + "…"
+        out.append(ch)
+        units += u
+    return "".join(out)
+
+
+def _wrap_visual_lines(raw: str, max_units_per_line: float, max_lines: int) -> list[str]:
+    """Deterministically wrap CJK/mixed text into <= max_lines lines within a safe em-width budget."""
+    txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not txt or max_lines <= 0:
+        return []
+    lines: list[str] = []
+    cur: list[str] = []
+    cur_u = 0.0
+    idx = 0
+    n = len(txt)
+    while idx < n and len(lines) < max_lines:
+        ch = txt[idx]
+        u = _char_visual_units(ch)
+        if cur and cur_u + u > max_units_per_line:
+            if len(lines) == max_lines - 1:
+                rem = "".join(cur) + txt[idx:]
+                lines.append(_truncate_visual_units(rem, max_units_per_line))
+                return lines
+            line_str = "".join(cur).strip()
+            if line_str:
+                lines.append(line_str)
+            cur = []
+            cur_u = 0.0
+            if ch == " ":
+                idx += 1
+                continue
+        cur.append(ch)
+        cur_u += u
+        idx += 1
+    if cur and len(lines) < max_lines:
+        tail = "".join(cur).strip()
+        if idx < n:
+            tail = _truncate_visual_units(tail + txt[idx:], max_units_per_line)
+        if tail:
+            lines.append(tail)
+    return lines
+
+
+_VISUAL_TYPE_LABELS: dict[str, str] = {
+    "title_card": "课程导览",
+    "summary_card": "本课总结",
+    "flowchart": "流程步骤",
+    "sequence": "时序流程",
+    "architecture": "架构图解",
+    "comparison": "对比分析",
+    "concept_diagram": "概念图解",
+    "code_walkthrough": "代码要点",
+    "motion_clip": "核心机制",
+}
+
+
+def render_deterministic_fallback_svg(
+    lesson_id: str,
+    asset: AssetSpec,
+    *,
+    kp_lookup: dict[str, Any] | None = None,
+    style_guide: dict[str, Any] | None = None,
+) -> str:
+    """Universal Level-3 zero-token deterministic whiteboard SVG fallback for ANY visual_type.
+
+    Guarantees 100% XML validity, zero layout collisions, strict 145px bottom subtitle safe zone,
+    and open-source fonts whenever LLM dynamic + static SVG generation cannot converge.
+    """
+    if asset.visual_type in ("title_card", "summary_card"):
+        return render_deterministic_card_svg(
+            lesson_id=lesson_id,
+            asset=asset,
+            kp_lookup=kp_lookup,
+            style_guide=style_guide,
+        )
+
+    pal = resolve_palette(style_guide)
+    accent_colors = [
+        pal["accent_primary"],
+        pal["accent_secondary"],
+        pal["accent_success"],
+        pal["accent_warning"],
+    ]
+
+    type_label = _VISUAL_TYPE_LABELS.get(asset.visual_type, "核心图解")
+    badge_label = f"{lesson_id} · {type_label}"
+    title_txt = _truncate_visual_units(asset.title or lesson_id, 32.0)
+
+    raw_desc = (asset.description or "").split("[动效节拍]")[0].split("【用户人工修改要求")[0].strip()
+    if not raw_desc and kp_lookup:
+        for kid in asset.knowledge_ids or []:
+            kp = kp_lookup.get(kid)
+            if isinstance(kp, dict) and kp.get("description"):
+                raw_desc = str(kp["description"])
+                break
+    desc_lines = _wrap_visual_lines(raw_desc or title_txt, 58.0, 2)
+
+    items = _extract_card_items(asset, kp_lookup, max_items=6, max_chars=46)
+    n = max(1, len(items))
+    is_flow = asset.visual_type in ("flowchart", "sequence") and 2 <= n <= 4
+    is_compare = asset.visual_type == "comparison" and n >= 2
+
+    kp_pill_svg = ""
+    if asset.knowledge_ids:
+        kp_label = _truncate_visual_units(str(asset.knowledge_ids[0]), 16.0)
+        kp_pill_svg = (
+            f'  <rect x="364" y="46" width="236" height="38" rx="19" fill="{pal["background_subtle"]}" stroke="{pal["border_subtle"]}" stroke-width="1.5"/>\n'
+            f'  <text x="482" y="71" text-anchor="middle" font-family="\'JetBrains Mono\', monospace" font-size="17" font-weight="600" fill="{pal["text_secondary"]}">{html.escape(kp_label)}</text>\n'
+        )
+
+    if len(desc_lines) == 1:
+        desc_text_svg = (
+            f'  <text x="136" y="255" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" '
+            f'font-size="23" font-weight="500" fill="{pal["text_secondary"]}">{html.escape(desc_lines[0])}</text>'
+        )
+    else:
+        desc_text_svg = (
+            f'  <text x="136" y="236" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" '
+            f'font-size="22" font-weight="500" fill="{pal["text_secondary"]}">'
+            f'<tspan x="136">{html.escape(desc_lines[0])}</tspan>'
+            f'<tspan x="136" dy="38">{html.escape(desc_lines[1])}</tspan></text>'
+        )
+
+    cards_svg: list[str] = []
+    avail_w = 1728
+
+    if is_flow:
+        gap_x = 64
+        card_w = (avail_w - gap_x * (n - 1)) // n
+        card_h = 380
+        start_y = 400
+        text_fs = 23 if n == 4 else 26
+        max_units = max(8.0, (card_w - 64) / float(text_fs + 2))
+        for idx, item in enumerate(items):
+            x = 96 + idx * (card_w + gap_x)
+            y = start_y
+            ac = accent_colors[idx % len(accent_colors)]
+            lines = _wrap_visual_lines(item, max_units, 3)
+            tspans = "".join(
+                f'<tspan x="{x + 28}"' + ("" if li == 0 else f' dy="{text_fs + 14}"') + f'>{html.escape(ln)}</tspan>'
+                for li, ln in enumerate(lines)
+            )
+            cards_svg.append(
+                f'  <rect x="{x}" y="{y}" width="{card_w}" height="{card_h}" rx="20" '
+                f'fill="{pal["background_card"]}" stroke="{pal["border_subtle"]}" stroke-width="2"/>\n'
+                f'  <rect x="{x}" y="{y}" width="{card_w}" height="8" rx="4" fill="{ac}"/>\n'
+                f'  <rect x="{x + 28}" y="{y + 34}" width="64" height="38" rx="10" fill="{pal["background_highlight"]}" stroke="{ac}" stroke-width="1.5"/>\n'
+                f'  <text x="{x + 60}" y="{y + 60}" text-anchor="middle" font-family="\'JetBrains Mono\', monospace" font-size="20" font-weight="700" fill="{ac}">0{idx + 1}</text>\n'
+                f'  <text x="{x + 28}" y="{y + 132}" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" font-size="{text_fs}" font-weight="700" fill="{pal["text_primary"]}">{tspans}</text>'
+            )
+            if idx < n - 1:
+                ax1 = x + card_w + 12
+                ax2 = x + card_w + gap_x - 20
+                ay = y + card_h // 2
+                cards_svg.append(
+                    f'  <line x1="{ax1}" y1="{ay}" x2="{ax2}" y2="{ay}" stroke="{pal["border_strong"]}" stroke-width="3" stroke-linecap="round"/>\n'
+                    f'  <polygon points="{ax2},{ay - 8} {ax2 + 12},{ay} {ax2},{ay + 8}" fill="{pal["accent_primary"]}"/>'
+                )
+    else:
+        if is_compare:
+            cols = 2
+            rows = (n + 1) // 2
+            gap_x = 56
+            gap_y = 24 if rows >= 3 else 32
+            card_h = 158 if rows >= 3 else (244 if rows == 2 else 400)
+            start_y = 344 if rows >= 3 else (352 if rows == 2 else 390)
+        elif n == 1:
+            cols, rows, gap_x, gap_y, card_h, start_y = 1, 1, 0, 0, 360, 400
+        elif n == 2:
+            cols, rows, gap_x, gap_y, card_h, start_y = 2, 1, 48, 0, 380, 390
+        elif n == 3:
+            cols, rows, gap_x, gap_y, card_h, start_y = 3, 1, 36, 0, 380, 390
+        elif n == 4:
+            cols, rows, gap_x, gap_y, card_h, start_y = 2, 2, 40, 32, 244, 352
+        else:
+            cols, rows, gap_x, gap_y, card_h, start_y = 3, 2, 32, 32, 244, 352
+
+        card_w = (avail_w - gap_x * (cols - 1)) // cols
+        text_fs = 22 if (rows >= 3 or cols >= 3) else 26
+        max_lines = 2 if card_h <= 180 else 3
+        max_units = max(9.0, (card_w - 64) / float(text_fs + 2))
+        text_y_offset = 104 if card_h <= 180 else 118
+
+        for idx, item in enumerate(items):
+            r = idx // cols
+            c = idx % cols
+            x = 96 + c * (card_w + gap_x)
+            y = start_y + r * (card_h + gap_y)
+            ac = (pal["accent_primary"] if c == 0 else pal["accent_secondary"]) if is_compare else accent_colors[idx % len(accent_colors)]
+            tag_txt = ("A" if c == 0 else "B") + str(r + 1) if is_compare else f"0{idx + 1}"
+            lines = _wrap_visual_lines(item, max_units, max_lines)
+            tspans = "".join(
+                f'<tspan x="{x + 28}"' + ("" if li == 0 else f' dy="{text_fs + 14}"') + f'>{html.escape(ln)}</tspan>'
+                for li, ln in enumerate(lines)
+            )
+            cards_svg.append(
+                f'  <rect x="{x}" y="{y}" width="{card_w}" height="{card_h}" rx="18" '
+                f'fill="{pal["background_card"]}" stroke="{pal["border_subtle"]}" stroke-width="2"/>\n'
+                f'  <rect x="{x + 28}" y="{y + 24}" width="60" height="36" rx="10" fill="{pal["background_highlight"]}" stroke="{ac}" stroke-width="1.5"/>\n'
+                f'  <text x="{x + 58}" y="{y + 49}" text-anchor="middle" font-family="\'JetBrains Mono\', monospace" font-size="19" font-weight="700" fill="{ac}">{html.escape(tag_txt)}</text>\n'
+                f'  <text x="{x + 28}" y="{y + text_y_offset}" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" font-size="{text_fs}" font-weight="700" fill="{pal["text_primary"]}">{tspans}</text>'
+            )
+
+    cards_block = "\n".join(cards_svg)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">\n'
+        f'  <rect x="0" y="0" width="1920" height="1080" fill="{pal["background_primary"]}"/>\n'
+        f'  <rect x="0" y="0" width="1920" height="6" fill="{pal["accent_primary"]}"/>\n'
+        f'  <rect x="96" y="46" width="252" height="38" rx="19" fill="{pal["background_highlight"]}" stroke="#BFDBFE" stroke-width="1.5"/>\n'
+        f'  <text x="222" y="71" text-anchor="middle" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" font-size="18" font-weight="700" fill="{pal["accent_primary"]}">{html.escape(badge_label)}</text>\n'
+        f'{kp_pill_svg}'
+        f'  <text x="96" y="144" font-family="\'Noto Sans SC\', \'Inter\', sans-serif" font-size="44" font-weight="700" fill="{pal["text_primary"]}">{html.escape(title_txt)}</text>\n'
+        f'  <rect x="96" y="186" width="1728" height="122" rx="18" fill="{pal["background_card"]}" stroke="{pal["border_subtle"]}" stroke-width="2"/>\n'
+        f'  <rect x="96" y="186" width="10" height="122" rx="5" fill="{pal["accent_primary"]}"/>\n'
+        f'{desc_text_svg}\n'
+        f'{cards_block}\n'
+        '</svg>'
+    )
+
+
 def render_deterministic_card_svg(
     lesson_id: str,
     asset: AssetSpec,
