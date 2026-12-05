@@ -3417,6 +3417,9 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         enable_vision_qa=cfg.pipeline.enable_vision_qa,
                         on_status=lambda m: job.log(m, stage="stage4"),
                         enable_deterministic_card_templates=False,
+                        enable_patch_repair=bool(cfg.pipeline.stage4_patch_repair),
+                        repair_reasoning_effort=cfg.pipeline.stage4_repair_reasoning_effort,
+                        svg_fallback_rounds=cfg.pipeline.stage4_svg_fallback_rounds,
                     )
                 if produced.render_status != "SUCCESS":
                     raise RuntimeError(f"单镜重绘失败：{produced.error_message}")

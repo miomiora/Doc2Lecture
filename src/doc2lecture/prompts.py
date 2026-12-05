@@ -176,25 +176,29 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
    - 在 `<script>` 末尾默认调用一次 `window.renderAt(0)` 确保首帧完整可渲染。
 4. **柔和自然的动态感（克制不刺眼、不僵死）**：
    - 依据 `motion_plan` 与口播节奏，按时间分段依次揭示卡片、绘制连线箭头、切换当前讲解节点的柔和蓝色高亮边框与浅蓝底色 `#EFF6FF`；
-   - 全程叠加轻柔的持续动态细节（如连线虚线 `stroke-dashoffset = -(t * 36)` 缓慢流动、柔和圆点沿连线移动、顶部 `4px` 细进度条随 `t / D` 平滑推进），不闪烁、不干扰阅读。
-5. **护眼浅色白板视觉与零碰撞排版硬规范**：
-   - **配色**：画布背景 `#FAF8F5`（可叠加极淡点阵纹理 `#E2E8F0`），卡片背景 `#FFFFFF` + `1.5px solid #E2E8F0` + 轻柔阴影 `0 6px 20px rgba(15, 23, 42, 0.06)`，高亮态边框 `#2563EB` + 浅蓝底 `#EFF6FF`，辅助强调色 `#4F46E5` / `#059669` / `#D97706` / `#DC2626`，主文字 `#1E293B`，次级文字 `#475569`；严禁深黑霓虹风！
-   - **严格三区纵向布局**：使用 `display: flex; flex-direction: column;` 划分页面：
-     * 顶部标题区（高度 `<= 165px`，`padding-top: 44px`）：主标题 + 副标题/知识点胶囊标签纵向自然排布（`gap: 10px`），严禁压到下方卡片；
-     * 主内容区（`flex: 1; max-height: 730px; padding: 20px 88px; display: flex; align-items: center; justify-content: center;`）：所有卡片与图解居中均衡铺开，禁止重心偏向一角留出大块空白；
-     * 底部字幕安全区（`height: 145px` 强制留白，`y: 935 ~ 1080`）：禁止放置任何卡片、标签或说明文字！
-   - **零重叠、零穿模、零空块**：
-     * 严禁在页面放置半透明巨型背景水印文字；
-     * 严禁任何 SVG 圆环/连线穿过顶部标题区（`y < 185`）或穿过任何文字框；
-     * **SVG 连线分层与防盲猜坐标硬规则**：叠加全容器 `<svg>` 连线层时，父容器设 `position: relative`（或直接用 `.d2l-canvas`），`<svg>` 连线层必须置于卡片底层（直接用 `.d2l-svg-layer`，即 `position: absolute; inset: 0; z-index: 1; pointer-events: none;`），而所有内容卡片/胶囊处于 `z-index: 5` 并带不透明背景（`.d2l-card` 已默认自带 `position: relative; z-index: 5;`），确保连线从卡片边缘自然伸出而绝不压在文字上方；若连线需精准对接 Flexbox/Grid 卡片边缘，优先在 `<script>` 初始化时用 `el.getBoundingClientRect()` 动态计算真实坐标生成 `<path d="...">`，禁止使用 `preserveAspectRatio="none"` 盲猜绝对坐标；
-     * **严禁 `gap: 0` 贴边与卡片上叠加 `position: absolute` 浮标**：同级卡片/标签必须使用 Flexbox/Grid + `gap >= 24px`；左右对照中间有连线或中栏说明时，必须预留独立中栏通道（直接复用 `.d2l-split` + `.d2l-split-mid`），底部结论横幅直接放入文档流（`.d2l-banner`），严禁把说明胶囊/结果条用 `position: absolute; left: 50%;` 强压在卡片上方！卡片内边距 `padding >= 20px`，标题与正文 `line-height >= 1.35` 且留出 `gap: 6px`，禁止窄框把中文折成单字（如“调用工/具”）；
-     * 严禁绘制不含文字的空实心色块，每个徽章/标签内的文字颜色与背景色必须高对比清晰可读（浅底配 `#1E293B` 深字，深底配 `#FFFFFF` 白字）；
-     * 若同一位置切换显示不同卡片，激活新卡片时必须将旧卡片 `opacity` 置为 `0`。
-6. **复用内建白板框架与防碰撞布局原语（大幅压缩代码量与出错率）**：
-   - 渲染器与构建管线已自动提供外框与卡片类：`.d2l-stage` / `.d2l-dots` / `.d2l-bar` / `.d2l-header` / `.d2l-h1` / `.d2l-subline` / `.d2l-kp` / `.d2l-main` / `.d2l-footer` / `.d2l-card` / `.d2l-active` / `.d2l-pill` / `.d2l-banner`；
-   - 已内置经过碰撞验证的主区布局原语：`.d2l-canvas`（垂直主区容器）、`.d2l-svg-layer`（底层连线 SVG）、`.d2l-split` + `.d2l-split-mid`（左卡 + 独立安全中栏通道 + 右卡，专治两栏连线与中栏说明碰撞）、`.d2l-cols-2`（安全双栏 `gap:48px`）、`.d2l-cols-3`（三栏）、`.d2l-flow`（横排等宽流程步进卡片）、`.d2l-grid-2`（2×N 网格）；
-   - 已内置空值安全的 `window.D2L` 动效工具（`D2L.clamp01(x)`、`D2L.easeOut(x)`、`D2L.prog(t, start, dur)`、`D2L.fade(el, t, start, dur)`、`D2L.reveal(el, t, start, dy, dur)`、`D2L.focus(el, active)`、`D2L.bar(el, t, D)`、`D2L.dash(el, t, speed)`、`D2L.mix(hexA, hexB, w)`）。
-   - 请直接复用上述布局原语与 `window.D2L`（无需重复手写整套 CSS reset、点阵背景和缓动工具函数），只补充本镜头专用的少量样式与业务图解；代码精炼紧凑（总代码量控制在 220 行以内），只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
+   - 全程叠加轻柔的持续动态细节（如连线虚线 `stroke-dashoffset = -(t * 36)` 缓慢流动、柔和圆点沿连线移动、顶部细进度条 `D2L.bar(bar, t, D)` 平滑推进），不闪烁、不干扰阅读。
+5. **必须基于内建白板框架骨架编写（构建管线会自动注入框架 CSS 与 `window.D2L`，你只写本镜头专用部分）**：
+   ```html
+   <!DOCTYPE html><html><head><meta charset="UTF-8"><style>/* 仅本镜头专用类，单行紧凑写法 */</style></head>
+   <body><div class="d2l-stage"><div class="d2l-dots"></div><div class="d2l-bar" id="bar"></div>
+   <div class="d2l-header"><h1 class="d2l-h1">主标题</h1><div class="d2l-subline"><span class="d2l-kp">KP-ID</span><span class="d2l-sub">副标题</span></div></div>
+   <div class="d2l-main"><div class="d2l-canvas">本镜头图解（卡片用 .d2l-card）</div></div>
+   <div class="d2l-footer"></div></div>
+   <script>(function(){var D=总时长;var bar=document.getElementById('bar');
+   window.renderAt=function(t){D2L.bar(bar,t,D);/* 用 D2L.reveal / D2L.fade / D2L.focus 驱动 */};window.renderAt(0);})();</script></body></html>
+   ```
+   - 框架已提供（三区布局、配色、字体、碰撞安全间距均已调好）：`.d2l-stage` / `.d2l-dots` / `.d2l-bar` / `.d2l-header`（标题区 ≤165px）/ `.d2l-h1` / `.d2l-subline` / `.d2l-sub` / `.d2l-kp` / `.d2l-main`（主内容区 y:190~910）/ `.d2l-footer`（底部字幕安全区 145px 留白）/ `.d2l-card` / `.d2l-active`（蓝色高亮态）/ `.d2l-pill` / `.d2l-banner` / `.d2l-mono`；
+   - 防碰撞布局原语：`.d2l-canvas`（主区垂直容器）、`.d2l-svg-layer`（底层连线 SVG，z-index:1）、`.d2l-split` + `.d2l-split-mid`（左卡 + 独立中栏通道 + 右卡）、`.d2l-cols-2`、`.d2l-cols-3`、`.d2l-flow`（横排等宽步进卡片）、`.d2l-grid-2`（2×N 网格）；
+   - 配色 CSS 变量：`--d2l-bg` `--d2l-card` `--d2l-subtle` `--d2l-hi-bg` `--d2l-border` `--d2l-accent`(#2563EB) `--d2l-accent-2`(#4F46E5) `--d2l-success`(#059669) `--d2l-warn`(#D97706) `--d2l-danger`(#DC2626) `--d2l-text`(#1E293B) `--d2l-text-2`(#475569) `--d2l-muted`；
+   - `window.D2L`：`clamp01(x)`、`easeOut(x)`、`easeInOut(x)`、`prog(t,start,dur)`、`fade(el,t,start,dur)`、`reveal(el,t,start,dy,dur)`、`focus(el,active)`、`bar(el,t,D)`、`dash(el,t,speed)`、`mix(hexA,hexB,w)`；
+   - **严禁重复定义**：不要重写 `* / html / body` reset、任何 `.d2l-*` 类的样式，不要自定义 `clamp01 / easeOut / prog` 等缓动函数（直接调用 `D2L.*`）；
+   - 代码精炼：CSS 单行紧凑书写、不写注释、重复结构用 JS 数组循环生成；总代码量控制在 160 行以内。
+6. **零碰撞排版硬规范**（违反会被 Playwright 布局质检拦截）：
+   - 严禁半透明巨型背景水印文字、严禁不含文字的空实心色块；徽章/标签文字与底色高对比（浅底深字、深底白字）；
+   - 连线 SVG 必须放在 `.d2l-svg-layer`（卡片底层），内容卡片带不透明背景；需要精准对接卡片边缘时，在 `<script>` 初始化用 `getBoundingClientRect()` 计算坐标生成 `<path d>`，禁止 `preserveAspectRatio="none"` 盲猜坐标；连线严禁穿过标题区（y < 185）或任何文字框；
+   - 同级卡片用 Flex/Grid + `gap >= 24px`，严禁 `gap: 0` 贴边；严禁用 `position: absolute` 把说明胶囊/结果条叠压在卡片上（中栏说明用 `.d2l-split-mid`，结论横幅放文档流 `.d2l-banner`）；卡片内文字不得窄框折成单字；
+   - 同一位置切换不同卡片时，旧卡片 `opacity` 必须置 0。
+7. 只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
 
 REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程师（Remotion Motion Graphics Engineer）。
 你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）与护眼浅色白板视觉规范（course_style_guide），编写一个**可直接放进 Remotion 工程 `scene-0.tsx` 渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。

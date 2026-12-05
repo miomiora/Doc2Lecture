@@ -269,7 +269,8 @@ NON_THINKING_ROLE_MAX_TOKENS: dict[str, int] = {
     "script_writer": 32768,
     "script_auditor": 16384,
     "storyboard_designer": 32768,
-    "visual_coder": 16384,
+    # Legit HTML/SVG/TSX visuals are 2k-7k tokens; anything past ~10K is already >30K chars (treated as runaway).
+    "visual_coder": 10240,
     "visual_qa": 8192,
 }
 
@@ -468,6 +469,12 @@ class PipelineConfig(BaseModel):
     unified_script_audit: bool = True
     enable_deterministic_card_templates: bool = True
     stage4_cache_warmup: bool = True
+    # Stage 4 repair rounds ask for SEARCH/REPLACE patches instead of full regeneration (~80% fewer output tokens).
+    stage4_patch_repair: bool = True
+    # Reasoning effort to escalate to on the last repair round ("none" = never re-enable thinking; e.g. "medium").
+    stage4_repair_reasoning_effort: str = "none"
+    # Max LLM static-SVG fallback attempts before Level-3 0-token deterministic whiteboard template (0 = template immediately).
+    stage4_svg_fallback_rounds: int = 1
     default_transition_type: Literal["cut", "fade"] = "fade"
     default_transition_ms: int = 300
     max_scene_seconds_fast: float = 24.0

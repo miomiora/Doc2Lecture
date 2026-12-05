@@ -62,6 +62,8 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -74,7 +76,7 @@ def test_per_role_reasoning_effort_max_tokens_and_vendor_mapping(monkeypatch: py
     assert cfg.reasoning_effort_for_role("book_analyst") == "none"
 
     assert cfg.max_tokens == 131072
-    assert cfg.max_tokens_for_role("visual_coder") == 16384
+    assert cfg.max_tokens_for_role("visual_coder") == 10240
     assert cfg.max_tokens_for_role("script_auditor") == 16384
     assert cfg.max_tokens_for_role("script_writer") == 32768
     assert cfg.max_tokens_for_role("curriculum_architect") == 65536
@@ -155,6 +157,8 @@ def test_deepseek_rmb_cost_estimator_matches_official_rates() -> None:
 async def test_llm_client_reasoning_tokens_compact_schema_and_400_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for k in ("D2L_VISUAL_LLM_BASE_URL", "D2L_VISUAL_LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
     # 1. DeepSeek call sends reasoning_effort + extra_body, uses compact JSON schema, and records reasoning_tokens + cost
     ds_cfg = LLMConfig(
         base_url="https://api.deepseek.com",
@@ -564,6 +568,8 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
     ):
         monkeypatch.setenv(k, "")
         monkeypatch.delenv(k, raising=False)
@@ -592,7 +598,7 @@ def test_settings_api_persists_and_propagates_cost_optimization_controls(
     assert loaded.llm.reasoning_effort_for_role("script_writer") == "low"
     assert loaded.llm.reasoning_effort_for_role("visual_coder") == "none"
     assert loaded.llm.max_tokens == 131072
-    assert loaded.llm.max_tokens_for_role("visual_coder") == 16384  # non-thinking runaway guard
+    assert loaded.llm.max_tokens_for_role("visual_coder") == 10240  # non-thinking runaway guard
     assert loaded.llm.max_tokens_for_role("script_writer") == 131072  # thinking ("low") gets full 128K
     assert loaded.pipeline.unified_script_audit is True
     assert loaded.pipeline.enable_deterministic_card_templates is True
@@ -611,6 +617,8 @@ async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinkin
         "D2L_LLM_REASONING_EFFORT",
         "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
         "D2L_LLM_MAX_TOKENS",
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -651,11 +659,11 @@ async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinkin
 
     monkeypatch.setattr(client._client.chat.completions, "create", _fake_create)
 
-    # 1. Non-thinking mode: starts at 16384 guardrail -> parses [1, 8192] -> succeeds at 8192 -> cached at 8192!
+    # 1. Non-thinking mode: starts at 10240 guardrail -> parses [1, 8192] -> succeeds at 8192 -> cached at 8192!
     out1 = await client.complete_code("visual_coder", "sys", "usr1", expected_tag="svg")
     out2 = await client.complete_code("visual_coder", "sys", "usr2", expected_tag="svg")
     assert out1 == "<svg>ok</svg>" and out2 == "<svg>ok</svg>"
-    assert [m for m, _ in seen] == [16384, 8192, 8192]
+    assert [m for m, _ in seen] == [10240, 8192, 8192]
     assert all("reasoning_effort" not in eb for _, eb in seen)
 
     # 2. Switch live to thinking=enabled ("low"): full 128K ceiling tries 131072 -> ladder steps down to 65536!
@@ -669,3 +677,189 @@ async def test_llm_client_auto_discovers_provider_max_tokens_ceiling_per_thinkin
     out3 = await client.complete_code("visual_coder", "sys", "usr3", expected_tag="svg")
     assert out3 == "<svg>ok</svg>"
     assert [m for m, _ in seen[3:]] == [131072, 65536]
+
+
+@pytest.mark.asyncio
+async def test_stage4_patch_repair_fallback_cache_and_runaway_precision(tmp_path: Path) -> None:
+    """Verify Stage 4 token-saving optimizations:
+    1. SEARCH/REPLACE patch repair fixes layout collision in ~10 lines without full regeneration or thinking escalation;
+    2. Malformed patches failing static validation are discarded without corrupting prev_code;
+    3. 550-line valid closed HTML is NOT falsely discarded as runaway, while 50+ repeated nodes or truncated TSX ARE;
+    4. SVG fallback scenes are cached on force=False (0 LLM calls on recompose) and upgraded cleanly on force=True.
+    """
+    from doc2lecture.stages.stage4_production import (
+        _apply_search_replace_patch,
+        _is_asset_cached_on_disk,
+        _is_truncated_or_runaway_code,
+    )
+
+    # 1. Direct unit checks on _apply_search_replace_patch (exact, CRLF, stripped-indent, numbered-line tolerance)
+    orig_html = (
+        "<!DOCTYPE html>\n<html>\n<body>\n"
+        "  <div class='d2l-stage'>\n    <div id='a' style='top:950px'>Hi</div>\n  </div>\n"
+        "  <script>window.renderAt=function(t){};</script>\n</body>\n</html>"
+    )
+    patch_txt = (
+        "<<<<<<< SEARCH\r\n"
+        "005:     <div id='a' style='top:950px'>Hi</div>\r\n"
+        "=======\r\n"
+        "    <div id='a' style='top:420px'>Hi</div>\r\n"
+        ">>>>>>> REPLACE"
+    )
+    patched = _apply_search_replace_patch(orig_html, patch_txt)
+    assert patched is not None
+    assert "top:420px" in patched and "top:950px" not in patched
+
+    # 2. Precision of _is_truncated_or_runaway_code
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu", "nu", "xi"]
+    valid_550_lines = (
+        "<!DOCTYPE html><html><head><style>\n"
+        + "\n".join(f".{words[i % len(words)]}-{words[(i * 3) % len(words)]} {{ padding: {10 + (i % 7)}px; }}" for i in range(180))
+        + "\n</style></head><body>\n"
+        + "\n".join(f"<section id='{words[i % len(words)]}_{words[(i * 5) % len(words)]}'>Module {words[i % len(words)]}</section>" for i in range(180))
+        + "\n<script>\n"
+        + "\n".join(f"var {words[i % len(words)]}_{words[(i * 7) % len(words)]} = '{words[(i * 2) % len(words)]}';" for i in range(200))
+        + "\nwindow.renderAt=function(t){};\n</script></body></html>"
+    )
+    assert len(valid_550_lines.splitlines()) > 550
+    assert _is_truncated_or_runaway_code(valid_550_lines, "Layout collision check failed", "html") is False
+
+    looped_closed_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">\n'
+        + "\n".join(f'  <circle cx="{i}" cy="300" r="2" fill="#CBD5E1"/>' for i in range(55))
+        + "\n</svg>"
+    )
+    assert _is_truncated_or_runaway_code(looped_closed_svg, "", "svg") is True
+    assert _is_truncated_or_runaway_code("import { AbsoluteFill } from 'remotion';\nfunction X(){", "", "tsx") is True
+
+    # 3. End-to-end _produce_single_asset patch repair (default: thinking stays disabled, static gate guards bad patch)
+    class _PatchRepairLLM:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str | None, str | None]] = []
+
+        async def complete_code(
+            self,
+            role: str,
+            system_prompt: str,
+            user_prompt: str,
+            expected_tag: str | None = None,
+            *,
+            reasoning_override: str | None = None,
+        ) -> str:
+            self.calls.append((expected_tag, reasoning_override))
+            if expected_tag == "html" and len(self.calls) == 1:
+                return orig_html
+            if expected_tag == "patch":
+                return (
+                    "<<<<<<< SEARCH\n"
+                    "    <div id='a' style='top:950px'>Hi</div>\n"
+                    "=======\n"
+                    "    <div id='a' style='top:420px'>Hi</div>\n"
+                    ">>>>>>> REPLACE"
+                )
+            raise AssertionError(f"Unexpected LLM call: {expected_tag}")
+
+    class _CollideAt950Media:
+        async def render_html_frames(self, **kwargs: Any) -> tuple[Path, str]:
+            if "top:950px" in kwargs["html_code"]:
+                raise ValueError("Subtitle safe-zone intrusion: y=950 > 935px")
+            out_dir = kwargs["project_assets_dir"] / f"{kwargs['asset_id']}_frames"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (kwargs["project_assets_dir"] / f"{kwargs['asset_id']}_preview.png").write_bytes(b"PNG")
+            for idx in range(1, 95):
+                (out_dir / f"frame_{idx:05d}.png").write_bytes(b"PNG")
+            return out_dir, f"assets/{kwargs['asset_id']}_frames/frame_%05d.png"
+
+    spec = AssetSpec(
+        asset_id="ASSET-010",
+        scene_ids=["SCENE-010"],
+        asset_type="html_anim",
+        visual_type="concept_diagram",
+        title="Patch Test",
+        description="Test surgical patch",
+        duration_ms=3000,
+    )
+    patch_llm = _PatchRepairLLM()
+    assets_dir = tmp_path / "patch_assets"
+    res = await _produce_single_asset(
+        lesson_id="L010",
+        asset=spec,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=assets_dir,
+        max_repair_rounds=2,
+        fps=30,
+        llm=patch_llm,  # type: ignore[arg-type]
+        media=_CollideAt950Media(),  # type: ignore[arg-type]
+        force=True,
+    )
+    assert res.render_status == "SUCCESS"
+    assert res.repair_attempts == 1
+    assert patch_llm.calls == [("html", None), ("patch", None)]
+    assert _is_asset_cached_on_disk(spec, assets_dir, 30) is True
+
+    # 4. Cached fallback SVG is reused with 0 LLM calls on force=False, and upgraded on force=True
+    fb_dir = tmp_path / "fb_assets"
+
+    class _AlwaysFailHtmlLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_code(self, *args: Any, **kwargs: Any) -> str:
+            self.calls += 1
+            return orig_html
+
+    class _AlwaysFailHtmlOkSvgMedia:
+        async def render_html_frames(self, **kwargs: Any) -> tuple[Path, str]:
+            raise ValueError("Persistent collision")
+
+        async def render_svg(self, lesson_id: str, asset_id: str, svg_code: str, project_assets_dir: Path) -> tuple[Path, str]:
+            out = project_assets_dir / f"{asset_id}.png"
+            out.write_bytes(b"PNG_FB")
+            return out, f"assets/{asset_id}.png"
+
+    fb_llm = _AlwaysFailHtmlLLM()
+    fb_res = await _produce_single_asset(
+        lesson_id="L010",
+        asset=spec,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=fb_dir,
+        max_repair_rounds=1,
+        fps=30,
+        llm=fb_llm,  # type: ignore[arg-type]
+        media=_AlwaysFailHtmlOkSvgMedia(),  # type: ignore[arg-type]
+        force=True,
+        svg_fallback_rounds=0,  # Jump straight to 0-token Level-3 deterministic template on HTML exhaustion
+    )
+    assert fb_res.render_status == "SUCCESS"
+    assert fb_res.asset_type == "svg"
+    assert fb_res.error_message.startswith("fallback_template_from_html_anim:")
+    assert fb_llm.calls == 2  # Only initial + 1 repair; 0 LLM calls spent on SVG fallback!
+    assert _is_asset_cached_on_disk(spec, fb_dir, 30) is True
+
+    # Recompose / resume (`force=False`) must reuse the fallback SVG with ZERO LLM calls
+    calls_before = fb_llm.calls
+    reused = await _produce_single_asset(
+        lesson_id="L010",
+        asset=spec,
+        scene=None,
+        timing_cues="",
+        kp_lookup={},
+        style_guide={},
+        project_assets_dir=fb_dir,
+        max_repair_rounds=1,
+        fps=30,
+        llm=fb_llm,  # type: ignore[arg-type]
+        media=_AlwaysFailHtmlOkSvgMedia(),  # type: ignore[arg-type]
+        force=False,
+    )
+    assert reused.render_status == "SUCCESS"
+    assert reused.asset_type == "svg"
+    assert reused.error_message.startswith("fallback_template_from_html_anim:")
+    assert fb_llm.calls == calls_before
+

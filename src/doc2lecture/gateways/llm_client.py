@@ -106,6 +106,9 @@ def extract_json_payload(raw_text: str) -> str:
 
 def extract_code_payload(raw_text: str, expected_tag: str | None = None) -> str:
     cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
+    if expected_tag == "patch":
+        # SEARCH/REPLACE repair patches: keep raw text (may span several fenced blocks).
+        return cleaned
     if expected_tag == "svg":
         start = cleaned.lower().find("<svg")
         end = cleaned.lower().rfind("</svg>")

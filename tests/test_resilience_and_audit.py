@@ -563,6 +563,7 @@ async def test_stage4_html_anim_passes_prev_code_on_repair_and_falls_back_to_svg
         llm=llm,  # type: ignore[arg-type]
         media=_FailingFramesOkSvgMedia(),  # type: ignore[arg-type]
         force=True,
+        enable_patch_repair=False,
     )
     assert produced.render_status == "SUCCESS"
     assert produced.asset_type == "svg"
@@ -1188,7 +1189,8 @@ async def test_stage4_repair_escalates_to_medium_reasoning_rewrites_on_repeat_an
                     "reasoning_override": reasoning_override,
                 }
             )
-            if expected_tag == "html":
+            if expected_tag in ("html", "patch"):
+                # Patch-mode repair call ignoring the SEARCH/REPLACE format and returning a full document again
                 return (
                     "<!DOCTYPE html><html><body><div class='d2l-stage'><div id='cardA'>A</div>"
                     "<div id='midNote'>M</div></div><script>window.renderAt=function(t){};</script></body></html>"
@@ -1250,14 +1252,19 @@ async def test_stage4_repair_escalates_to_medium_reasoning_rewrites_on_repeat_an
         llm=llm,  # type: ignore[arg-type]
         media=media,  # type: ignore[arg-type]
         force=True,
+        repair_reasoning_effort="medium",
     )
 
-    # 1. HTML calls: attempt 0 (none) -> attempt 1 (none, numbered prev_code) -> attempt 2 (medium + clean rewrite!)
-    html_calls = [c for c in llm.calls if c["tag"] == "html"]
+    # 1. HTML calls: attempt 0 (full) -> attempt 1 (patch mode, unnumbered prev_code) -> attempt 2 (medium + clean rewrite!)
+    html_calls = [c for c in llm.calls if c["tag"] in ("html", "patch")]
     assert len(html_calls) == 3
+    assert html_calls[0]["tag"] == "html"
     assert html_calls[0]["reasoning_override"] is None
+    assert html_calls[1]["tag"] == "patch"
     assert html_calls[1]["reasoning_override"] is None
-    assert "001: <!DOCTYPE html>" in html_calls[1]["prompt"]
+    assert "<<<<<<< SEARCH" in html_calls[1]["prompt"]
+    assert "<!DOCTYPE html>" in html_calls[1]["prompt"]
+    assert html_calls[2]["tag"] == "html"
     assert html_calls[2]["reasoning_override"] == "medium"
     assert "请丢弃旧布局方案并从零重构" in html_calls[2]["prompt"]
     assert "001: <!DOCTYPE html>" not in html_calls[2]["prompt"]
@@ -1293,6 +1300,9 @@ async def test_complete_code_reasoning_override_keeps_model_and_lifts_non_thinki
     ]:
         stub = SimpleNamespace(config=LLMConfig(reasoning_effort=eff, role_reasoning_effort={"visual_coder": eff}))
         assert _resolve_escalated_reasoning_override(stub) == expected
+        # "none"/empty target means the user opted out of repair escalation entirely
+        assert _resolve_escalated_reasoning_override(stub, "none") is None
+        assert _resolve_escalated_reasoning_override(stub, None) is None
 
     cfg = LLMConfig(
         base_url="https://api.deepseek.com",
@@ -1317,9 +1327,9 @@ async def test_complete_code_reasoning_override_keeps_model_and_lifts_non_thinki
     await client.complete_code("visual_coder", "sys", "usr", expected_tag="html", reasoning_override="medium")
 
     assert len(captured_kwargs) == 2
-    # Normal call: deepseek-flash, thinking disabled, 16K non-thinking runaway cap
+    # Normal call: deepseek-flash, thinking disabled, 10K non-thinking runaway cap
     assert captured_kwargs[0]["model"] == "deepseek-flash"
-    assert captured_kwargs[0]["max_tokens"] == 16384
+    assert captured_kwargs[0]["max_tokens"] == 10240
     assert captured_kwargs[0].get("extra_body") == {"thinking": {"type": "disabled"}}
     # Escalated call: SAME model deepseek-flash, thinking enabled, full 128K cap restored!
     assert captured_kwargs[1]["model"] == "deepseek-flash"
