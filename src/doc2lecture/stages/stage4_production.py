@@ -225,7 +225,8 @@ async def _audit_asset_visuals(
 _ERR_TIME_RE = re.compile(r"\bat t=\d+(?:\.\d+)?s\b")
 _ERR_COORD_RE = re.compile(r"\([^)]*(?:x=|y=|w=|h=|\d+% overlap)[^)]*\)")
 _ERR_LINE_COL_RE = re.compile(r"\bline\s+\d+(?:,\s*column\s+\d+)?\b", re.IGNORECASE)
-_ERR_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?(?:px|%|s)?\b")
+_ERR_QUOTED_RE = re.compile(r'"[^"]*"')
+_ERR_NUM_RE = re.compile(r"\d+(?:\.\d+)?(?:px|%|s)?")
 
 
 def _error_signature(error_text: str) -> str:
@@ -236,6 +237,7 @@ def _error_signature(error_text: str) -> str:
     head = " | ".join(lines[:2])
     norm = _ERR_TIME_RE.sub("", head)
     norm = _ERR_COORD_RE.sub("", norm)
+    norm = _ERR_QUOTED_RE.sub('""', norm)
     norm = _ERR_LINE_COL_RE.sub("line N", norm)
     norm = _ERR_NUM_RE.sub("N", norm)
     norm = re.sub(r"\s+", " ", norm).strip().lower()
@@ -325,7 +327,7 @@ def _format_repair_block(
     if force_rewrite:
         layout_hint = (
             "严禁对中间标签/底部横幅使用 position: absolute 叠在卡片上，严禁两栏 gap: 0 贴边；"
-            "左右对照+中栏说明请直接复用 .d2l-split + .d2l-split-mid，结论横幅直接用文档流 .d2l-banner。"
+            ".d2l-canvas 默认是纵向 column，左右双栏必须内嵌 .d2l-cols-2（或左右对照+中栏说明用 .d2l-split + .d2l-split-mid），严禁覆写 .d2l-canvas 导致纵向堆叠越界 y>935，结论横幅直接用文档流 .d2l-banner。"
             if lang == "html"
             else "请改用更简洁清晰的分栏/网格卡片坐标排布，拉开卡片与文字间距，确保零碰撞、零截断。"
         )

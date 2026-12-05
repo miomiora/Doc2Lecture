@@ -188,7 +188,7 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
    window.renderAt=function(t){D2L.bar(bar,t,D);/* 用 D2L.reveal / D2L.fade / D2L.focus 驱动 */};window.renderAt(0);})();</script></body></html>
    ```
    - 框架已提供（三区布局、配色、字体、碰撞安全间距均已调好）：`.d2l-stage` / `.d2l-dots` / `.d2l-bar` / `.d2l-header`（标题区 ≤165px）/ `.d2l-h1` / `.d2l-subline` / `.d2l-sub` / `.d2l-kp` / `.d2l-main`（主内容区 y:190~910）/ `.d2l-footer`（底部字幕安全区 145px 留白）/ `.d2l-card` / `.d2l-active`（蓝色高亮态）/ `.d2l-pill` / `.d2l-banner` / `.d2l-mono`；
-   - 防碰撞布局原语：`.d2l-canvas`（主区垂直容器）、`.d2l-svg-layer`（底层连线 SVG，z-index:1）、`.d2l-split` + `.d2l-split-mid`（左卡 + 独立中栏通道 + 右卡）、`.d2l-cols-2`、`.d2l-cols-3`、`.d2l-flow`（横排等宽步进卡片）、`.d2l-grid-2`（2×N 网格）；
+   - 防碰撞布局原语：`.d2l-canvas`（主区默认纵向 `flex-direction: column` 容器！左右双栏并排必须在其内部嵌套 `.d2l-cols-2` 或 `.d2l-split`，严禁直接覆写 `.d2l-canvas{display:flex}` 漏写 `flex-direction:row` 导致两栏误变上下堆叠撑破底部安全线）、`.d2l-svg-layer`（底层连线 SVG，z-index:1）、`.d2l-split` + `.d2l-split-mid`（左卡 + 独立中栏通道 + 右卡）、`.d2l-cols-2`（安全左右双栏）、`.d2l-cols-3`、`.d2l-flow`（横排等宽步进卡片）、`.d2l-grid-2`（2×N 网格）；
    - 配色 CSS 变量：`--d2l-bg` `--d2l-card` `--d2l-subtle` `--d2l-hi-bg` `--d2l-border` `--d2l-accent`(#2563EB) `--d2l-accent-2`(#4F46E5) `--d2l-success`(#059669) `--d2l-warn`(#D97706) `--d2l-danger`(#DC2626) `--d2l-text`(#1E293B) `--d2l-text-2`(#475569) `--d2l-muted`；
    - `window.D2L`：`clamp01(x)`、`easeOut(x)`、`easeInOut(x)`、`prog(t,start,dur)`、`fade(el,t,start,dur)`、`reveal(el,t,start,dy,dur)`、`focus(el,active)`、`bar(el,t,D)`、`dash(el,t,speed)`、`mix(hexA,hexB,w)`；
    - **严禁重复定义**：不要重写 `* / html / body` reset、任何 `.d2l-*` 类的样式，不要自定义 `clamp01 / easeOut / prog` 等缓动函数（直接调用 `D2L.*`）；

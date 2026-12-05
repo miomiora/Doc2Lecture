@@ -689,8 +689,15 @@ async def test_stage4_patch_repair_fallback_cache_and_runaway_precision(tmp_path
     """
     from doc2lecture.stages.stage4_production import (
         _apply_search_replace_patch,
+        _error_signature,
         _is_asset_cached_on_disk,
         _is_truncated_or_runaway_code,
+    )
+
+    assert _error_signature(
+        'Layout collision check failed at t=20.258s: Subtitle safe-zone intrusion: visible text "4" (div#f4.flow-num) reaches y=1007 > 935px.'
+    ) == _error_signature(
+        'Layout collision check failed at t=20.258s: Subtitle safe-zone intrusion: visible text "返回短引文" (div#f3.flow-num) reaches y=943 > 935px.'
     )
 
     # 1. Direct unit checks on _apply_search_replace_patch (exact, CRLF, stripped-indent, numbered-line tolerance)
