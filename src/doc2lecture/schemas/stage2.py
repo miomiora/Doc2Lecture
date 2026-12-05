@@ -18,6 +18,8 @@ class LessonSpec(BaseModel):
     lesson_title: str
     previous_lesson_title: str | None = None
     next_lesson_title: str | None = None
+    previous_lesson_summary: str = ""
+    next_lesson_preview: str = ""
     duration_minutes: int
     is_optional: bool = False
     learning_objectives: list[str] = Field(default_factory=list)

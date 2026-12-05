@@ -275,7 +275,7 @@ async def run_stage2_script(
         master = KnowledgeMaster.model_validate_json(master_path.read_text(encoding="utf-8"))
         parsed_book = ParsedBook.model_validate_json(parsed_path.read_text(encoding="utf-8"))
 
-        spec = derive_lesson_spec(plan, lesson_id)
+        spec = derive_lesson_spec(plan, lesson_id, master=master, project_dir=project_dir)
         related = derive_related_knowledge(spec, master)
         material = build_material_pack(spec, master, parsed_book)
 
