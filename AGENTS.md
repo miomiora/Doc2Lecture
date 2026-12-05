@@ -17,6 +17,7 @@ All local media engines (Qwen3-TTS, Qwen3-ASR/ForcedAligner, Playwright Chrome, 
   ```bash
   .venv/Scripts/python.exe -m pytest -q
   ```
+  - **Windows sandbox note**: `tests/conftest.py` probes loopback `socketpair` with a 200ms timeout and automatically switches `ProactorEventLoop` to socketless Win32 IOCP wakeup when loopback is blocked, so `pytest` **never hangs** inside restricted Windows sandboxes (and stays completely untouched outside sandboxes). Pure unit tests pass 100% inside the sandbox; the 2 integration tests that execute external `ffmpeg.exe` outside the workspace (`test_local_media_runtime_svg_compose_and_qa_end_to_end`, `test_audio_pipeline_online_tts_disabled_asr_and_pronunciation_cache_invalidation`) need access to the external `ffmpeg` binary (`WinError 5` inside a strict workspace sandbox).
 - **Targeted tests** (fast feedback by area):
   - `tests/test_resilience_and_audit.py` — LLM retries, hot-reload, quota cooldown wake-up, batch queue, CUDA OOM guard, job concurrency, single-instance lock, audit/export
   - `tests/test_cost_and_cache_optimizations.py` — per-role reasoning effort, token caps, KV prefix ordering, Stage 4 deterministic templates, DeepSeek cost estimator
