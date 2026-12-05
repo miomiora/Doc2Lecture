@@ -2,8 +2,9 @@ llm:
   base_url: https://api.deepseek.com
   api_key_env: D2L_LLM_API_KEY
   default_model: deepseek-v4-pro
+  auxiliary_model: deepseek-flash
   role_models:
-    book_analyst: deepseek-flash
+    book_analyst: null
     curriculum_architect: null
     curriculum_auditor: null
     script_writer: null
@@ -12,10 +13,14 @@ llm:
     visual_coder: deepseek-flash
     visual_qa: null
   temperature: 0.2
-  max_tokens: 65536
+  max_tokens: 131072
   timeout_seconds: 360
   max_retries: 2
   structured_mode: auto
+  visual_base_url: null
+  reasoning_effort: none
+  role_reasoning_effort:
+    visual_coder: none
 pipeline:
   chapter_concurrency: 3
   asset_concurrency: 6
@@ -28,10 +33,19 @@ pipeline:
   default_transition_ms: 300
   max_scene_seconds_fast: 24.0
   max_scene_seconds_pro: 36.0
+  stage4_llm_concurrency: 3
+  unified_script_audit: true
+  enable_deterministic_card_templates: true
+  stage4_cache_warmup: true
 tts:
   voice_id: teacher_01
   gap_ms: 480
   reuse_raw: true
+  provider: local
+  base_url: null
+  model: null
+  online_voice: null
+  speed: 1.0
 video:
   profile: 1080p30
   width: 1920
@@ -43,3 +57,8 @@ video:
 media_services:
   fonts_dir: services_data/fonts
   motion_render_root: services_data/motion-render
+asr:
+  provider: local
+  base_url: null
+  model: null
+  language: null

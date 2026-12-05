@@ -5,9 +5,18 @@
     "width": 1920,
     "height": 1080,
     "safe_margin_px": 88,
-    "header_band_y": [48, 165],
-    "content_band_y": [190, 910],
-    "subtitle_safe_zone_y": [940, 1080]
+    "header_band_y": [
+      48,
+      165
+    ],
+    "content_band_y": [
+      190,
+      910
+    ],
+    "subtitle_safe_zone_y": [
+      940,
+      1080
+    ]
   },
   "palette": {
     "background_primary": "#FAF8F5",
@@ -35,7 +44,7 @@
     "caption_size_px": 19
   },
   "layout_rules": [
-    "全片采用护眼暖白纸质白板风格（画布底色 #FAF8F5，纯净白卡片 #FFFFFF + 轻灰边框 #E2E8F0 + 极淡柔和阴影，文字深炭灰 #1E293B），禁止使用深黑霓虹发光风格",
+    "全片采用护眼暖白纸质白板教学风格（画布底色 #FAF8F5，纯净白卡片 #FFFFFF + 轻灰边框 #E2E8F0 + 极淡柔和阴影，文字深炭灰 #1E293B），禁止使用深黑霓虹发光风格",
     "严格使用开源免费商用字体 'Noto Sans SC', 'Inter', sans-serif 与 'JetBrains Mono', monospace，严禁使用微软雅黑(Microsoft YaHei)、苹方(PingFang SC)或 Consolas",
     "严格三区纵向划分：顶部标题区 y: 48~165（主标题与知识点标签纵向留足间距，严禁压到下方卡片）；主内容区 y: 190~910（居中均衡分布，左右边距 >= 88px）；底部 y: 940~1080 严格留空给字幕",
     "严禁在画面中放置巨型半透明背景水印文字，严禁任何圆弧、连线或边框穿过标题或卡片文字",
