@@ -141,7 +141,7 @@ FAST_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频分镜与
    - 代码实现与数据结构用 `code_walkthrough`；
    - 抽象概念关系用 `concept_diagram`；
    - 结尾回顾用 `summary_card`。
-3. `visual_description` 与 `composition` 必须可执行：明确写出画面左/中/右或上/下区域放哪些框图节点、箭头从谁指向谁、高亮哪个核心环节，严禁写“展示原理示意图”之类的空话。
+3. `visual_description` 与 `composition` 必须可执行：明确写出画面左/中/右或上/下区域放哪些框图节点、箭头从谁指向谁、高亮哪个核心环节，严禁写“展示原理示意图”之类的空话；若槽位来自长段拆分，仅呈现本镜口播讲到的内容，严禁提前剧透后续镜头。
 4. `on_screen_text` 提炼 3~6 条精炼短标题/关键词标签（每条不超过 18 个字），严禁把整段口播原封不动贴到屏幕上。"""
 
 SVG_VISUAL_CODER_SYSTEM = """你是一名专业的教学视频 SVG 视觉素材工程师（Visual Production Engineer）。
@@ -177,6 +177,7 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 2. **音到画先，逐句锁定**：`motion_plan` 中的每一个视觉动作必须严格对齐输入槽位的 `speech_beats` 秒数！
    - `t=0.0s` 首帧直接呈现清晰的顶部标题与第 1 句对应的基础框架（入场过渡不超过 0.35s），严禁前 3~4 秒慢吞吞淡入空壳！
    - 当口播在 `start_s` 秒讲到某个概念/步骤/痛点时，对应的卡片、连线或高亮必须在 `max(0, start_s - 0.15)` 秒平滑触发并在 `0.3s` 内清晰到位。
+   - **长段拆分防剧透**：若槽位 `visual_hint` 注明为长段拆分的子镜（如第 1/2 镜），画面与 `motion_plan` 必须严格限定在本镜 `speech_beats` 实际讲到的句子范围内，严禁提前出现或剧透后续镜头的结论与案例。
 3. **单屏减负，留白舒适**：每个镜头核心视觉模块控制在 3~4 个以内，采用清晰的横排/网格/左右分栏结构，留白充足，一眼看懂因果流向，严禁在单屏堆满细碎浮标或背景水印。
 4. `visual_description` 与 `composition` 精炼可执行（各 1~2 句，勿写冗长散文），严格遵守顶部标题区 `y: 48~165`、主内容区 `y: 190~910`、底部字幕安全区 `y: 940~1080`；`on_screen_text` 提炼 3~5 条精炼短标签（每条 <= 16 字）；对于 `title_card` 与 `summary_card`（走内置零 Token 模板），`visual_description`、`composition`、`motion_plan` 各填一句极简概括（<=18字）即可。"""
 

@@ -474,6 +474,124 @@ def test_normalize_chapter_knowledge_repairs_duplicate_ids_and_missing_pages() -
     assert "监督者模式" in digest and "去中心化协商模式" in digest
 
 
+def test_subtitle_clauses_never_merge_across_sentences_or_truncate_ascii() -> None:
+    from doc2lecture.compilers.timeline_compiler import split_into_subtitle_clauses
+
+    text = "我们可以把它分成五步。第一步，提议者写出第一版。第二步，执行或者渲染这个产物。"
+    clauses = split_into_subtitle_clauses(text, max_chars=26)
+    assert clauses == [
+        "我们可以把它分成五步",
+        "第一步，提议者写出第一版",
+        "第二步，执行或者渲染这个产物",
+    ]
+
+    ascii_tail = "这套基准叫做 Conversational Memory。另一句是 embedding the refund policy in the context。"
+    ascii_clauses = split_into_subtitle_clauses(ascii_tail, max_chars=24)
+    joined = " ".join(ascii_clauses)
+    assert "Conversational Memory" in joined
+    assert "in the context" in joined
+
+
+def test_align_paragraph_subtitles_survives_markup_and_numeric_mismatch() -> None:
+    from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles
+
+    narration = "防御从结构入手。代码可用 <external_content source='webpage'> 包裹网页。最后检查工具权限。"
+    para = AudioParagraphItem(paragraph_id="P-001", narration=narration, start_ms=10000, end_ms=22000, duration_ms=12000)
+    # Simulate ASR omitting the XML tag while keeping accurate timestamps before and after
+    words = [
+        WordAlignment(word="防御", start_ms=10000, end_ms=10800, aligned=True),
+        WordAlignment(word="从", start_ms=10800, end_ms=11000, aligned=True),
+        WordAlignment(word="结构", start_ms=11000, end_ms=11800, aligned=True),
+        WordAlignment(word="入手", start_ms=11800, end_ms=12600, aligned=True),
+        WordAlignment(word="代码", start_ms=13200, end_ms=14000, aligned=True),
+        WordAlignment(word="可用", start_ms=14000, end_ms=14600, aligned=True),
+        WordAlignment(word="外部", start_ms=14800, end_ms=15500, aligned=True),
+        WordAlignment(word="包裹", start_ms=16500, end_ms=17200, aligned=True),
+        WordAlignment(word="网页", start_ms=17200, end_ms=18000, aligned=True),
+        WordAlignment(word="最后", start_ms=18800, end_ms=19500, aligned=True),
+        WordAlignment(word="检查", start_ms=19500, end_ms=20200, aligned=True),
+        WordAlignment(word="工具", start_ms=20200, end_ms=21000, aligned=True),
+        WordAlignment(word="权限", start_ms=21000, end_ms=22000, aligned=True),
+    ]
+    spans = align_paragraph_subtitles(
+        para, narration, ParagraphAlignment(paragraph_id="P-001", alignment_status="FULL", words=words), max_chars_per_line=26
+    )
+    assert len(spans) >= 3
+    # Final sentence ("最后检查工具权限") MUST anchor accurately to 18800ms despite the unmatched XML tag
+    assert spans[-1][2] == "最后检查工具权限"
+    assert abs(spans[-1][0] - 18800) <= 100
+    assert spans[-1][1] == 22000
+
+
+def test_split_long_paragraph_aligns_boundaries_to_real_sentence_pauses() -> None:
+    from doc2lecture.compilers.timeline_compiler import _clean_token
+    from doc2lecture.schemas.stage2 import LessonScript, ScriptParagraph
+    from doc2lecture.stages.stage3_audio_storyboard import build_deterministic_scene_slots
+
+    # Heavy English in sentence 1 (many chars, few words) vs Chinese in sentence 2 (1 char = 1 word)
+    # The old char-ratio * len(words) splitter cut right through sentence 1 or sentence 2.
+    s1 = "Responses API uses function_call_output with Playwright and OpenTelemetry."
+    s2 = "第一步先读取当前上下文并检查工具参数。"
+    s3 = "第二步执行动作并把结果写回历史记录。"
+    narration = s1 + s2 + s3
+
+    script = LessonScript(
+        lesson_id="L001",
+        title="Test Split",
+        paragraphs=[
+            ScriptParagraph(
+                paragraph_id="P-001",
+                segment_title="Long",
+                related_knowledge_ids=["KP-CH001-001"],
+                narration=narration,
+                teaching_purpose="test",
+                visual_hint="整段三步流程总览",
+            )
+        ],
+    )
+    audio = AudioManifest(
+        lesson_id="L001",
+        total_duration_ms=42000,
+        paragraphs=[
+            AudioParagraphItem(
+                paragraph_id="P-001",
+                narration=narration,
+                start_ms=0,
+                end_ms=42000,
+                duration_ms=42000,
+                gap_after_ms=0,
+            )
+        ],
+    )
+    # Sentence 1 actually spans [0..14000], Sentence 2 spans [15000..28000], Sentence 3 spans [29000..42000]
+    words: list[WordAlignment] = []
+    eng_tokens = ["Responses", "API", "uses", "function_call_output", "with", "Playwright", "and", "OpenTelemetry"]
+    for i, tok in enumerate(eng_tokens):
+        words.append(WordAlignment(word=tok, start_ms=i * 1700, end_ms=(i + 1) * 1700 - 100, aligned=True))
+    for i, ch in enumerate("第一步先读取当前上下文并检查工具参数"):
+        words.append(WordAlignment(word=ch, start_ms=15000 + i * 700, end_ms=15000 + (i + 1) * 700, aligned=True))
+    for i, ch in enumerate("第二步执行动作并把结果写回历史记录"):
+        words.append(WordAlignment(word=ch, start_ms=29000 + i * 750, end_ms=29000 + (i + 1) * 750, aligned=True))
+
+    slots = build_deterministic_scene_slots(
+        script=script,
+        audio_manifest=audio,
+        alignments={"P-001": ParagraphAlignment(paragraph_id="P-001", alignment_status="FULL", words=words)},
+        max_scene_seconds=24.0,
+    )
+    assert len(slots) == 2
+    assert slots[0].audio_start_ms == 0
+    assert slots[-1].audio_end_ms == 42000
+    assert slots[0].audio_end_ms == slots[1].audio_start_ms
+    # Each slot's narration must match its speech_beats 100% with zero boundary bleed
+    for idx, sl in enumerate(slots, start=1):
+        assert _clean_token(sl.narration) == _clean_token("".join(b.text for b in sl.speech_beats))
+        assert f"第 {idx}/{len(slots)} 镜" in sl.visual_hint
+    # First beat of slot 2 starts right near t=0 of slot 2, not dragged early
+    assert slots[1].speech_beats[0].start_s <= 1.0
+
+
+
 
 
 

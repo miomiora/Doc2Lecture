@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 
 from doc2lecture.schemas.stage3 import (
@@ -21,7 +22,8 @@ from doc2lecture.schemas.stage3 import (
 from doc2lecture.schemas.stage4 import ProducedAsset
 
 
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？；!?;\n])|(?<=[，、,])")
+_HARD_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?;\n])")
+_SOFT_CLAUSE_SPLIT_RE = re.compile(r"(?<=[，、,])")
 _STRIP_PUNCT_RE = re.compile(r"[\s，。！？；：、“”‘’\"'（）()\[\]【】,.!?;:\-—…]+")
 
 
@@ -30,24 +32,31 @@ def _clean_token(text: str) -> str:
 
 
 def split_into_subtitle_clauses(text: str, max_chars: int = 24) -> list[str]:
-    """Split narration into readable subtitle lines without losing wording."""
-    raw_parts = [seg.strip() for seg in _CLAUSE_SPLIT_RE.split(text.strip()) if seg and seg.strip()]
-    if not raw_parts:
+    """Split narration into readable subtitle lines without merging across hard sentence boundaries.
+
+    Never joins a new sentence (e.g. '第一步…' / '第二步…') onto the tail of a preceding sentence,
+    preventing speech-beat trigger timestamps from being dragged several seconds early.
+    """
+    raw_sentences = [seg.strip() for seg in _HARD_SENTENCE_SPLIT_RE.split(text.strip()) if seg and seg.strip()]
+    if not raw_sentences:
         return [text.strip()] if text.strip() else []
 
     merged: list[str] = []
-    buf = ""
-    for part in raw_parts:
-        # Clean trailing punctuation on display line while keeping internal clarity
-        if not buf:
-            buf = part
-        elif len(buf) + len(part) <= max_chars:
-            buf = buf + part
-        else:
+    for sent in raw_sentences:
+        soft_parts = [seg.strip() for seg in _SOFT_CLAUSE_SPLIT_RE.split(sent) if seg and seg.strip()]
+        if not soft_parts:
+            continue
+        buf = ""
+        for part in soft_parts:
+            if not buf:
+                buf = part
+            elif len(buf) + len(part) <= max_chars:
+                buf = buf + part
+            else:
+                merged.append(buf)
+                buf = part
+        if buf:
             merged.append(buf)
-            buf = part
-    if buf:
-        merged.append(buf)
 
     # Hard-wrap any still-overlong clause without breaking ASCII words
     final_clauses: list[str] = []
@@ -57,13 +66,152 @@ def split_into_subtitle_clauses(text: str, max_chars: int = 24) -> list[str]:
             continue
         while len(stripped) > max_chars + 6:
             cut = max_chars
-            while cut < len(stripped) - 1 and stripped[cut - 1].isascii() and stripped[cut].isascii():
+            while cut < len(stripped) and stripped[cut - 1].isascii() and stripped[cut].isascii():
                 cut += 1
+            if cut >= len(stripped):
+                break
             final_clauses.append(stripped[:cut].strip())
             stripped = stripped[cut:].strip()
         if stripped:
             final_clauses.append(stripped)
     return final_clauses
+
+
+def align_text_segments(
+    para_audio: AudioParagraphItem,
+    segments: list[str],
+    alignment: ParagraphAlignment | None,
+) -> list[tuple[int, int, str]]:
+    """Align arbitrary ordered text segments (sentences or clauses) onto millisecond audio intervals.
+
+    Uses monotone sequence alignment (SequenceMatcher) over the flattened character stream of
+    aligned words so pronunciation-dict expansions, numerals, English identifiers, or markup tokens
+    cannot derail downstream anchors.
+    """
+    valid_segments = [s for s in segments if s and s.strip()]
+    if not valid_segments:
+        return []
+
+    p_start = para_audio.start_ms
+    p_end = para_audio.end_ms
+    if p_end <= p_start:
+        return []
+
+    clean_segs = [_clean_token(s) for s in valid_segments]
+    total_clean_chars = sum(max(len(c), 1) for c in clean_segs)
+
+    aligned_words = [
+        w for w in (alignment.words if alignment else [])
+        if w.aligned and w.end_ms > w.start_ms
+    ]
+
+    if not aligned_words:
+        spans: list[tuple[int, int, str]] = []
+        cursor = p_start
+        remaining_chars = total_clean_chars
+        for idx, (seg, c_clean) in enumerate(zip(valid_segments, clean_segs, strict=True)):
+            weight = max(len(c_clean), 1)
+            if idx == len(valid_segments) - 1:
+                end = p_end
+            else:
+                dur = round((p_end - cursor) * (weight / max(remaining_chars, 1)))
+                end = min(p_end - (len(valid_segments) - 1 - idx) * 100, max(cursor + 120, cursor + dur))
+            spans.append((cursor, end, seg))
+            cursor = end
+            remaining_chars -= weight
+        return spans
+
+    # Detect whether word timestamps in audio alignment are paragraph-relative or lesson-absolute
+    first_w_start = aligned_words[0].start_ms
+    last_w_end = aligned_words[-1].end_ms
+    is_relative = (p_start > 500 and first_w_start < p_start and last_w_end <= (p_end - p_start) + 200)
+    offset_ms = p_start if is_relative else 0
+
+    aligned_chars: list[str] = []
+    aligned_spans: list[tuple[int, int]] = []
+    for w in aligned_words:
+        w_tok = _clean_token(w.word)
+        if not w_tok:
+            continue
+        abs_s = max(p_start, min(p_end, w.start_ms + offset_ms))
+        abs_e = max(abs_s + 20, min(p_end, w.end_ms + offset_ms))
+        n_ch = len(w_tok)
+        for k, ch in enumerate(w_tok):
+            c_s = abs_s + round((abs_e - abs_s) * (k / n_ch))
+            c_e = abs_s + round((abs_e - abs_s) * ((k + 1) / n_ch))
+            c_e = max(c_s + 1, min(p_end, c_e))
+            aligned_chars.append(ch)
+            aligned_spans.append((c_s, c_e))
+
+    joined_clean = "".join(clean_segs)
+    if not aligned_chars or not joined_clean:
+        return align_text_segments(para_audio, valid_segments, None)
+
+    matcher = SequenceMatcher(None, joined_clean, "".join(aligned_chars), autojunk=False)
+    char_anchors: list[tuple[int, int, int]] = []  # (char_pos, abs_start_ms, abs_end_ms)
+    for block in matcher.get_matching_blocks():
+        if block.size <= 0:
+            continue
+        for k in range(block.size):
+            a_s, a_e = aligned_spans[block.b + k]
+            char_anchors.append((block.a + k, a_s, a_e))
+
+    if not char_anchors:
+        return align_text_segments(para_audio, valid_segments, None)
+
+    total_len = len(joined_clean)
+    anchor_positions = [a[0] for a in char_anchors]
+
+    def _interp_ms(char_pos: int, *, prefer_end: bool) -> int:
+        # Binary search for surrounding matched character anchors
+        lo, hi = 0, len(anchor_positions)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if anchor_positions[mid] < char_pos:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < len(char_anchors) and char_anchors[lo][0] == char_pos:
+            return char_anchors[lo][2] if prefer_end else char_anchors[lo][1]
+        left_pos, left_ms = (char_anchors[lo - 1][0], char_anchors[lo - 1][2]) if lo > 0 else (0, p_start)
+        right_pos, right_ms = (char_anchors[lo][0], char_anchors[lo][1]) if lo < len(char_anchors) else (total_len, p_end)
+        if right_pos <= left_pos:
+            return max(p_start, min(p_end, left_ms))
+        frac = max(0.0, min(1.0, (char_pos - left_pos) / float(right_pos - left_pos)))
+        return max(p_start, min(p_end, round(left_ms + (right_ms - left_ms) * frac)))
+
+    spans = []
+    char_cursor = 0
+    prev_end = p_start
+    for idx, (seg, c_clean) in enumerate(zip(valid_segments, clean_segs, strict=True)):
+        c_start_char = char_cursor
+        c_end_char = char_cursor + len(c_clean)
+        char_cursor = c_end_char
+
+        in_range = [a for a in char_anchors if c_start_char <= a[0] < max(c_end_char, c_start_char + 1)]
+        if idx == 0:
+            s_ms = p_start
+        elif in_range and in_range[0][0] == c_start_char:
+            s_ms = max(prev_end, in_range[0][1])
+        else:
+            s_ms = max(prev_end, _interp_ms(c_start_char, prefer_end=False))
+
+        if idx == len(valid_segments) - 1:
+            e_ms = max(s_ms + 80, p_end)
+        else:
+            if in_range and c_end_char > c_start_char and in_range[-1][0] == c_end_char - 1:
+                e_ms = in_range[-1][2]
+            else:
+                e_ms = _interp_ms(c_end_char, prefer_end=True)
+            if e_ms <= s_ms:
+                e_ms = min(p_end, s_ms + 150)
+
+        s_ms = min(s_ms, p_end)
+        e_ms = max(s_ms + 40, min(p_end, e_ms)) if idx < len(valid_segments) - 1 else max(s_ms + 40, p_end)
+        spans.append((s_ms, e_ms, seg))
+        prev_end = e_ms
+
+    return spans
 
 
 def align_paragraph_subtitles(
@@ -76,90 +224,7 @@ def align_paragraph_subtitles(
     clauses = split_into_subtitle_clauses(narration, max_chars=max_chars_per_line)
     if not clauses:
         return []
-
-    p_start = para_audio.start_ms
-    p_end = para_audio.end_ms
-    if p_end <= p_start:
-        return []
-
-    # Build character-offset -> aligned word timestamp anchors when available
-    aligned_words = [
-        w for w in (alignment.words if alignment else [])
-        if w.aligned and w.end_ms > w.start_ms
-    ]
-
-    clean_clauses = [_clean_token(c) for c in clauses]
-    total_clean_chars = sum(max(len(c), 1) for c in clean_clauses)
-
-    if not aligned_words:
-        # Paragraph-level boundary fallback when no word alignment is available
-        spans: list[tuple[int, int, str]] = []
-        cursor = p_start
-        remaining_chars = total_clean_chars
-        for idx, (clause, c_clean) in enumerate(zip(clauses, clean_clauses, strict=True)):
-            weight = max(len(c_clean), 1)
-            if idx == len(clauses) - 1:
-                end = p_end
-            else:
-                dur = round((p_end - cursor) * (weight / max(remaining_chars, 1)))
-                end = min(p_end - (len(clauses) - 1 - idx) * 100, max(cursor + 120, cursor + dur))
-            spans.append((cursor, end, clause))
-            cursor = end
-            remaining_chars -= weight
-        return spans
-
-    # Match aligned words monotonically onto character offsets of cleaned narration
-    word_char_anchors: list[tuple[int, int, int]] = []  # (char_pos, abs_start_ms, abs_end_ms)
-    # Detect whether word timestamps in audio alignment are paragraph-relative or lesson-absolute
-    first_w_start = aligned_words[0].start_ms
-    last_w_end = aligned_words[-1].end_ms
-    is_relative = (p_start > 500 and first_w_start < p_start and last_w_end <= (p_end - p_start) + 200)
-    offset_ms = p_start if is_relative else 0
-
-    joined_clean = "".join(clean_clauses)
-    search_pos = 0
-    for w in aligned_words:
-        w_tok = _clean_token(w.word)
-        if not w_tok:
-            continue
-        found = joined_clean.find(w_tok, search_pos)
-        if found >= 0 and found - search_pos <= 25:
-            abs_s = max(p_start, min(p_end, w.start_ms + offset_ms))
-            abs_e = max(abs_s + 20, min(p_end, w.end_ms + offset_ms))
-            word_char_anchors.append((found, abs_s, abs_e))
-            search_pos = found + len(w_tok)
-
-    if not word_char_anchors:
-        return align_paragraph_subtitles(para_audio, narration, None, max_chars_per_line)
-
-    spans = []
-    char_cursor = 0
-    prev_end = p_start
-    for idx, (clause, c_clean) in enumerate(zip(clauses, clean_clauses, strict=True)):
-        c_start_char = char_cursor
-        c_end_char = char_cursor + len(c_clean)
-        char_cursor = c_end_char
-
-        in_range = [a for a in word_char_anchors if c_start_char <= a[0] < max(c_end_char, c_start_char + 1)]
-        if in_range:
-            s_ms = max(prev_end, in_range[0][1]) if idx > 0 else p_start
-            e_ms = in_range[-1][2]
-        else:
-            # Partial alignment: keep anchored neighbors, clamp smoothly between prev_end and next anchored clause
-            next_anchored = [a for a in word_char_anchors if a[0] >= c_end_char]
-            ceil_ms = next_anchored[0][1] if next_anchored else p_end
-            s_ms = prev_end
-            e_ms = max(s_ms + 120, min(p_end, (s_ms + ceil_ms) // 2 if next_anchored else p_end))
-
-        if idx == len(clauses) - 1:
-            e_ms = max(s_ms + 80, p_end)
-        elif e_ms <= s_ms:
-            e_ms = min(p_end, s_ms + 150)
-
-        spans.append((s_ms, e_ms, clause))
-        prev_end = e_ms
-
-    return spans
+    return align_text_segments(para_audio, clauses, alignment)
 
 
 def _ms_to_srt_time(ms: int) -> str:

@@ -127,9 +127,10 @@ def _format_scene_timing_cues(
             max_chars_per_line=26,
         )
         for c_start, c_end, c_txt in spans:
+            clause_dur = max(1, c_end - c_start)
             ov_s = max(s_start, c_start)
             ov_e = min(s_end, c_end)
-            if ov_e - ov_s >= 120:
+            if ov_e - ov_s >= max(120, int(clause_dur * 0.45)):
                 rel_s = max(0.0, (ov_s - s_start) / 1000.0)
                 rel_e = max(rel_s + 0.1, (ov_e - s_start) / 1000.0)
                 trigger_s = max(0.0, rel_s - 0.15)

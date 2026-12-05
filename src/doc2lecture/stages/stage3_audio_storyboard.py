@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -10,7 +11,11 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
-from doc2lecture.compilers.timeline_compiler import align_paragraph_subtitles, compile_timeline_and_srt
+from doc2lecture.compilers.timeline_compiler import (
+    align_paragraph_subtitles,
+    align_text_segments,
+    compile_timeline_and_srt,
+)
 from doc2lecture.config import AppConfig, get_repo_root
 from doc2lecture.engine.gates import GateError, validate_storyboard_and_assets
 from doc2lecture.engine.observability import audit_context, local_engine_fingerprint, write_lesson_usage_report
@@ -88,6 +93,52 @@ class _ProStoryboardLLMResponse(BaseModel):
     scenes: list[_ProSceneVisualDesignItem] = Field(default_factory=list)
 
 
+def _partition_sentences_by_duration(
+    sentence_spans: list[tuple[int, int, str]],
+    max_span_ms: int,
+) -> list[list[tuple[int, int, str]]]:
+    """Group aligned whole sentences into balanced contiguous chunks bounded by real audio duration."""
+    if len(sentence_spans) <= 1:
+        return [sentence_spans] if sentence_spans else []
+
+    total_span = max(1, sentence_spans[-1][1] - sentence_spans[0][0])
+    num_chunks = min(len(sentence_spans), max(2, math.ceil(total_span / max(max_span_ms, 1000))))
+
+    # Dynamic programming minimizing worst-case deviation from balanced target chunk duration
+    # while strongly discouraging chunks exceeding max_span_ms.
+    n = len(sentence_spans)
+    target_ms = total_span / float(num_chunks)
+    inf = float("inf")
+    dp = [[inf] * (n + 1) for _ in range(num_chunks + 1)]
+    parent = [[-1] * (n + 1) for _ in range(num_chunks + 1)]
+    dp[0][0] = 0.0
+
+    for k in range(1, num_chunks + 1):
+        for j in range(k, n - (num_chunks - k) + 1):
+            for i in range(k - 1, j):
+                if dp[k - 1][i] == inf:
+                    continue
+                seg_dur = max(1, sentence_spans[j - 1][1] - sentence_spans[i][0])
+                overflow = max(0, seg_dur - max_span_ms)
+                underflow = max(0, 3500 - seg_dur)
+                cost = (seg_dur - target_ms) ** 2 + (overflow * 4.0) ** 2 + (underflow * 2.0) ** 2
+                cand = dp[k - 1][i] + cost
+                if cand < dp[k][j]:
+                    dp[k][j] = cand
+                    parent[k][j] = i
+
+    groups: list[list[tuple[int, int, str]]] = []
+    cur = n
+    for k in range(num_chunks, 0, -1):
+        prev = parent[k][cur]
+        if prev < 0:
+            break
+        groups.append(sentence_spans[prev:cur])
+        cur = prev
+    groups.reverse()
+    return [g for g in groups if g]
+
+
 def build_deterministic_scene_slots(
     script: LessonScript,
     audio_manifest: AudioManifest,
@@ -106,9 +157,18 @@ def build_deterministic_scene_slots(
     seq = 1
     n_paras = len(audio_paras)
 
+    # Pre-align clause spans per paragraph once (sentence boundaries never merge across periods)
+    all_clause_spans: dict[str, list[tuple[int, int, str]]] = {}
+    for ap in audio_paras:
+        sp = para_by_id.get(ap.paragraph_id)
+        txt = (sp.narration if sp else ap.narration).strip()
+        all_clause_spans[ap.paragraph_id] = align_paragraph_subtitles(
+            ap, txt, alignments.get(ap.paragraph_id), max_chars_per_line=26
+        )
+
     for idx, ap in enumerate(audio_paras):
         sp = para_by_id.get(ap.paragraph_id)
-        narration = sp.narration if sp else ap.narration
+        narration = (sp.narration if sp else ap.narration).strip()
         kps = sp.related_knowledge_ids if sp else []
         hint = sp.visual_hint if sp else ""
 
@@ -118,7 +178,7 @@ def build_deterministic_scene_slots(
         slot_end = audio_paras[idx + 1].start_ms if idx + 1 < n_paras else total_ms
         span = slot_end - slot_start
 
-        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(narration.strip()) if s and s.strip()]
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(narration) if s and s.strip()]
         if span <= max_span_ms or len(sentences) <= 1:
             slots.append(
                 _PreSlicedSlot(
@@ -126,7 +186,7 @@ def build_deterministic_scene_slots(
                     sequence=seq,
                     paragraph_ids=[ap.paragraph_id],
                     knowledge_ids=list(kps),
-                    narration=narration.strip(),
+                    narration=narration,
                     visual_hint=hint,
                     audio_start_ms=slot_start,
                     audio_end_ms=slot_end,
@@ -135,51 +195,47 @@ def build_deterministic_scene_slots(
             seq += 1
             continue
 
-        # Long paragraph (> max_scene_seconds): split sentences into K balanced sub-scenes
-        num_chunks = max(2, round(span / max_span_ms))
-        num_chunks = min(num_chunks, len(sentences))
-        total_chars = sum(len(s) for s in sentences)
-        target_chars_per_chunk = total_chars / num_chunks
-
-        grouped_sentences: list[str] = []
-        buf: list[str] = []
-        buf_len = 0
-        for s in sentences:
-            buf.append(s)
-            buf_len += len(s)
-            if buf_len >= target_chars_per_chunk and len(grouped_sentences) < num_chunks - 1:
-                grouped_sentences.append("".join(buf))
-                buf = []
-                buf_len = 0
-        if buf:
-            grouped_sentences.append("".join(buf))
-
-        # Use word-level alignment timestamps when available, else proportional char boundary inside [slot_start, slot_end]
+        # Long paragraph (> max_scene_seconds): align whole sentences to real audio FIRST, then
+        # partition along exact natural inter-sentence pauses so scene.narration == spoken audio 100%.
         align = alignments.get(ap.paragraph_id)
-        aligned_words = [w for w in (align.words if align else []) if w.aligned and w.end_ms > w.start_ms]
-        is_rel = bool(
-            aligned_words
-            and ap.start_ms > 500
-            and aligned_words[0].start_ms < ap.start_ms
-            and aligned_words[-1].end_ms <= (ap.end_ms - ap.start_ms) + 200
-        )
-        w_offset = ap.start_ms if is_rel else 0
+        sentence_spans = align_text_segments(ap, sentences, align)
+        grouped = _partition_sentences_by_duration(sentence_spans, max_span_ms)
+        if len(grouped) <= 1:
+            slots.append(
+                _PreSlicedSlot(
+                    scene_id=f"SCENE-{seq:03d}",
+                    sequence=seq,
+                    paragraph_ids=[ap.paragraph_id],
+                    knowledge_ids=list(kps),
+                    narration=narration,
+                    visual_hint=hint,
+                    audio_start_ms=slot_start,
+                    audio_end_ms=slot_end,
+                )
+            )
+            seq += 1
+            continue
 
         cursor_ms = slot_start
-        cum_chars = 0
-        for c_idx, chunk_text in enumerate(grouped_sentences):
-            cum_chars += len(chunk_text)
-            if c_idx == len(grouped_sentences) - 1:
+        n_groups = len(grouped)
+        for c_idx, grp in enumerate(grouped):
+            chunk_text = "".join(seg_txt for _, _, seg_txt in grp).strip()
+            if c_idx == n_groups - 1:
                 c_end_ms = slot_end
             else:
-                ratio = cum_chars / max(total_chars, 1)
-                if aligned_words:
-                    w_pos = min(len(aligned_words) - 1, max(0, round(ratio * len(aligned_words)) - 1))
-                    candidate_ms = aligned_words[w_pos].end_ms + w_offset
-                    c_end_ms = max(cursor_ms + 2000, min(slot_end - 2000, candidate_ms))
-                else:
-                    c_end_ms = max(cursor_ms + 2000, min(slot_end - 2000, slot_start + round(span * ratio)))
+                # Cut right at the midpoint of the natural speech pause between adjacent sentences
+                prev_end_ms = grp[-1][1]
+                next_start_ms = grouped[c_idx + 1][0][0]
+                mid_pause = (prev_end_ms + next_start_ms) // 2 if next_start_ms >= prev_end_ms else prev_end_ms
+                min_end = cursor_ms + 500
+                max_end = slot_end - (n_groups - 1 - c_idx) * 500
+                c_end_ms = max(min_end, min(max_end, mid_pause))
 
+            scoped_hint = (
+                f"[长段拆分为第 {c_idx + 1}/{n_groups} 镜；仅绘制本镜 speech_beats 讲到的内容，严禁提前剧透后续镜头] {hint}"
+                if hint
+                else ""
+            )
             slots.append(
                 _PreSlicedSlot(
                     scene_id=f"SCENE-{seq:03d}",
@@ -187,7 +243,7 @@ def build_deterministic_scene_slots(
                     paragraph_ids=[ap.paragraph_id],
                     knowledge_ids=list(kps),
                     narration=chunk_text,
-                    visual_hint=hint,
+                    visual_hint=scoped_hint,
                     audio_start_ms=cursor_ms,
                     audio_end_ms=c_end_ms,
                 )
@@ -195,24 +251,16 @@ def build_deterministic_scene_slots(
             cursor_ms = c_end_ms
             seq += 1
 
-    # Attach exact relative-second clause beats from word alignments so Pro motion_plan never lags speech
-    para_audio_map = {ap.paragraph_id: ap for ap in audio_paras}
-    all_clause_spans: dict[str, list[tuple[int, int, str]]] = {}
-    for ap in audio_paras:
-        sp = para_by_id.get(ap.paragraph_id)
-        txt = sp.narration if sp else ap.narration
-        all_clause_spans[ap.paragraph_id] = align_paragraph_subtitles(
-            ap, txt, alignments.get(ap.paragraph_id), max_chars_per_line=26
-        )
-
+    # Attach exact relative-second clause beats owned by each slot (majority overlap prevents boundary bleed)
     for slot in slots:
         beats: list[_ClauseBeat] = []
         for pid in slot.paragraph_ids:
             for c_start, c_end, c_txt in all_clause_spans.get(pid, []):
-                # Keep clauses overlapping this slot's audio window
+                clause_dur = max(1, c_end - c_start)
                 overlap_s = max(slot.audio_start_ms, c_start)
                 overlap_e = min(slot.audio_end_ms, c_end)
-                if overlap_e - overlap_s >= 120:
+                overlap_dur = overlap_e - overlap_s
+                if overlap_dur >= max(120, int(clause_dur * 0.45)):
                     rel_s = round(max(0.0, (overlap_s - slot.audio_start_ms) / 1000.0), 2)
                     rel_e = round(max(rel_s + 0.1, (overlap_e - slot.audio_start_ms) / 1000.0), 2)
                     beats.append(_ClauseBeat(start_s=rel_s, end_s=rel_e, text=c_txt))
