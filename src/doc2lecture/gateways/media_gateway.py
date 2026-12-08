@@ -108,6 +108,18 @@ def _get_global_audio_lock() -> asyncio.Lock:
     return lock
 
 
+def _stage_d2l_remotion_kit(proj_dir: Path) -> None:
+    """Copy clean-room Doc2Lecture whiteboard Remotion kit (`./d2l-kit`) into a workbuddy project dir."""
+    kit_src = Path(__file__).resolve().parent.parent / "compilers" / "remotion_kit"
+    if not kit_src.is_dir():
+        return
+    kit_dst = proj_dir / "d2l-kit"
+    kit_dst.mkdir(parents=True, exist_ok=True)
+    for src_file in kit_src.iterdir():
+        if src_file.is_file() and src_file.suffix in (".ts", ".tsx", ".js", ".jsx"):
+            shutil.copy2(src_file, kit_dst / src_file.name)
+
+
 class LocalMediaRuntime:
     """Zero-port media execution runtime (supports both local GPU Qwen3 and online cloud TTS/ASR)."""
 
@@ -649,6 +661,7 @@ class LocalMediaRuntime:
                         target_rel = str(shots[0]["file"])
                 target_tsx = proj_dir / target_rel
                 target_tsx.parent.mkdir(parents=True, exist_ok=True)
+                _stage_d2l_remotion_kit(proj_dir)
                 target_tsx.write_text(tsx_code, encoding="utf-8")
 
                 r_code, r_out, r_err = await self._run_wb_cli(

@@ -31,7 +31,36 @@ STAGE_RUNTIME_JS = """(function(){
   function clamp01(x){ return x < 0 ? 0 : (x > 1 ? 1 : x); }
   function easeOut(x){ var c = clamp01(x); return 1 - Math.pow(1 - c, 3); }
   function easeInOut(x){ var c = clamp01(x); return c < 0.5 ? 4*c*c*c : 1 - Math.pow(-2*c + 2, 3) / 2; }
+  function easeOutBack(x, s){ var c = clamp01(x) - 1; var k = s == null ? 1.25 : s; return 1 + (k + 1)*c*c*c + k*c*c; }
   function prog(t, start, dur){ return clamp01((t - (start || 0)) / Math.max(0.001, dur == null ? 0.35 : dur)); }
+  function spring(t, start, opts){
+    var dt = (t || 0) - (start || 0);
+    if (dt <= 0) return 0;
+    var dur = typeof opts === 'number' ? opts : (opts && opts.duration != null ? opts.duration : 0.52);
+    var zeta = (opts && typeof opts === 'object' && opts.zeta != null) ? opts.zeta : 0.68;
+    dur = Math.max(0.08, dur);
+    if (dt >= dur * 2.4) return 1;
+    var wn = 8.5 / dur;
+    if (zeta >= 1) {
+      var v = 1 - Math.exp(-wn * dt) * (1 + wn * dt);
+      return v > 0.999 ? 1 : v;
+    }
+    var wd = wn * Math.sqrt(1 - zeta * zeta);
+    var val = 1 - Math.exp(-zeta * wn * dt) * (Math.cos(wd * dt) + (zeta * wn / wd) * Math.sin(wd * dt));
+    return Math.abs(1 - val) < 0.001 && dt > dur ? 1 : val;
+  }
+  function breathe(t, amp, period, phase){
+    var a = amp == null ? 1 : amp;
+    var per = Math.max(0.2, period == null ? 4.6 : period);
+    var ph = phase == null ? 0 : phase;
+    return a * Math.sin((2 * Math.PI * (t || 0)) / per + ph);
+  }
+  function win(t, start, end, ramp){
+    var r = Math.max(0.04, ramp == null ? 0.32 : ramp);
+    var a = easeOut(clamp01(((t || 0) - (start || 0)) / r));
+    var b = easeOut(clamp01(((end == null ? 1e9 : end) - (t || 0)) / r));
+    return Math.min(a, b);
+  }
   function fade(el, t, start, dur){
     if (!el) return 0;
     var p = easeOut(prog(t, start, dur));
@@ -46,10 +75,48 @@ STAGE_RUNTIME_JS = """(function(){
     el.style.transform = 'translateY(' + ((1 - p) * shift).toFixed(2) + 'px)';
     return p;
   }
+  function revealSpring(el, t, start, opts){
+    if (!el) return 0;
+    var o = opts || {};
+    var s = spring(t, start, o);
+    var op = easeOut(prog(t, start, o.fadeDur == null ? 0.24 : o.fadeDur));
+    var dy = o.dy == null ? 22 : o.dy;
+    var dx = o.dx == null ? 0 : o.dx;
+    var sc0 = o.scaleFrom == null ? 0.94 : o.scaleFrom;
+    var tx = (1 - s) * dx;
+    var ty = (1 - s) * dy;
+    var sc = sc0 + (1 - sc0) * s;
+    el.style.opacity = op.toFixed(4);
+    el.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + sc.toFixed(4) + ')';
+    return s;
+  }
   function focus(el, active){
     if (!el) return;
     if (active) el.classList.add('d2l-active');
     else el.classList.remove('d2l-active');
+  }
+  function spotlight(el, t, start, end, opts){
+    if (!el) return 0;
+    var o = opts || {};
+    var w = win(t, start, end, o.ramp == null ? 0.34 : o.ramp);
+    if (w >= 0.45) el.classList.add('d2l-active');
+    else el.classList.remove('d2l-active');
+    var lift = o.lift == null ? -4 : o.lift;
+    var scAmp = o.scaleAmp == null ? 0.018 : o.scaleAmp;
+    var br = o.breatheAmp ? breathe(t, o.breatheAmp, o.breathePeriod || 4.2, o.phase || 0) * w : 0;
+    var dimOp = o.dimOpacity == null ? 0.82 : o.dimOpacity;
+    var baseOp = o.baseOpacity == null ? 1 : o.baseOpacity;
+    var effOp = o.anyActive ? baseOp * (dimOp + (1 - dimOp) * w) : baseOp;
+    el.style.opacity = clamp01(effOp).toFixed(4);
+    var ty = (lift * w) + br;
+    var sc = (o.anyActive ? (0.988 + 0.012 * w) : 1) + scAmp * w;
+    el.style.transform = 'translate3d(0,' + ty.toFixed(2) + 'px,0) scale(' + sc.toFixed(4) + ')';
+    if (w > 0.01) {
+      el.style.boxShadow = '0 ' + (8 + 10 * w).toFixed(1) + 'px ' + (20 + 14 * w).toFixed(1) + 'px rgba(37,99,235,' + (0.06 + 0.14 * w).toFixed(3) + ')';
+    } else {
+      el.style.boxShadow = '';
+    }
+    return w;
   }
   function bar(el, t, totalDur){
     if (!el) return;
@@ -61,6 +128,206 @@ STAGE_RUNTIME_JS = """(function(){
     var spd = speed == null ? 36 : speed;
     el.style.strokeDashoffset = (-(t || 0) * spd).toFixed(2);
   }
+  function drawPath(pathEl, t, start, dur, opts){
+    if (!pathEl || typeof pathEl.getTotalLength !== 'function') return 0;
+    var o = opts || {};
+    var len = pathEl.__d2lLen;
+    if (!len || len <= 0) {
+      try { len = pathEl.getTotalLength(); } catch (e) { len = 100; }
+      pathEl.__d2lLen = len || 100;
+    }
+    var p = easeInOut(prog(t, start, dur == null ? 0.65 : dur));
+    if (p <= 0.001) {
+      pathEl.setAttribute('opacity', '0');
+      if (o.markerEnd) pathEl.removeAttribute('marker-end');
+      return 0;
+    }
+    var maxOp = o.opacity == null ? 0.95 : o.opacity;
+    pathEl.setAttribute('opacity', (Math.min(1, p * 4) * maxOp).toFixed(3));
+    if (o.markerEnd) {
+      if (p >= 0.82) pathEl.setAttribute('marker-end', o.markerEnd);
+      else pathEl.removeAttribute('marker-end');
+    }
+    if (p >= 0.999 && o.flowDash) {
+      pathEl.setAttribute('stroke-dasharray', String(o.flowDash));
+      var spd = o.flowSpeed == null ? 32 : o.flowSpeed;
+      pathEl.setAttribute('stroke-dashoffset', (-(t || 0) * spd).toFixed(2));
+    } else {
+      pathEl.setAttribute('stroke-dasharray', len.toFixed(1) + ' ' + len.toFixed(1));
+      pathEl.setAttribute('stroke-dashoffset', ((1 - p) * len).toFixed(2));
+    }
+    return p;
+  }
+  function pulseAlong(dotEl, pathEl, t, start, period, opts){
+    if (!dotEl || !pathEl || typeof pathEl.getTotalLength !== 'function') return 0;
+    var dt = (t || 0) - (start || 0);
+    if (dt < 0) {
+      dotEl.setAttribute('opacity', '0');
+      return 0;
+    }
+    var o = opts || {};
+    var len = pathEl.__d2lLen;
+    if (!len || len <= 0) {
+      try { len = pathEl.getTotalLength(); } catch (e) { len = 100; }
+      pathEl.__d2lLen = len || 100;
+    }
+    var per = Math.max(0.4, period == null ? 2.6 : period);
+    var ph = o.phase == null ? 0 : o.phase;
+    var u = (((dt / per) + ph) % 1 + 1) % 1;
+    var pt = pathEl.getPointAtLength(u * len);
+    dotEl.setAttribute('cx', pt.x.toFixed(2));
+    dotEl.setAttribute('cy', pt.y.toFixed(2));
+    var edgeFade = Math.min(clamp01(u / 0.12), clamp01((1 - u) / 0.12));
+    var enterFade = clamp01(dt / 0.35);
+    var maxOp = o.opacity == null ? 0.95 : o.opacity;
+    dotEl.setAttribute('opacity', (edgeFade * enterFade * maxOp).toFixed(3));
+    return u;
+  }
+  function countUp(el, t, start, dur, fromVal, toVal, opts){
+    if (!el) return fromVal;
+    var p = easeOut(prog(t, start, dur == null ? 0.8 : dur));
+    var val = fromVal + (toVal - fromVal) * p;
+    if (typeof opts === 'function') {
+      el.textContent = opts(val);
+    } else {
+      var o = opts || {};
+      var dec = o.decimals == null ? 0 : o.decimals;
+      el.textContent = (o.prefix || '') + val.toFixed(dec) + (o.suffix || '');
+    }
+    return val;
+  }
+  function backdrop(dotsEl, t, opts){
+    var o = opts || {};
+    var sx = o.speedX == null ? 4.5 : o.speedX;
+    var sy = o.speedY == null ? 2.8 : o.speedY;
+    var time = t || 0;
+    if (dotsEl) {
+      dotsEl.style.backgroundPosition = (time * sx).toFixed(2) + 'px ' + (time * sy).toFixed(2) + 'px';
+    }
+    var amb = o.ambientEl || (dotsEl && dotsEl.parentElement && dotsEl.parentElement.querySelector('.d2l-ambient'));
+    if (amb) {
+      var x1 = 22 + 8 * Math.sin(time * 0.22);
+      var y1 = 26 + 6 * Math.cos(time * 0.19);
+      amb.style.background =
+        'radial-gradient(1100px 720px at ' + x1.toFixed(1) + '% ' + y1.toFixed(1) + '%, rgba(37,99,235,0.03), transparent 76%)';
+    }
+  }
+  function _measureCamMeta(camEl, keyframes){
+    if (camEl.__d2lCamMeta) return camEl.__d2lCamMeta;
+    var prevTf = camEl.style.transform;
+    camEl.style.transform = 'none';
+    var cr = camEl.getBoundingClientRect();
+    var ox = cr.left + cr.width / 2;
+    var oy = cr.top + cr.height / 2;
+    var minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+    var kids = camEl.children;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      var tag = (k.tagName || '').toLowerCase();
+      if (tag === 'svg' || tag === 'script' || tag === 'style') continue;
+      var kr = k.getBoundingClientRect();
+      if (kr.width < 4 || kr.height < 4) continue;
+      if (kr.left < minX) minX = kr.left;
+      if (kr.top < minY) minY = kr.top;
+      if (kr.right > maxX) maxX = kr.right;
+      if (kr.bottom > maxY) maxY = kr.bottom;
+    }
+    if (minX > maxX) { minX = cr.left; minY = cr.top; maxX = cr.right; maxY = cr.bottom; }
+    var targets = {};
+    for (var j = 0; j < (keyframes || []).length; j++) {
+      var kf = keyframes[j];
+      if (!kf || !kf.target) continue;
+      var key = typeof kf.target === 'string' ? kf.target : ('__el_' + j);
+      if (targets[key]) continue;
+      var tel = typeof kf.target === 'string' ? (camEl.querySelector(kf.target) || document.querySelector(kf.target)) : kf.target;
+      if (tel) {
+        var tr = tel.getBoundingClientRect();
+        targets[key] = { cx: tr.left + tr.width / 2, cy: tr.top + tr.height / 2 };
+      }
+    }
+    camEl.style.transform = prevTf;
+    var meta = { ox: ox, oy: oy, minX: minX - 10, minY: minY - 10, maxX: maxX + 10, maxY: maxY + 10, targets: targets };
+    camEl.__d2lCamMeta = meta;
+    return meta;
+  }
+  function camera(camEl, t, keyframes, opts){
+    if (!camEl) return { tx: 0, ty: 0, scale: 1 };
+    var o = opts || {};
+    var kfs = Array.isArray(keyframes) && keyframes.length ? keyframes : [{ t: 0, x: 0, y: 0, scale: 1 }];
+    var meta = _measureCamMeta(camEl, kfs);
+    var fStr = o.focusStrength == null ? 0.36 : o.focusStrength;
+    var resolved = [];
+    for (var i = 0; i < kfs.length; i++) {
+      var k = kfs[i];
+      var rx = k.x == null ? 0 : k.x;
+      var ry = k.y == null ? 0 : k.y;
+      if (k.target) {
+        var key = typeof k.target === 'string' ? k.target : ('__el_' + i);
+        var tm = meta.targets[key];
+        if (tm) {
+          var sFocus = k.focusStrength == null ? fStr : k.focusStrength;
+          rx += (meta.ox - tm.cx) * sFocus;
+          ry += (meta.oy - tm.cy) * sFocus;
+        }
+      }
+      var sc = k.scale == null ? 1 : k.scale;
+      resolved.push({ t: k.t || 0, x: rx, y: ry, scale: sc });
+      if (k.hold && k.hold > 0) {
+        resolved.push({ t: (k.t || 0) + k.hold, x: rx, y: ry, scale: sc });
+      }
+    }
+    resolved.sort(function(a, b){ return a.t - b.t; });
+    var time = t || 0;
+    var tx = resolved[0].x, ty = resolved[0].y, scale = resolved[0].scale;
+    if (time >= resolved[resolved.length - 1].t) {
+      var last = resolved[resolved.length - 1];
+      tx = last.x; ty = last.y; scale = last.scale;
+    } else {
+      for (var m = 0; m < resolved.length - 1; m++) {
+        var a = resolved[m], b = resolved[m + 1];
+        if (time >= a.t && time <= b.t) {
+          var span = b.t - a.t;
+          var u = span > 0.0001 ? easeInOut(clamp01((time - a.t) / span)) : 1;
+          tx = a.x + (b.x - a.x) * u;
+          ty = a.y + (b.y - a.y) * u;
+          scale = a.scale + (b.scale - a.scale) * u;
+          break;
+        }
+      }
+    }
+    var dur = Math.max(1, o.duration == null ? 30 : o.duration);
+    var ambPush = o.ambientPush == null ? 0.012 : o.ambientPush;
+    var ambX = o.ambientDriftX == null ? 3.5 : o.ambientDriftX;
+    var ambY = o.ambientDriftY == null ? 2.0 : o.ambientDriftY;
+    scale += ambPush * Math.sin((Math.PI * clamp01(time / dur)));
+    tx += breathe(time, ambX, 9.5, 0);
+    ty += breathe(time, ambY, 7.2, 1.3);
+    if (o.safeClamp !== false) {
+      var safeL = o.safeLeft == null ? 18 : o.safeLeft;
+      var safeR = o.safeRight == null ? 1902 : o.safeRight;
+      var safeT = o.safeTop == null ? 168 : o.safeTop;
+      var safeB = o.safeBottom == null ? 924 : o.safeBottom;
+      var bw = Math.max(1, meta.maxX - meta.minX);
+      var bh = Math.max(1, meta.maxY - meta.minY);
+      var maxScaleW = (safeR - safeL) / bw;
+      var maxScaleH = (safeB - safeT) / bh;
+      var maxAllowedScale = Math.min(maxScaleW, maxScaleH);
+      if (scale > maxAllowedScale) scale = Math.max(0.85, maxAllowedScale);
+      var loX = safeL - meta.ox - (meta.minX - meta.ox) * scale;
+      var hiX = safeR - meta.ox - (meta.maxX - meta.ox) * scale;
+      if (loX > hiX) tx = (loX + hiX) / 2;
+      else if (tx < loX) tx = loX;
+      else if (tx > hiX) tx = hiX;
+      var loY = safeT - meta.oy - (meta.minY - meta.oy) * scale;
+      var hiY = safeB - meta.oy - (meta.maxY - meta.oy) * scale;
+      if (loY > hiY) ty = (loY + hiY) / 2;
+      else if (ty < loY) ty = loY;
+      else if (ty > hiY) ty = hiY;
+    }
+    camEl.style.transformOrigin = 'center center';
+    camEl.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + scale.toFixed(4) + ')';
+    return { tx: tx, ty: ty, scale: scale };
+  }
   function h2r(hex){
     var s = String(hex || '#2563EB').replace('#', '');
     if (s.length === 3) s = s[0]+s[0]+s[1]+s[1]+s[2]+s[2];
@@ -71,7 +338,14 @@ STAGE_RUNTIME_JS = """(function(){
     var A = h2r(hexA), B = h2r(hexB);
     return 'rgb(' + Math.round(A[0]+(B[0]-A[0])*p) + ',' + Math.round(A[1]+(B[1]-A[1])*p) + ',' + Math.round(A[2]+(B[2]-A[2])*p) + ')';
   }
-  window.D2L = { clamp01: clamp01, easeOut: easeOut, easeInOut: easeInOut, prog: prog, fade: fade, reveal: reveal, focus: focus, bar: bar, dash: dash, mix: mix };
+  window.D2L = {
+    clamp01: clamp01, easeOut: easeOut, easeInOut: easeInOut, easeOutBack: easeOutBack,
+    prog: prog, spring: spring, breathe: breathe, win: win,
+    fade: fade, reveal: reveal, revealSpring: revealSpring,
+    focus: focus, spotlight: spotlight, bar: bar, dash: dash,
+    drawPath: drawPath, pulseAlong: pulseAlong, countUp: countUp,
+    backdrop: backdrop, camera: camera, mix: mix
+  };
 })();"""
 
 
@@ -110,7 +384,8 @@ def build_stage_runtime_css(style_guide: dict[str, Any] | None = None) -> str:
         "font-family:'Noto Sans SC','Inter',sans-serif;-webkit-font-smoothing:antialiased;}\n"
         ".d2l-stage{position:relative;width:1920px;height:1080px;display:flex;flex-direction:column;overflow:hidden;background:var(--d2l-bg);}\n"
         ".d2l-dots{position:absolute;inset:0;background-image:radial-gradient(var(--d2l-border) 1.2px,transparent 1.2px);background-size:32px 32px;opacity:.55;pointer-events:none;z-index:0;}\n"
-        ".d2l-bar{position:absolute;top:0;left:0;height:5px;width:0;background:var(--d2l-accent);z-index:20;}\n"
+        ".d2l-ambient{position:absolute;inset:0;pointer-events:none;z-index:0;}\n"
+        ".d2l-bar{position:absolute;top:0;left:0;height:5px;width:0;background:linear-gradient(90deg,var(--d2l-accent),var(--d2l-accent-2));z-index:20;}\n"
         ".d2l-header{position:relative;flex:none;height:165px;padding:42px 88px 8px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;z-index:3;}\n"
         ".d2l-h1{margin:0;font-size:48px;font-weight:700;line-height:1.2;color:var(--d2l-text);text-align:center;}\n"
         ".d2l-subline{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;}\n"
@@ -126,6 +401,7 @@ def build_stage_runtime_css(style_guide: dict[str, Any] | None = None) -> str:
         "font-size:18px;font-weight:600;line-height:24px;white-space:nowrap;background:var(--d2l-hi-bg);color:var(--d2l-accent);border:1.5px solid #BFDBFE;}\n"
         ".d2l-mono{font-family:'JetBrains Mono',monospace;}\n"
         ".d2l-canvas{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;}\n"
+        ".d2l-cam{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;transform-origin:center center;will-change:transform;}\n"
         ".d2l-svg-layer{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;}\n"
         ".d2l-split{position:relative;width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,240px) minmax(0,1fr);align-items:center;gap:28px;z-index:5;}\n"
         ".d2l-split-mid{position:relative;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;min-width:0;}\n"
@@ -140,7 +416,7 @@ def build_stage_runtime_css(style_guide: dict[str, Any] | None = None) -> str:
 
 
 _USES_RUNTIME_RE = re.compile(
-    r"\bD2L\b|d2l-(?:stage|header|main|footer|card|bar|dots|h1|kp|pill|active|canvas|svg-layer|split|cols-2|cols-3|flow|grid-2|banner)",
+    r"\bD2L\b|d2l-(?:stage|header|main|footer|card|bar|dots|ambient|cam|h1|kp|pill|active|canvas|svg-layer|split|cols-2|cols-3|flow|grid-2|banner)",
     re.IGNORECASE,
 )
 

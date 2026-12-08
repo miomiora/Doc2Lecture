@@ -696,6 +696,67 @@ def test_stage4_spec_hash_and_legacy_duration_cache_invalidation(tmp_path: Path)
     assert _is_asset_cached_on_disk(asset, assets_dir, fps=30, expected_spec_hash=h2) is False
 
 
+def test_d2l_v2_runtime_and_remotion_kit_gates_and_staging(tmp_path: Path) -> None:
+    from doc2lecture.engine.gates import (
+        validate_animation_timing_sync,
+        validate_html_anim_code,
+        validate_remotion_tsx_code,
+    )
+    from doc2lecture.gateways.media_gateway import _stage_d2l_remotion_kit
+    from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+    # 1. Stage runtime v2 injects Anti-Slideshow CSS (.d2l-ambient, .d2l-cam) & JS primitives
+    raw_v2 = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>"
+        "<div class='d2l-stage'><div class='d2l-dots' id='d'></div><div class='d2l-ambient'></div>"
+        "<div class='d2l-main'><div class='d2l-cam' id='c'><div class='d2l-card' id='a'>Card</div></div></div></div>"
+        "<script>(function(){var D=24.0;window.renderAt=function(t){"
+        "D2L.backdrop(d,t);D2L.camera(c,t,[{t:0,target:'#a',scale:1.04}],{duration:D});"
+        "D2L.revealSpring(a,t,0.2);D2L.spotlight(a,t,14.5,22.0,{anyActive:true});"
+        "};window.renderAt(0);})();</script></body></html>"
+    )
+    injected = inject_d2l_stage_runtime(raw_v2)
+    for token in (".d2l-ambient", ".d2l-cam", "revealSpring", "spotlight", "drawPath", "pulseAlong", "backdrop", "camera"):
+        assert token in injected
+    assert validate_html_anim_code(injected) == []
+    cues = "[t=0.2s] intro\n[t=14.5s] mid\n[t=22.0s] end"
+    assert validate_animation_timing_sync(injected, lang="html", duration_s=24.0, timing_cues=cues) == []
+
+    # 2. Parameterized ./d2l-kit TSX scene passes static + timing gates without raw useCurrentFrame boilerplate
+    kit_tsx = (
+        "import React from 'react';\n"
+        "import { CycleFlowCard } from './d2l-kit';\n"
+        "export default function Scene() {\n"
+        "  return <CycleFlowCard title='闭环' nodes={[\n"
+        "    { title: 'A', desc: 'step1', icon: 'search', tone: 'blue', enterSec: 0.2, highlight: [1.0, 12.0] },\n"
+        "    { title: 'B', desc: 'step2', icon: 'play', tone: 'green', enterSec: 0.5, highlight: [14.5, 22.0] },\n"
+        "  ]} conclusion={{ text: '完成', startSec: 21.0 }} />;\n"
+        "}\n"
+    )
+    assert validate_remotion_tsx_code(kit_tsx) == []
+    assert validate_animation_timing_sync(kit_tsx, lang="tsx", duration_s=24.0, timing_cues=cues) == []
+
+    # Still blocks forbidden URLs, Math.random(), and proprietary fonts even with ./d2l-kit
+    bad_kit_tsx = kit_tsx.replace("闭环", "https://evil.example/x.png") + "\n// Microsoft YaHei Math.random()"
+    bad_errs = validate_remotion_tsx_code(bad_kit_tsx)
+    assert any("external URL" in e for e in bad_errs)
+    assert any("proprietary font" in e.lower() for e in bad_errs)
+    assert any("Math.random" in e for e in bad_errs)
+
+    # 3. _stage_d2l_remotion_kit copies clean offline Remotion kit into workbuddy project dir
+    _stage_d2l_remotion_kit(tmp_path)
+    kit_dir = tmp_path / "d2l-kit"
+    assert (kit_dir / "index.ts").is_file()
+    assert (kit_dir / "core.tsx").is_file()
+    assert (kit_dir / "cards.tsx").is_file()
+    for f in (kit_dir / "core.tsx", kit_dir / "cards.tsx"):
+        txt = f.read_text(encoding="utf-8")
+        assert "Math.random(" not in txt
+        assert "http://" not in txt and "https://" not in txt
+        assert "Microsoft YaHei" not in txt and "PingFang SC" not in txt
+
+
+
 
 
 

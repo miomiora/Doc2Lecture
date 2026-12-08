@@ -622,4 +622,67 @@ async def test_deterministic_fallback_svg_all_visual_types_pass_playwright_audit
         await shutdown_browser_pool()
 
 
+@pytest.mark.asyncio
+async def test_d2l_v2_anti_slideshow_camera_and_primitives_pass_playwright_audit(tmp_path: Path) -> None:
+    """D2L v2 camera safe-zone clamp, backdrop, spring reveal, spotlight, drawPath, and pulseAlong must pass Playwright audit."""
+    from visual_render.app import render_html_to_png, shutdown_browser_pool
+    from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+    html_path = tmp_path / "d2l_v2_cam.html"
+    html_path.write_text(
+        inject_d2l_stage_runtime(
+            """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+            <div class="d2l-stage">
+              <div class="d2l-dots" id="dots"></div>
+              <div class="d2l-ambient" id="amb"></div>
+              <div class="d2l-bar" id="bar"></div>
+              <div class="d2l-header"><h1 class="d2l-h1">反 PPT 运镜与物理动效校验</h1></div>
+              <div class="d2l-main">
+                <div class="d2l-cam" id="cam">
+                  <svg class="d2l-svg-layer" viewBox="0 0 1744 690">
+                    <path id="edge" d="M 620 260 L 1120 260" fill="none" stroke="#2563EB" stroke-width="3"/>
+                    <circle id="dot" r="5" fill="#2563EB" opacity="0"/>
+                  </svg>
+                  <div class="d2l-cols-3">
+                    <div class="d2l-card" id="c1"><h3>节点 A</h3><p>负责任务拆解与规划</p></div>
+                    <div class="d2l-card" id="c2"><h3>节点 B</h3><p>负责上下文与观测汇总</p></div>
+                    <div class="d2l-card" id="c3"><h3>节点 C</h3><p>负责外部工具调用执行</p></div>
+                  </div>
+                </div>
+              </div>
+              <div class="d2l-footer"></div>
+            </div>
+            <script>(function(){
+              var D=18.0,$=function(id){return document.getElementById(id);};
+              var kfs=[
+                {t:0,target:'#c1',scale:1.25,hold:5},
+                {t:6,target:'#c2',scale:1.20,hold:5},
+                {t:12,target:'#c3',scale:1.25,hold:5}
+              ];
+              window.renderAt=function(t){
+                D2L.bar($('bar'),t,D);
+                D2L.backdrop($('dots'),t,{ambientEl:$('amb')});
+                D2L.camera($('cam'),t,kfs,{duration:D});
+                D2L.spotlight($('c1'),t,0,6,{anyActive:true,breatheAmp:2});
+                D2L.spotlight($('c2'),t,6,12,{anyActive:true,breatheAmp:2});
+                D2L.spotlight($('c3'),t,12,18,{anyActive:true,breatheAmp:2});
+                D2L.drawPath($('edge'),t,1.0,1.0,{flowDash:'7 7'});
+                D2L.pulseAlong($('dot'),$('edge'),t,2.0,2.2);
+              };
+              window.renderAt(0);
+            })();</script></body></html>"""
+        ),
+        encoding="utf-8",
+    )
+    try:
+        for sec in (0.5, 8.0, 15.0):
+            out = tmp_path / f"frame_{sec}.png"
+            res = await render_html_to_png(html_path, out, at_seconds=sec, check_layout=True)
+            assert res["status"] == "ok"
+            assert out.exists() and out.stat().st_size > 1000
+    finally:
+        await shutdown_browser_pool()
+
+
+
 

@@ -407,11 +407,13 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
     if "export default" not in cleaned:
         errors.append("Remotion scene must contain `export default function Scene...`.")
 
-    if "from 'remotion'" not in cleaned and 'from "remotion"' not in cleaned:
-        errors.append("Remotion scene must import primitives from 'remotion'.")
+    uses_d2l_kit = bool(re.search(r"""from\s+['"]\.\/d2l-kit(?:\/[^'"]+)?['"]""", cleaned))
+    if not uses_d2l_kit:
+        if "from 'remotion'" not in cleaned and 'from "remotion"' not in cleaned:
+            errors.append("Remotion scene must import primitives from 'remotion' (or './d2l-kit').")
 
-    if "useCurrentFrame" not in cleaned:
-        errors.append("Remotion scene must call `useCurrentFrame()` for frame-driven motion.")
+        if "useCurrentFrame" not in cleaned:
+            errors.append("Remotion scene must call `useCurrentFrame()` for frame-driven motion (or use './d2l-kit' cards).")
 
     if "Math.random(" in cleaned:
         errors.append("Remotion scene must not call Math.random() (parallel frame rendering must be deterministic).")
@@ -423,11 +425,15 @@ _HTML_D_DECL_RE = re.compile(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[
 _CUE_TRIGGER_RE = re.compile(r"t=(\d+(?:\.\d+)?)s")
 _SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL)
 _HTML_TIME_TRIGGER_PATTERNS = (
-    re.compile(r"D2L\.(?:reveal|fade|prog)\s*\([^,]+,\s*[a-zA-Z_$][\w$]*\s*,\s*(\d+(?:\.\d+)?)"),
+    re.compile(
+        r"D2L\.(?:reveal|revealSpring|fade|prog|spring|win|spotlight|drawPath|pulseAlong|countUp)\s*\([^,]+,\s*[a-zA-Z_$][\w$]*\s*,\s*(\d+(?:\.\d+)?)"
+    ),
     re.compile(r"\b(?:t|sec)\s*>=?\s*(\d+(?:\.\d+)?)"),
 )
 _TSX_TIME_TRIGGER_PATTERNS = (
     re.compile(r"\bt\s*>=?\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"\b(?:startSec|enterSec|loopHighlightSec|shiftSec)\s*:\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"\bhighlight\s*:\s*\[\s*(\d+(?:\.\d+)?)"),
 )
 _ARRAY_TIMES_RE = re.compile(
     r"\b(?:HIGHLIGHT_TIMES|BEAT_TIMES|STARTS)\s*=\s*\[([0-9.,\s]+)\]"
