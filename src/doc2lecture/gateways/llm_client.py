@@ -12,6 +12,7 @@ import logging
 import random
 import re
 import time
+from types import SimpleNamespace
 import uuid
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -80,8 +81,132 @@ class QuotaWaitExhaustedError(RuntimeError):
     """Raised when continuous quota cooldown exceeded configured maximum wait duration."""
 
 
+class StructuredOutputError(RuntimeError):
+    """Raised when structured JSON output fails schema validation or is truncated mid-JSON."""
+
+    def __init__(self, message: str, *, truncated: bool = False) -> None:
+        super().__init__(message)
+        self.truncated = truncated
+
+
 class _ConfigReloadRetry(Exception):
     """Internal control-flow signal: live LLM config changed mid-retry/cooldown, rebuild request."""
+
+
+class _NormalizedCompletion:
+    """Normalized ChatCompletion facade shared by both streaming SSE and non-streaming responses."""
+
+    def __init__(
+        self,
+        *,
+        content: str,
+        model: str,
+        usage: Any = None,
+        finish_reason: str | None = None,
+    ) -> None:
+        self.model = model
+        self.usage = usage
+        self.finish_reason = finish_reason
+        self.choices = [
+            SimpleNamespace(
+                message=SimpleNamespace(content=content),
+                finish_reason=finish_reason,
+            )
+        ]
+
+
+def _extract_delta_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                txt = getattr(item, "text", None)
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+async def _consume_completion_response(
+    raw_resp: Any,
+    *,
+    requested_model: str,
+    idle_timeout_seconds: float,
+) -> Any:
+    """Consume an OpenAI AsyncStream with per-chunk idle timeout & heartbeat refresh, or pass through non-stream responses."""
+    if not hasattr(raw_resp, "__aiter__"):
+        return raw_resp
+
+    idle_timeout = max(30.0, float(idle_timeout_seconds))
+    content_parts: list[str] = []
+    actual_model = requested_model
+    final_usage: Any = None
+    finish_reason: str | None = None
+    last_hb = time.monotonic()
+
+    ait = raw_resp.__aiter__()
+    try:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(ait.__anext__(), timeout=idle_timeout)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError as exc:
+                raise httpx.ReadTimeout(
+                    f"LLM stream idle timeout: no chunk received for {int(idle_timeout)}s"
+                ) from exc
+
+            chunk_model = getattr(chunk, "model", None)
+            if chunk_model:
+                actual_model = str(chunk_model)
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                final_usage = chunk_usage
+
+            choices = getattr(chunk, "choices", None) or []
+            if choices:
+                ch0 = choices[0]
+                fr = getattr(ch0, "finish_reason", None)
+                if fr:
+                    finish_reason = str(fr)
+                delta = getattr(ch0, "delta", None)
+                if delta is not None:
+                    delta_text = _extract_delta_text(getattr(delta, "content", None))
+                    if delta_text:
+                        content_parts.append(delta_text)
+
+            now = time.monotonic()
+            if now - last_hb >= 5.0:
+                last_hb = now
+                job = get_active_job()
+                if job is not None and hasattr(job, "touch_heartbeat"):
+                    try:
+                        job.touch_heartbeat()
+                    except Exception:
+                        pass
+                runtime_heartbeat.mark_progress()
+    finally:
+        close_fn = getattr(raw_resp, "close", None) or getattr(raw_resp, "aclose", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+
+    return _NormalizedCompletion(
+        content="".join(content_parts),
+        model=actual_model,
+        usage=final_usage,
+        finish_reason=finish_reason,
+    )
 
 
 def _secret_hash(secret: str) -> str:
@@ -434,8 +559,11 @@ class OpenAICompatClient:
         self._json_object_supported: bool = config.structured_mode in ("auto", "json_object")
         self._json_object_supported_map: dict[str, bool] = {}
         self._reasoning_param_supported: dict[str, bool] = {}
+        self._streaming_supported_map: dict[str, bool] = {}
+        self._stream_options_supported_map: dict[str, bool] = {}
         self._max_tokens_cap_map: dict[str, int] = {}
         self._last_role_route: dict[str, tuple[str, str, str, str | None, int]] = {}
+        self._last_finish_reason: str | None = None
         self._quota_locks: dict[str, asyncio.Lock] = {}
         self._quota_recovered_at: dict[str, float] = {}
 
@@ -806,10 +934,21 @@ class OpenAICompatClient:
                     scope_key=scope_key,
                     model=model,
                 ):
-                    resp = await client.chat.completions.create(**kwargs)
+                    raw_resp = await client.chat.completions.create(**kwargs)
+                    resp = await _consume_completion_response(
+                        raw_resp,
+                        requested_model=model,
+                        idle_timeout_seconds=float(cfg.timeout_seconds),
+                    )
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 pt, ct, tt, cached_t, reasoning_t = _extract_usage_tokens(resp)
                 actual_model = str(getattr(resp, "model", "") or model)
+                resp_choices = getattr(resp, "choices", None) or []
+                finish_reason = (
+                    getattr(resp, "finish_reason", None)
+                    or (getattr(resp_choices[0], "finish_reason", None) if resp_choices else None)
+                )
+                self._last_finish_reason = str(finish_reason) if finish_reason else None
                 if job is not None and hasattr(job, "set_current_model"):
                     try:
                         job.set_current_model(actual_model, role)
@@ -938,9 +1077,11 @@ class OpenAICompatClient:
         ]
 
         last_err: Exception | None = None
+        last_truncated = False
         cfg_init = self._resolve_live_config(role, log_change=False)
         max_attempts = max(1, int(cfg_init.max_retries) + 1)
         for attempt in range(max_attempts):
+            self._last_finish_reason = None
             raw_content = await self._chat_call(
                 role=role,
                 messages=messages,
@@ -948,25 +1089,45 @@ class OpenAICompatClient:
                 model=model_override,
                 reasoning_override=reasoning_override,
             )
+            was_truncated = self._last_finish_reason == "length"
             json_str = extract_json_payload(raw_content)
             try:
                 return response_model.model_validate_json(json_str)
             except (ValidationError, ValueError) as exc:
                 last_err = exc
+                last_truncated = was_truncated
                 cur_max = max(1, int(self.config.max_retries) + 1)
                 if attempt >= cur_max - 1:
                     break
-                messages.append({"role": "assistant", "content": raw_content})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一次输出未通过 JSON Schema 校验，具体错误如下：\n{exc}\n"
-                            "请修正并仅重新输出完整的合法 JSON 对象。"
-                        ),
-                    }
-                )
-        raise RuntimeError(f"[{role}] Structured output failed after {max_attempts} attempts: {last_err}")
+                if was_truncated:
+                    # Truncated outputs hit the model's output token cap: do not echo the giant partial
+                    # JSON back into context; instead ask for a strictly tighter valid JSON object.
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "上一次输出因达到长度上限被截断，导致 JSON 不完整。"
+                                "请大幅精简各列表描述字数（每项 1~2 句精炼要点），仅重新输出完整且闭合的合法 JSON 对象。"
+                            ),
+                        }
+                    )
+                else:
+                    assistant_echo = raw_content if len(raw_content) <= 12000 else (raw_content[:12000] + "\n...[truncated]")
+                    messages.append({"role": "assistant", "content": assistant_echo})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出未通过 JSON Schema 校验，具体错误如下：\n{exc}\n"
+                                "请修正并仅重新输出完整的合法 JSON 对象。"
+                            ),
+                        }
+                    )
+        trunc_note = " (output truncated at finish_reason=length)" if last_truncated else ""
+        raise StructuredOutputError(
+            f"[{role}] Structured output failed after {max_attempts} attempts{trunc_note}: {last_err}",
+            truncated=last_truncated,
+        )
 
     async def complete_code(
         self,
@@ -1017,6 +1178,7 @@ class OpenAICompatClient:
                 cfg.max_tokens_for_role(role, effective_effort=effort),
                 self._max_tokens_cap_map.get(mt_key, 10**9),
             )
+            use_stream = bool(cfg.stream) and self._streaming_supported_map.get(r_key, True)
             kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": [
@@ -1029,6 +1191,10 @@ class OpenAICompatClient:
                 "temperature": cfg.temperature,
                 "max_tokens": max_tok,
             }
+            if use_stream:
+                kwargs["stream"] = True
+                if self._stream_options_supported_map.get(r_key, True):
+                    kwargs["stream_options"] = {"include_usage": True}
             if effort and self._reasoning_param_supported.get(r_key, True):
                 kwargs.update(_build_reasoning_kwargs(base_url, model, effort))
             try:
@@ -1037,6 +1203,14 @@ class OpenAICompatClient:
                 continue
             except APIStatusError as exc:
                 err_low = str(exc).lower()
+                if exc.status_code in (400, 422) and "stream_options" in kwargs and any(
+                    tok in err_low for tok in ("stream_options", "include_usage")
+                ):
+                    self._stream_options_supported_map[r_key] = False
+                    continue
+                if exc.status_code in (400, 422) and kwargs.get("stream") and "stream" in err_low and "stream_options" not in err_low:
+                    self._streaming_supported_map[r_key] = False
+                    continue
                 if exc.status_code in (400, 422) and "max_tokens" in err_low:
                     lower_cap = _next_lower_max_tokens(str(exc), max_tok)
                     if lower_cap is not None:
@@ -1081,12 +1255,17 @@ class OpenAICompatClient:
                 self._max_tokens_cap_map.get(mt_key, 10**9),
             )
 
+            use_stream = bool(cfg.stream) and self._streaming_supported_map.get(r_key, True)
             kwargs: dict[str, Any] = {
                 "model": eff_model,
                 "messages": messages,
                 "temperature": cfg.temperature,
                 "max_tokens": max_tok,
             }
+            if use_stream:
+                kwargs["stream"] = True
+                if self._stream_options_supported_map.get(r_key, True):
+                    kwargs["stream_options"] = {"include_usage": True}
             if use_json_fmt:
                 kwargs["response_format"] = {"type": "json_object"}
             if apply_reasoning:
@@ -1102,6 +1281,14 @@ class OpenAICompatClient:
                 continue
             except APIStatusError as exc:
                 err_low = str(exc).lower()
+                if exc.status_code in (400, 422) and "stream_options" in kwargs and any(
+                    tok in err_low for tok in ("stream_options", "include_usage")
+                ):
+                    self._stream_options_supported_map[r_key] = False
+                    continue
+                if exc.status_code in (400, 422) and kwargs.get("stream") and "stream" in err_low and "stream_options" not in err_low:
+                    self._streaming_supported_map[r_key] = False
+                    continue
                 if exc.status_code in (400, 422) and "max_tokens" in err_low:
                     lower_cap = _next_lower_max_tokens(str(exc), max_tok)
                     if lower_cap is not None:

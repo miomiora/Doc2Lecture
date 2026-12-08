@@ -11,6 +11,8 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
+import httpx
+from openai import APIStatusError, APITimeoutError
 from pydantic import BaseModel, Field
 
 from doc2lecture.compilers.pdf_parser import (
@@ -36,7 +38,12 @@ from doc2lecture.engine.state import (
     mark_step_finished,
     mark_step_running,
 )
-from doc2lecture.gateways.llm_client import LLMGatewayProtocol
+from doc2lecture.gateways.llm_client import (
+    FatalLLMAuthError,
+    LLMGatewayProtocol,
+    QuotaWaitExhaustedError,
+    StructuredOutputError,
+)
 from doc2lecture.prompts import (
     BOOK_STRUCTURE_SYSTEM,
     CHAPTER_KP_SYSTEM,
@@ -158,28 +165,26 @@ def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
 
 
 def _format_rich_batch_kps(kps: list[KnowledgePoint]) -> str:
-    """Rich structured digest for a single hierarchical planning batch (~20-50 KPs) preserving section & must_explain."""
+    """Streamlined structured digest for a planning batch preserving section, prereqs, and must_explain without bloat."""
     items: list[dict[str, object]] = []
     for kp in kps:
         imp = kp.importance.value if hasattr(kp.importance, "value") else str(kp.importance)
         diff = kp.difficulty.value if hasattr(kp.difficulty, "value") else str(kp.difficulty)
         entry: dict[str, object] = {
             "id": kp.knowledge_id,
-            "chapter_id": kp.chapter_id,
-            "source_section": kp.source.source_section or "",
+            "ch": kp.chapter_id,
+            "sec": " ".join((kp.source.source_section or "").split())[:48],
             "name": kp.name,
-            "importance": imp,
-            "difficulty": diff,
+            "imp": imp,
+            "diff": diff,
             "type": kp.knowledge_type,
-            "recommended_duration": kp.teaching_requirements.recommended_duration,
-            "pdf_pages": kp.source.pdf_pages,
-            "prerequisites": kp.prerequisites,
-            "description": kp.description,
+            "dur": kp.teaching_requirements.recommended_duration,
+            "desc": " ".join(kp.description.split())[:160],
         }
+        if kp.prerequisites:
+            entry["pre"] = kp.prerequisites
         if kp.teaching_requirements.must_explain:
-            entry["must_explain"] = kp.teaching_requirements.must_explain
-        if kp.teaching_requirements.examples:
-            entry["examples"] = kp.teaching_requirements.examples[:3]
+            entry["must"] = [" ".join(m.split())[:80] for m in kp.teaching_requirements.must_explain[:4] if m.strip()]
         items.append(entry)
     return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
@@ -597,6 +602,160 @@ def _merge_dependency_graphs(
                 seen.add(key)
                 edges.append(e)
     return KnowledgeDependencyGraph(edges=edges)
+
+
+def _build_baseline_kp_dependency_graph(
+    all_kps: list[KnowledgePoint],
+    valid_kp_ids: set[str],
+) -> KnowledgeDependencyGraph:
+    """Deterministically seed cycle-free baseline DAG edges from A2-extracted `kp.prerequisites`.
+
+    Forward chronological edges (earlier KP -> later KP) are inserted before backward edges so a noisy
+    backward prerequisite never displaces valid sequential dependencies.
+    """
+    kp_order = {kp.knowledge_id: idx for idx, kp in enumerate(all_kps)}
+    adj: dict[str, set[str]] = {}
+    edges: list[KnowledgeDependencyEdge] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _can_reach(src: str, target: str) -> bool:
+        stack = [src]
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(adj.get(cur, ()))
+        return False
+
+    forward_pairs: list[tuple[str, str]] = []
+    backward_pairs: list[tuple[str, str]] = []
+    for kp in all_kps:
+        to_id = kp.knowledge_id
+        if to_id not in valid_kp_ids:
+            continue
+        to_pos = kp_order.get(to_id, 0)
+        for raw_pre in kp.prerequisites:
+            from_id = str(raw_pre or "").strip()
+            if not from_id or from_id == to_id or from_id not in valid_kp_ids:
+                continue
+            if kp_order.get(from_id, 0) < to_pos:
+                forward_pairs.append((from_id, to_id))
+            else:
+                backward_pairs.append((from_id, to_id))
+
+    for from_id, to_id in (*forward_pairs, *backward_pairs):
+        key = (from_id, to_id)
+        if key in seen:
+            continue
+        if _can_reach(to_id, from_id):
+            continue
+        seen.add(key)
+        adj.setdefault(from_id, set()).add(to_id)
+        edges.append(KnowledgeDependencyEdge(from_kp_id=from_id, to_kp_id=to_id, relation="prerequisite"))
+    return KnowledgeDependencyGraph(edges=edges)
+
+
+def _split_kps_along_section_boundary(kps: list[KnowledgePoint]) -> tuple[list[KnowledgePoint], list[KnowledgePoint]]:
+    """Split a KP list into two balanced halves, preferring chapter or source_section boundaries near midpoint."""
+    n = len(kps)
+    mid = n // 2
+    lo = max(2, int(n * 0.28))
+    hi = min(n - 2, int(n * 0.72))
+    if lo > hi:
+        return kps[:mid], kps[mid:]
+
+    best_chapter_split: int | None = None
+    best_chapter_dist = n
+    best_section_split: int | None = None
+    best_section_dist = n
+
+    for idx in range(lo, hi + 1):
+        prev_kp = kps[idx - 1]
+        cur_kp = kps[idx]
+        dist = abs(idx - mid)
+        if prev_kp.chapter_id != cur_kp.chapter_id and dist < best_chapter_dist:
+            best_chapter_split = idx
+            best_chapter_dist = dist
+        else:
+            prev_sec = _section_group_key(prev_kp)
+            cur_sec = _section_group_key(cur_kp)
+            if prev_sec and cur_sec and prev_sec != cur_sec and dist < best_section_dist:
+                best_section_split = idx
+                best_section_dist = dist
+
+    split_at = best_chapter_split if best_chapter_split is not None else (
+        best_section_split if best_section_split is not None else mid
+    )
+    return kps[:split_at], kps[split_at:]
+
+
+def _is_splittable_a3_error(exc: BaseException) -> bool:
+    """Return True if an A3 LLM failure is caused by oversized JSON/context/truncation and can be bisected."""
+    if isinstance(exc, (FatalLLMAuthError, QuotaWaitExhaustedError, asyncio.CancelledError, GateError)):
+        return False
+    if isinstance(exc, (StructuredOutputError, APITimeoutError, httpx.TimeoutException)):
+        return True
+    msg_low = str(exc).lower()
+    if isinstance(exc, APIStatusError) and exc.status_code in (400, 413, 422):
+        return any(
+            tok in msg_low
+            for tok in (
+                "context length",
+                "maximum context",
+                "too long",
+                "too large",
+                "token limit",
+                "max_tokens",
+                "payload",
+                "input length",
+                "prompt is too long",
+            )
+        )
+    if isinstance(exc, RuntimeError) and (
+        "structured output failed" in msg_low or "finish_reason=length" in msg_low or "json" in msg_low
+    ):
+        return True
+    return False
+
+
+def _a3_batch_cache_sig(
+    b_kps: list[KnowledgePoint],
+    *,
+    prior_lessons_tail: list[str],
+    repair_feedback: str,
+) -> str:
+    payload = {
+        "kps": [
+            (
+                kp.knowledge_id,
+                kp.chapter_id,
+                kp.source.source_section,
+                kp.name,
+                kp.importance.value if hasattr(kp.importance, "value") else str(kp.importance),
+                kp.difficulty.value if hasattr(kp.difficulty, "value") else str(kp.difficulty),
+                kp.description[:160],
+                kp.prerequisites,
+            )
+            for kp in b_kps
+        ],
+        "prior_lessons": prior_lessons_tail,
+        "feedback": repair_feedback,
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+
+def _format_lesson_outline_lines(plan: CurriculumPlan) -> list[str]:
+    lines: list[str] = []
+    for mod_id, _, les in plan.iter_lessons():
+        kps_brief = ",".join(les.knowledge_points[:5])
+        if len(les.knowledge_points) > 5:
+            kps_brief += f"...({len(les.knowledge_points)})"
+        lines.append(f"{mod_id}/{les.lesson_id} 《{les.lesson_title}》 ({les.duration_minutes}m | {kps_brief})")
+    return lines
 
 
 def _merge_audit_reports(project_id: str, round_idx: int, reports: list[AuditReport]) -> AuditReport:
@@ -1273,6 +1432,7 @@ async def run_stage1_curriculum(
 
     # Cache per-batch hierarchical results across audit repair rounds so only flagged batches re-run
     batch_bundles: dict[int, _ArchitectBundle] = {}
+    a3_batch_cache_dir = stage1_dir / "a3_batch_cache"
 
     with audit_context(project_dir=project_dir, stage="stage1", step_id="A3_curriculum_and_audit") as a3_audit:
         for round_idx in range(1, max_rounds + 1):
@@ -1292,11 +1452,8 @@ async def run_stage1_curriculum(
                 knowledge_points=all_kps,
             )
             master_path.write_text(master.model_dump_json(indent=2), encoding="utf-8")
-            kp_payload_text = (
-                _format_compact_kp_digest(master)
-                if master.total_count > 30
-                else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
-            )
+            kp_payload_text = _format_compact_kp_digest(master)
+            baseline_dep_graph = _build_baseline_kp_dependency_graph(all_kps, seen_kp_ids)
 
             # Determine chapters still needing planning (excludes preserved incremental KPs)
             unplanned_chapter_kps: list[ChapterKnowledge] = []
@@ -1313,6 +1470,122 @@ async def run_stage1_curriculum(
                         )
                     )
 
+            async def _plan_kp_slice(
+                slice_label: str,
+                slice_cids: list[str],
+                slice_kps: list[KnowledgePoint],
+                *,
+                start_mod_num: int,
+                start_les_num: int,
+                prior_kps: list[str],
+                prior_lessons: list[str],
+                batch_hint: str = "",
+                depth: int = 0,
+            ) -> _ArchitectBundle:
+                prior_ctx = "\n".join(prior_kps[-160:]) if prior_kps else "（无前序知识点）"
+                prior_les_ctx = "\n".join(prior_lessons[-60:]) if prior_lessons else "（无前序课程）"
+                s_prompt = (
+                    f"书籍/资料总名称：{book_structure.book_title}\n"
+                    f"全书核心主线：{book_structure.core_thread}\n"
+                    f"当前规划范围{batch_hint}：{slice_label}（涵盖章节：{', '.join(slice_cids)}）\n"
+                    f"模块起始编号：M{start_mod_num:02d} | 课时起始编号：L{start_les_num:03d}\n\n"
+                    f"前序已规划课程目录（请自然承接、避免重复主题）：\n{prior_les_ctx}\n\n"
+                    f"前序已规划知识点索引（仅作前置依赖边 `from_kp_id` 引用参考，本批严禁重复排课）：\n{prior_ctx}\n\n"
+                    f"本批待排课知识点详情（共 {len(slice_kps)} 项，必须 100% 覆盖全部 core 知识点，原则上覆盖全部 important）：\n"
+                    f"{_format_rich_batch_kps(slice_kps)}\n\n"
+                    "排课硬要求：\n"
+                    "1. 严格沿 `sec` 小节与核心主题边界聚合，一课聚焦 1 个清晰主题（通常 2~3 个紧密关联 KP；硬核机制/实验可 1~2 个 KP；严禁跨无关小节硬拼 5 个 KP 的拼盘课）；\n"
+                    "2. `duration_minutes` 按难度与展开深度实事求是设定（6~16 分钟，严禁全部硬写 10 分钟）；\n"
+                    "3. `lesson_title` 必须与本课实际 `knowledge_points` 严格一致；`source_mapping` 留空 `[]`；每课各列表字段保持 2~3 条精炼要点；\n"
+                    "4. 系统已自动合并 A2 提取的 `pre` 基础依赖边，`dependency_graph.edges` 仅需补充重要的跨章/关键依赖边即可。"
+                )
+                if repair_feedback:
+                    s_prompt += f"\n\n【定向修订反馈（请针对本范围问题修复）】\n{repair_feedback}"
+
+                try:
+                    bundle = await llm.complete_structured(
+                        role="curriculum_architect",
+                        system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                        user_prompt=s_prompt,
+                        response_model=_ArchitectBundle,
+                    )
+                except Exception as exc:
+                    if _is_splittable_a3_error(exc) and len(slice_kps) >= 6 and depth < 3:
+                        left_kps, right_kps = _split_kps_along_section_boundary(slice_kps)
+                        _emit(
+                            f"[A3] 批次「{slice_label}」（{len(slice_kps)} KP）触发输出截断/JSON或上下文异常，"
+                            f"沿小节边界自动拆分为 {len(left_kps)} + {len(right_kps)} KP 重试..."
+                        )
+                        left_cids = list(dict.fromkeys(kp.chapter_id for kp in left_kps))
+                        right_cids = list(dict.fromkeys(kp.chapter_id for kp in right_kps))
+                        left_bundle = await _plan_kp_slice(
+                            f"{slice_label} · 前半",
+                            left_cids,
+                            left_kps,
+                            start_mod_num=start_mod_num,
+                            start_les_num=start_les_num,
+                            prior_kps=prior_kps,
+                            prior_lessons=prior_lessons,
+                            batch_hint=batch_hint,
+                            depth=depth + 1,
+                        )
+                        left_mods, left_lid_map = _renumber_modules_and_lessons(
+                            left_bundle.curriculum_plan.modules,
+                            start_mod_num=start_mod_num,
+                            start_lesson_num=start_les_num,
+                        )
+                        left_plan_renum = left_bundle.curriculum_plan.model_copy(update={"modules": left_mods})
+                        next_prior_kps = list(prior_kps) + [f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}" for kp in left_kps]
+                        next_prior_lessons = list(prior_lessons) + _format_lesson_outline_lines(left_plan_renum)
+                        right_bundle = await _plan_kp_slice(
+                            f"{slice_label} · 后半",
+                            right_cids,
+                            right_kps,
+                            start_mod_num=start_mod_num + len(left_mods),
+                            start_les_num=start_les_num + len(left_lid_map),
+                            prior_kps=next_prior_kps,
+                            prior_lessons=next_prior_lessons,
+                            batch_hint=batch_hint,
+                            depth=depth + 1,
+                        )
+                        right_mods, _ = _renumber_modules_and_lessons(
+                            right_bundle.curriculum_plan.modules,
+                            start_mod_num=start_mod_num + len(left_mods),
+                            start_lesson_num=start_les_num + len(left_lid_map),
+                        )
+                        merged_plan = left_plan_renum.model_copy(update={"modules": [*left_mods, *right_mods]})
+                        slice_valid_ids = {kp.knowledge_id for kp in slice_kps} | seen_kp_ids
+                        merged_dep = _merge_dependency_graphs(
+                            [left_bundle.dependency_graph, right_bundle.dependency_graph],
+                            slice_valid_ids,
+                        )
+                        return _ArchitectBundle(dependency_graph=merged_dep, curriculum_plan=merged_plan)
+                    raise
+
+                # Local per-slice gate check (1 quick local retry if batch dropped core KPs)
+                slice_master = KnowledgeMaster(
+                    project_id=status.project_id,
+                    total_count=len(slice_kps),
+                    knowledge_points=slice_kps,
+                )
+                _normalize_plan_prerequisites(bundle.curriculum_plan, slice_master)
+                slice_kp_ids = {k.knowledge_id for k in slice_kps}
+                slice_baseline = _build_baseline_kp_dependency_graph(slice_kps, slice_kp_ids)
+                _, b_errs = compute_and_validate_curriculum(
+                    slice_master,
+                    _merge_dependency_graphs([slice_baseline, bundle.dependency_graph], slice_kp_ids),
+                    bundle.curriculum_plan,
+                )
+                if b_errs:
+                    _emit(f"[A3] 批次「{slice_label}」局部闸门未通过（{b_errs[0][:80]}），局部重试 1 次...")
+                    bundle = await llm.complete_structured(
+                        role="curriculum_architect",
+                        system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                        user_prompt=s_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
+                        response_model=_ArchitectBundle,
+                    )
+                return bundle
+
             use_hierarchical = (
                 master.total_count > config.pipeline.stage1_hierarchical_kp_threshold
                 or len(unplanned_chapter_kps) >= 3
@@ -1321,24 +1594,17 @@ async def run_stage1_curriculum(
 
             if not use_hierarchical:
                 _emit(f"[A3] 第 {round_idx}/{max_rounds} 轮：已汇总 {master.total_count} 个知识点，正在规划课程大纲与依赖图...")
-                arch_prompt = (
-                    f"书籍名称：{book_structure.book_title}\n"
-                    f"核心主线：{book_structure.core_thread}\n"
-                    f"全书提取知识点主表（共 {master.total_count} 项，格式：ID | 章节 | 小节 | 重要度 | 难度 | 类型 | 时长 | 名称 | 前置 | 页码 | 要点数 | 简述）：\n"
-                    f"{kp_payload_text}\n\n"
-                    "提示：请按 `source_section`（小节）和主题内聚性安排 2~3 个紧密关联 KP 一节课（严禁机械按固定 5 个切片或统一硬写 10 分钟）；"
-                    "每节课的 `source_mapping` 可直接留空 `[]`，系统会按 `knowledge_points` 自动回填精确页码。"
+                single_cids = list(dict.fromkeys(kp.chapter_id for kp in all_kps))
+                bundle = await _plan_kp_slice(
+                    book_structure.book_title or status.project_id,
+                    single_cids,
+                    all_kps,
+                    start_mod_num=1,
+                    start_les_num=1,
+                    prior_kps=[],
+                    prior_lessons=[],
                 )
-                if repair_feedback:
-                    arch_prompt += f"\n\n【上一轮质量审核与硬闸门反馈（必须逐条修复）】\n{repair_feedback}"
-
-                bundle = await llm.complete_structured(
-                    role="curriculum_architect",
-                    system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                    user_prompt=arch_prompt,
-                    response_model=_ArchitectBundle,
-                )
-                dep_graph = _merge_dependency_graphs([bundle.dependency_graph], seen_kp_ids)
+                dep_graph = _merge_dependency_graphs([baseline_dep_graph, bundle.dependency_graph], seen_kp_ids)
                 plan = bundle.curriculum_plan
             else:
                 batches = _group_chapters_into_planning_batches(
@@ -1346,14 +1612,21 @@ async def run_stage1_curriculum(
                     target_kps=max(4, int(config.pipeline.stage1_batch_target_kps)),
                 )
                 _emit(
-                    f"[A3] 第 {round_idx}/{max_rounds} 轮：启用分层分模块规划（共 {master.total_count} 个知识点 → {len(batches)} 个独立规划批次，避免单次上下文过载与机械切片）..."
+                    f"[A3] 第 {round_idx}/{max_rounds} 轮：启用分层分模块规划（共 {master.total_count} 个知识点 → {len(batches)} 个独立规划批次，兼顾全局连贯性与输出稳定性）..."
                 )
 
-                # Build prior KP lookup accumulated strictly in curriculum order
+                # Build prior KP & lesson lookup accumulated strictly in curriculum order
                 prior_kp_lines: list[str] = []
                 for kp in all_kps:
                     if kp.knowledge_id in preserved_kp_ids:
                         prior_kp_lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}")
+                prior_lesson_lines: list[str] = []
+                if preserved_modules:
+                    prior_lesson_lines.extend(
+                        _format_lesson_outline_lines(
+                            CurriculumPlan(course_id="tmp", course_title="tmp", source_book="tmp", modules=preserved_modules)
+                        )
+                    )
 
                 running_les_num = next_start_lesson_num
                 running_mod_num = next_start_mod_num
@@ -1361,69 +1634,59 @@ async def run_stage1_curriculum(
 
                 for b_idx, (b_label, b_cids, b_kps) in enumerate(batches):
                     if b_idx not in batch_bundles:
-                        _emit(f"[A3] 正在规划批次 {b_idx + 1}/{len(batches)}：{b_label}（{len(b_kps)} 个知识点）...")
-                        prior_ctx = (
-                            "\n".join(prior_kp_lines[-180:])
-                            if prior_kp_lines
-                            else "（无前序批次）"
+                        b_sig = _a3_batch_cache_sig(
+                            b_kps,
+                            prior_lessons_tail=prior_lesson_lines[-20:],
+                            repair_feedback=repair_feedback,
                         )
-                        b_prompt = (
-                            f"书籍/资料总名称：{book_structure.book_title}\n"
-                            f"全书核心主线：{book_structure.core_thread}\n"
-                            f"当前规划批次（第 {b_idx + 1}/{len(batches)} 批）：{b_label}（涵盖章节：{', '.join(b_cids)}）\n"
-                            f"模块起始编号：M{running_mod_num:02d} | 课时起始编号：L{running_les_num:03d}\n\n"
-                            f"前序已规划知识点索引（仅作前置依赖边 `from_kp_id` 引用参考，本批严禁重复排课）：\n{prior_ctx}\n\n"
-                            f"本批待排课知识点详情（共 {len(b_kps)} 项，必须 100% 覆盖全部 core 知识点，原则上覆盖全部 important）：\n"
-                            f"{_format_rich_batch_kps(b_kps)}\n\n"
-                            "排课硬要求：\n"
-                            "1. 严格沿 `source_section` 小节和核心主题边界聚合，一课聚焦 1 个清晰主题（通常 2~3 个紧密关联 KP；硬核机制/实验可 1~2 个 KP；严禁跨无关小节硬拼 5 个 KP 的拼盘课）；\n"
-                            "2. `duration_minutes` 按难度与展开深度实事求是设定（6~16 分钟，严禁全部硬写 10 分钟）；\n"
-                            "3. `lesson_title` 必须与本课实际 `knowledge_points` 严格一致；`source_mapping` 留空 `[]` 由系统自动回填。"
-                        )
-                        if repair_feedback:
-                            b_prompt += f"\n\n【定向修订反馈（请针对本批次问题修复）】\n{repair_feedback}"
+                        cache_file = a3_batch_cache_dir / f"batch_{b_idx + 1:02d}_{b_sig}.json"
+                        loaded_from_disk: _ArchitectBundle | None = None
+                        if not force and not repair_feedback and cache_file.exists():
+                            try:
+                                loaded_from_disk = _ArchitectBundle.model_validate_json(cache_file.read_text(encoding="utf-8"))
+                                _emit(f"[A3] 复用批次 {b_idx + 1}/{len(batches)} 断点缓存：{b_label}（{len(b_kps)} KP）")
+                            except Exception:
+                                loaded_from_disk = None
 
-                        b_bundle = await llm.complete_structured(
-                            role="curriculum_architect",
-                            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                            user_prompt=b_prompt,
-                            response_model=_ArchitectBundle,
-                        )
-                        # Local per-batch gate check (1 quick local retry if batch dropped core KPs)
-                        b_master = KnowledgeMaster(
-                            project_id=status.project_id,
-                            total_count=len(b_kps),
-                            knowledge_points=b_kps,
-                        )
-                        _normalize_plan_prerequisites(b_bundle.curriculum_plan, b_master)
-                        _, b_errs = compute_and_validate_curriculum(
-                            b_master,
-                            _merge_dependency_graphs([b_bundle.dependency_graph], {k.knowledge_id for k in b_kps}),
-                            b_bundle.curriculum_plan,
-                        )
-                        if b_errs:
-                            _emit(f"[A3] 批次 {b_idx + 1}/{len(batches)} 局部闸门未通过（{b_errs[0][:80]}），局部重试 1 次...")
-                            b_bundle = await llm.complete_structured(
-                                role="curriculum_architect",
-                                system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                                user_prompt=b_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
-                                response_model=_ArchitectBundle,
+                        if loaded_from_disk is not None:
+                            batch_bundles[b_idx] = loaded_from_disk
+                        else:
+                            _emit(f"[A3] 正在规划批次 {b_idx + 1}/{len(batches)}：{b_label}（{len(b_kps)} 个知识点）...")
+                            b_bundle = await _plan_kp_slice(
+                                b_label,
+                                b_cids,
+                                b_kps,
+                                start_mod_num=running_mod_num,
+                                start_les_num=running_les_num,
+                                prior_kps=prior_kp_lines,
+                                prior_lessons=prior_lesson_lines,
+                                batch_hint=f"（第 {b_idx + 1}/{len(batches)} 批）",
                             )
-                        batch_bundles[b_idx] = b_bundle
+                            batch_bundles[b_idx] = b_bundle
+                            try:
+                                a3_batch_cache_dir.mkdir(parents=True, exist_ok=True)
+                                cache_file.write_text(b_bundle.model_dump_json(indent=2), encoding="utf-8")
+                            except OSError:
+                                pass
 
                     cur_bundle = batch_bundles[b_idx]
-                    n_b_lessons = len(cur_bundle.curriculum_plan.iter_lessons())
-                    n_b_mods = max(1, len(cur_bundle.curriculum_plan.modules))
-                    running_les_num += n_b_lessons
-                    running_mod_num += n_b_mods
+                    preview_mods, preview_lids = _renumber_modules_and_lessons(
+                        cur_bundle.curriculum_plan.modules,
+                        start_mod_num=running_mod_num,
+                        start_lesson_num=running_les_num,
+                    )
+                    preview_plan = cur_bundle.curriculum_plan.model_copy(update={"modules": preview_mods})
+                    prior_lesson_lines.extend(_format_lesson_outline_lines(preview_plan))
+                    running_les_num += len(preview_lids)
+                    running_mod_num += max(1, len(preview_mods))
                     for kp in b_kps:
                         prior_kp_lines.append(f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}")
 
                 # Deterministically assemble global plan & dependency graph
                 all_modules: list[CurriculumModule] = [m.model_copy(deep=True) for m in preserved_modules]
-                all_graphs: list[KnowledgeDependencyGraph] = (
-                    [KnowledgeDependencyGraph(edges=preserved_dep_edges)] if preserved_dep_edges else []
-                )
+                all_graphs: list[KnowledgeDependencyGraph] = [baseline_dep_graph]
+                if preserved_dep_edges:
+                    all_graphs.append(KnowledgeDependencyGraph(edges=preserved_dep_edges))
                 cur_mod_no = next_start_mod_num
                 cur_les_no = next_start_lesson_num
                 for b_idx in range(len(batches)):

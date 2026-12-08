@@ -311,6 +311,7 @@ class LLMConfig(BaseModel):
     temperature: float = 0.2
     max_tokens: int = 131072
     timeout_seconds: float = 240.0
+    stream: bool = True
     max_retries: int = 2
     transient_max_retries: int = 4
     quota_cooldown_initial_seconds: float = 60.0
@@ -503,8 +504,8 @@ class PipelineConfig(BaseModel):
     # Stage 1 scalability knobs: sub-chapter chunking & hierarchical per-module planning
     stage1_chapter_chunk_max_chars: int = 28000
     stage1_chapter_chunk_max_pages: int = 25
-    stage1_hierarchical_kp_threshold: int = 45
-    stage1_batch_target_kps: int = 40
+    stage1_hierarchical_kp_threshold: int = 28
+    stage1_batch_target_kps: int = 24
 
 
 class TTSConfig(BaseModel):

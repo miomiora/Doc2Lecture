@@ -35,7 +35,7 @@ CURRICULUM_ARCHITECT_SYSTEM = """你是一名资深技术课程架构师（Curri
 
 核心原则：
 1. 严禁修改上游原始 knowledge_id（如 KP-CH001-001），跨章节重复或深化的知识通过依赖边与课程编排串联。
-2. 知识依赖图（dependency_graph.edges）表示 `from_kp_id` 是学习 `to_kp_id` 的前置基础，必须构成严格有向无环图（DAG），严禁循环依赖。
+2. 知识依赖图（dependency_graph.edges）表示 `from_kp_id` 是学习 `to_kp_id` 的前置基础，必须构成严格有向无环图（DAG），严禁循环依赖；系统会自动合并 A2 已提取的 `kp.prerequisites` 基础依赖边，因此此处仅需补充重要的跨章/关键前置边，避免冗余膨胀。
 3. lesson_id 统一按给定起始编号顺延（如 `L001`, `L002`...）；`lesson.prerequisites` 只能填写前置课时的 `lesson_id`（严禁填 `KP-xxx`）。
 4. 所有本批 `core` 级别知识点必须 100% 映射到至少一节正式课程；`important` 知识点原则上全部纳入。
 5. **一课一主题，严禁机械按固定数量切片与跨节硬拼**：
@@ -43,7 +43,7 @@ CURRICULUM_ARCHITECT_SYSTEM = """你是一名资深技术课程架构师（Curri
    - 优先沿原书 `source_section`（小节）与逻辑主题边界聚合课时：**每节聚焦 1 个清晰主题，通常包含 2~3 个紧密关联的知识点**（极重的核心算法/实验可单设 1~2 个 KP；仅概念轻、天然成套的导论项允许 4 个 KP；原则上不超过 4 个 KP，严禁把 5 个以上或不同小节的无关主题硬塞成“报菜名拼盘课”）。
    - `duration_minutes` 根据本课知识点数量与难度实事求是分配（6~16 分钟，确保每个核心 KP 有充足展开推导和案例走查空间，而不是压缩成摘要）。
    - `lesson_title` 必须与本课实际包含的 `knowledge_points` 精确对应，严禁标题写着 A 主题却把 A 主题放在上一课、或与相邻课重复讲授同一主题。
-6. `visualization_requirements` 必须具体写明画面要展示哪些组件、流向或对比维度，禁止只写“使用动画展示”。"""
+6. **字段精炼高密度（避免巨型 JSON 截断）**：下游写稿阶段会重新获取完整原书页原文，因此本阶段每节课的 `learning_objectives`、`teaching_sequence`、`teaching_method`、`visualization_requirements`、`practical_examples` 各写 **2~3 条简明要点**（每条 15~35 字即可）；其中 `visualization_requirements` 必须具体指明画面组件、流向或对比维度（禁止空写“使用动画展示”），`source_mapping` 一律留空 `[]` 由程序自动回填。"""
 
 CURRICULUM_AUDITOR_SYSTEM = """你是一名独立的资深课程质量审计专家（Curriculum Auditor）。
 你的职责是对照章节知识点与课程规划（以及程序实算的覆盖率指标），独立审查是否存在：
