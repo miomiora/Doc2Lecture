@@ -726,6 +726,7 @@ export interface LLMPresetItem {
   visual_reasoning_effort: ReasoningEffort;
   context_window?: number;
   max_tokens: number;
+  enable_vision_qa?: boolean | null;
   has_api_key: boolean;
   api_key_masked: string;
   has_visual_api_key: boolean;

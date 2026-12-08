@@ -29,6 +29,7 @@ from doc2lecture.engine.gates import (
 )
 from doc2lecture.engine.observability import (
     audit_context,
+    get_active_job,
     local_engine_fingerprint,
     write_lesson_usage_report,
     write_project_usage_summary,
@@ -41,7 +42,12 @@ from doc2lecture.engine.state import (
     mark_step_running,
     sha256_file,
 )
-from doc2lecture.gateways.llm_client import FatalLLMAuthError, LLMGatewayProtocol, extract_code_payload
+from doc2lecture.gateways.llm_client import (
+    FatalLLMAuthError,
+    LLMGatewayProtocol,
+    VisionUnsupportedError,
+    extract_code_payload,
+)
 from doc2lecture.gateways.media_gateway import MediaServiceGateway
 from doc2lecture.prompts import (
     HTML_ANIM_CODER_SYSTEM,
@@ -204,12 +210,15 @@ async def _audit_asset_visuals(
             image_paths=valid_imgs[:3],
             response_model=AuditReport,
         )
-    except NotImplementedError:
+    except (NotImplementedError, VisionUnsupportedError):
         return True, ""
     except Exception as exc:
-        err_l = str(exc).lower()
-        if any(tok in err_l for tok in ("image_url", "vision", "multimodal", "unsupported", "unknown variant")):
-            return True, ""
+        job = get_active_job()
+        if job is not None and hasattr(job, "log"):
+            try:
+                job.log(f"⚠ [visual_qa/{asset.asset_id}] 视觉检查调用异常，已自动回退为纯 DOM 几何检查继续出片：{str(exc)[:140]}")
+            except Exception:
+                pass
         return True, ""
 
     if audit.is_passed:
@@ -1799,8 +1808,10 @@ async def run_stage4_production(
                         vision_warnings = [f"{i.issue_id}: {i.description}" for i in v_audit.blocking_issues]
                 except NotImplementedError:
                     pass
+                except VisionUnsupportedError as v_exc:
+                    vision_warnings.append(f"Vision QA 已自动回退跳过：{str(v_exc)[:180]}")
                 except Exception as v_exc:
-                    vision_warnings.append(f"Vision QA 已跳过（模型可能不支持多模态图片输入）：{str(v_exc)[:180]}")
+                    vision_warnings.append(f"Vision QA 调用异常已回退跳过（不影响成片交付）：{str(v_exc)[:180]}")
         d2_fp = d2_audit.to_fingerprint(note=f"profile={config.video.profile} | qa={qa_report.overall_status}")
         if "local:ffmpeg+ffprobe" not in d2_fp.engines:
             d2_fp.engines.insert(0, "local:ffmpeg+ffprobe")

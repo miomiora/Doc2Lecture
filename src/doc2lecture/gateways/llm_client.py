@@ -89,6 +89,10 @@ class StructuredOutputError(RuntimeError):
         self.truncated = truncated
 
 
+class VisionUnsupportedError(RuntimeError):
+    """Raised when the active visual_qa route is known not to support image/vision inputs or tripped circuit breaker."""
+
+
 class _ConfigReloadRetry(Exception):
     """Internal control-flow signal: live LLM config changed mid-retry/cooldown, rebuild request."""
 
@@ -561,6 +565,8 @@ class OpenAICompatClient:
         self._reasoning_param_supported: dict[str, bool] = {}
         self._streaming_supported_map: dict[str, bool] = {}
         self._stream_options_supported_map: dict[str, bool] = {}
+        self._vision_unsupported_map: dict[str, str] = {}
+        self._vision_consecutive_errors: dict[str, int] = {}
         self._max_tokens_cap_map: dict[str, int] = {}
         self._last_role_route: dict[str, tuple[str, str, str, str | None, int]] = {}
         self._last_finish_reason: str | None = None
@@ -1172,6 +1178,8 @@ class OpenAICompatClient:
             model = cfg.model_for_role(role)
             base_url = cfg.resolve_base_url_for_role(role)
             r_key = f"{base_url}|{model}"
+            if r_key in self._vision_unsupported_map:
+                raise VisionUnsupportedError(self._vision_unsupported_map[r_key])
             effort = cfg.reasoning_effort_for_role(role)
             mt_key = f"{r_key}|{effort or 'auto'}"
             max_tok = min(
@@ -1217,16 +1225,58 @@ class OpenAICompatClient:
                         self._max_tokens_cap_map[mt_key] = lower_cap
                         continue
                 # Never misclassify unsupported image/multimodal errors as reasoning_effort failures.
-                if exc.status_code in (400, 422) and any(
-                    tok in err_low for tok in ("image_url", "vision", "multimodal", "unknown variant", "image")
+                # Cache per (base_url, model) so subsequent assets immediately fall back to DOM-only QA.
+                if exc.status_code in (400, 404, 415, 422) and any(
+                    tok in err_low
+                    for tok in (
+                        "image_url",
+                        "vision",
+                        "multimodal",
+                        "unknown variant",
+                        "image",
+                        "content must be a string",
+                        "expected a string",
+                        "does not support",
+                        "not a multimodal",
+                        "invalid content type",
+                        "unsupported media",
+                    )
                 ):
+                    reason = f"模型 {model} 不支持图片多模态输入（HTTP {exc.status_code}），已自动回退为纯 DOM 几何检查"
+                    self._vision_unsupported_map[r_key] = reason
+                    _log_to_active_job(f"⚠ [{role}] {reason}（后续镜头将跳过视觉审图，若切换多模态模型自动恢复）")
                     raise
                 if exc.status_code in (400, 422) and ("reasoning_effort" in kwargs or "extra_body" in kwargs):
                     self._reasoning_param_supported[r_key] = False
                     continue
+                fail_cnt = self._vision_consecutive_errors.get(r_key, 0) + 1
+                self._vision_consecutive_errors[r_key] = fail_cnt
+                if fail_cnt >= 2:
+                    reason = f"模型 {model} 连续 {fail_cnt} 次视觉检查调用失败（HTTP {exc.status_code}），已自动回退为纯 DOM 几何检查"
+                    self._vision_unsupported_map[r_key] = reason
+                    _log_to_active_job(f"⚠ [{role}] {reason}")
+                raise
+            except Exception as exc:
+                fail_cnt = self._vision_consecutive_errors.get(r_key, 0) + 1
+                self._vision_consecutive_errors[r_key] = fail_cnt
+                if fail_cnt >= 2:
+                    reason = f"模型 {model} 连续 {fail_cnt} 次视觉检查异常（{type(exc).__name__}），已自动回退为纯 DOM 几何检查"
+                    self._vision_unsupported_map[r_key] = reason
+                    _log_to_active_job(f"⚠ [{role}] {reason}")
                 raise
             raw = resp.choices[0].message.content or "{}"
-            return response_model.model_validate_json(extract_json_payload(raw))
+            try:
+                parsed = response_model.model_validate_json(extract_json_payload(raw))
+                self._vision_consecutive_errors[r_key] = 0
+                return parsed
+            except (ValidationError, ValueError) as exc:
+                fail_cnt = self._vision_consecutive_errors.get(r_key, 0) + 1
+                self._vision_consecutive_errors[r_key] = fail_cnt
+                if fail_cnt >= 2:
+                    reason = f"模型 {model} 连续 {fail_cnt} 次视觉检查返回非标准 JSON，已自动回退为纯 DOM 几何检查"
+                    self._vision_unsupported_map[r_key] = reason
+                    _log_to_active_job(f"⚠ [{role}] {reason}")
+                raise
         raise RuntimeError(f"[{role}] Vision structured call exceeded live config reload retries.")
 
     async def _chat_call(

@@ -359,6 +359,7 @@ class SaveLLMPresetRequest(BaseModel):
     visual_reasoning_effort: ReasoningEffort = "none"
     context_window: int = 131072
     max_tokens: int | None = None
+    enable_vision_qa: bool | None = None
     apply_immediately: bool = False
 
 
@@ -1163,6 +1164,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm_visual_reasoning_effort=preset.visual_reasoning_effort,
             llm_context_window=max(16384, min(2097152, int(preset.context_window))),
             llm_max_tokens=max(1024, min(262144, int(preset.max_tokens))),
+            enable_vision_qa=preset.enable_vision_qa,
         )
 
     def _resolve_preset_fields(
@@ -1222,6 +1224,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             visual_reasoning_effort=req.visual_reasoning_effort,
             context_window=clamped_ctx,
             max_tokens=derived_mt,
+            enable_vision_qa=(
+                req.enable_vision_qa
+                if req.enable_vision_qa is not None
+                else (existing.enable_vision_qa if existing else None)
+            ),
             created_at=(existing.created_at if existing and existing.created_at else now_iso),
             updated_at=now_iso,
         )

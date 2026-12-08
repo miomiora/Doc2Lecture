@@ -812,6 +812,7 @@ class LLMPreset(BaseModel):
     visual_reasoning_effort: ReasoningEffort = "none"
     context_window: int = 131072
     max_tokens: int = 131072
+    enable_vision_qa: bool | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -832,6 +833,7 @@ class LLMPreset(BaseModel):
             "visual_reasoning_effort": self.visual_reasoning_effort,
             "context_window": self.context_window,
             "max_tokens": self.max_tokens,
+            "enable_vision_qa": self.enable_vision_qa,
             "has_api_key": bool(raw_key),
             "api_key_masked": mask_secret(raw_key),
             "has_visual_api_key": bool(raw_vis_key),

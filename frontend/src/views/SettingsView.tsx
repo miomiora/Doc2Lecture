@@ -132,6 +132,7 @@ interface LlmVendorTemplate {
   reasoningEffort: ReasoningEffort;
   visualReasoningEffort: ReasoningEffort;
   contextWindow: number;
+  enableVisionQa?: boolean;
 }
 
 const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
@@ -199,6 +200,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
     contextWindow: 204800,
+    enableVisionQa: true,
   },
   {
     label: '硅基流动',
@@ -322,6 +324,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [presetReasoningEffort, setPresetReasoningEffort] = useState<ReasoningEffort>('none');
   const [presetVisualReasoningEffort, setPresetVisualReasoningEffort] = useState<ReasoningEffort>('none');
   const [presetContextWindow, setPresetContextWindow] = useState<number>(131072);
+  const [presetEnableVisionQa, setPresetEnableVisionQa] = useState<boolean>(false);
 
   function syncLlmFieldsFromSettings(res: SettingsResponse) {
     setData(res);
@@ -344,6 +347,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         ? res.config.llm.context_window
         : 131072,
     );
+    setEnableVisionQa(Boolean(res.config.pipeline?.enable_vision_qa));
     setLlmApiKeyInput('');
     setLlmVisualApiKeyInput('');
     setClearVisualKey(false);
@@ -429,6 +433,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
             (data.config.llm?.reasoning_effort as ReasoningEffort) ||
             'none') ||
         llmContextWindow !== (data.config.llm?.context_window || 131072) ||
+        enableVisionQa !== Boolean(data.config.pipeline?.enable_vision_qa) ||
         unifiedScriptAudit !== (data.config.pipeline?.unified_script_audit !== false) ||
         enableDeterministicCardTemplates !==
           (data.config.pipeline?.enable_deterministic_card_templates !== false) ||
@@ -635,6 +640,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetReasoningEffort(tpl.reasoningEffort);
     setPresetVisualReasoningEffort(tpl.visualReasoningEffort);
     setPresetContextWindow(tpl.contextWindow);
+    setPresetEnableVisionQa(Boolean(tpl.enableVisionQa));
     setPresetInheritApiKey(false);
     setPresetInheritVisualApiKey(false);
   }
@@ -661,6 +667,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetReasoningEffort(tpl ? tpl.reasoningEffort : 'none');
     setPresetVisualReasoningEffort(tpl ? tpl.visualReasoningEffort : 'none');
     setPresetContextWindow(tpl ? tpl.contextWindow : 131072);
+    setPresetEnableVisionQa(Boolean(tpl?.enableVisionQa));
     setPresetModalOpen(true);
   }
 
@@ -690,6 +697,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetReasoningEffort(llmReasoningEffort);
     setPresetVisualReasoningEffort(llmVisualReasoningEffort);
     setPresetContextWindow(llmContextWindow);
+    setPresetEnableVisionQa(enableVisionQa);
     setPresetModalOpen(true);
   }
 
@@ -715,6 +723,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetReasoningEffort(preset.reasoning_effort || 'none');
     setPresetVisualReasoningEffort(preset.visual_reasoning_effort || 'none');
     setPresetContextWindow(preset.context_window || 131072);
+    setPresetEnableVisionQa(Boolean(preset.enable_vision_qa));
     setPresetModalOpen(true);
   }
 
@@ -754,6 +763,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         reasoning_effort: presetReasoningEffort,
         visual_reasoning_effort: presetVisualReasoningEffort,
         context_window: presetContextWindow,
+        enable_vision_qa: presetEnableVisionQa,
         apply_immediately: applyImmediately,
       };
       const endpoint = editingPresetId
@@ -1812,6 +1822,9 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                                   {preset.has_visual_api_key && (
                                     <Badge tone="green">视觉独立 Key</Badge>
                                   )}
+                                  {preset.enable_vision_qa && (
+                                    <Badge tone="blue">视觉检查</Badge>
+                                  )}
                                 </div>
 
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
@@ -2121,6 +2134,37 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                             {showVisualKey ? <EyeOff size={14} /> : <Eye size={14} />}
                           </Button>
                         </div>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: enableVisionQa ? '1px solid #93C5FD' : '1px solid #E2E8F0',
+                          background: enableVisionQa ? '#EFF6FF' : '#F8FAFC',
+                        }}
+                      >
+                        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 9, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            style={{ marginTop: 3 }}
+                            checked={enableVisionQa}
+                            onChange={(e) => setEnableVisionQa(e.target.checked)}
+                          />
+                          <span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: 12.5 }}>
+                                开启 LLM 视觉检查（Vision QA · 直接复用上方视觉模型）
+                              </strong>
+                              <Badge tone={enableVisionQa ? 'blue' : 'gray'}>
+                                {enableVisionQa ? '已开启' : '未开启'}
+                              </Badge>
+                            </div>
+                            <div className="card-sub" style={{ marginTop: 2 }}>
+                              若当前视觉模型支持图片/多模态输入（如 Gemini / Claude / GPT-4o / Qwen-VL），勾选后将在 Stage 4 渲染出图后自动审图拦截排版瑕疵并返工；若模型不支持图片或调用出错，系统将自动熔断回退为纯 DOM 6项几何检查，绝不中断出片。
+                            </div>
+                          </span>
+                        </label>
                       </div>
                     </div>
                   </div>
@@ -2485,6 +2529,33 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                   </label>
                 )}
               </div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: presetEnableVisionQa ? '1px solid #93C5FD' : '1px solid #E2E8F0',
+                  background: presetEnableVisionQa ? '#EFF6FF' : '#F8FAFC',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={presetEnableVisionQa}
+                  onChange={(e) => setPresetEnableVisionQa(e.target.checked)}
+                />
+                <span>
+                  <strong>启用 LLM 视觉检查（Vision QA，复用本预设视觉模型）</strong>
+                  <div className="card-sub">
+                    当前视觉模型支持多模态图片时可勾选；若不支持或异常会自动熔断回退，不中断出片
+                  </div>
+                </span>
+              </label>
             </div>
           </div>
 
