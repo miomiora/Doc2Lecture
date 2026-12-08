@@ -27,10 +27,21 @@ def get_models_root() -> Path:
     return (get_repo_root() / "models").resolve()
 
 
+def get_managed_bin_dir() -> Path:
+    """Repo-local portable binaries directory (e.g. one-click installed ffmpeg.exe / ffprobe.exe)."""
+    return (get_services_data_root() / "bin").resolve()
+
+
 def _find_ffmpeg_binary(name: str, env_var: str) -> str:
     explicit = os.environ.get(env_var)
     if explicit and Path(explicit).exists():
         return str(Path(explicit))
+
+    managed_dir = get_managed_bin_dir()
+    for fname in (f"{name}.exe", name):
+        managed_cand = managed_dir / fname
+        if managed_cand.exists() and managed_cand.is_file():
+            return str(managed_cand)
 
     found = shutil.which(name)
     if found:
@@ -81,6 +92,44 @@ def find_chrome() -> str | None:
         found = shutil.which(bin_name)
         if found:
             return found
+    return None
+
+
+def find_playwright_chromium() -> str | None:
+    """Locate a Chromium executable installed by `playwright install chromium`."""
+    roots: list[Path] = []
+    explicit_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if explicit_dir and explicit_dir != "0":
+        roots.append(Path(explicit_dir))
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        roots.append(Path(local_app_data) / "ms-playwright")
+    roots.append(Path.home() / "AppData" / "Local" / "ms-playwright")
+    roots.append(Path.home() / ".cache" / "ms-playwright")
+
+    seen: set[Path] = set()
+    rel_patterns = (
+        "chromium-*/chrome-win64/chrome.exe",
+        "chromium-*/chrome-win/chrome.exe",
+        "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chromium_headless_shell-*/chrome-win/headless_shell.exe",
+        "chromium-*/chrome-linux/chrome",
+        "chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    )
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.exists():
+            continue
+        seen.add(resolved)
+        for pat in rel_patterns:
+            matches = sorted(resolved.glob(pat), reverse=True)
+            for m in matches:
+                if m.is_file():
+                    return str(m)
     return None
 
 

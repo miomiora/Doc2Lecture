@@ -364,6 +364,10 @@ class DownloadModelsRequest(BaseModel):
     models: list[Literal["tts", "asr", "aligner"]] = Field(default_factory=list)
 
 
+class InstallRuntimeRequest(BaseModel):
+    components: list[Literal["ffmpeg", "playwright", "fonts"]] = Field(default_factory=list)
+
+
 def _install_win_proactor_disconnect_filter() -> None:
     """Silence harmless Windows ProactorEventLoop WinError 10054 noise when browsers abort video Range/CDP sockets."""
     if os.name != "nt":
@@ -660,6 +664,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             audio_ping = {k: {"ok": ok, "detail": detail} for k, (ok, detail) in raw_ping.items()}
             for k, (ok, detail) in raw_ping.items():
                 checks[k] = (ok, detail)
+        from media_common.runtime_installer import detect_missing_runtime_components
+
         return {
             "llm": {"ok": llm_ok, "detail": llm_detail},
             "audio_mode": {
@@ -668,6 +674,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             },
             "audio_ping": audio_ping,
             "missing_models": _detect_missing_models(cfg),
+            "missing_runtime_components": detect_missing_runtime_components(),
             "components": [
                 {"id": cid, "ok": ok, "detail": detail}
                 for cid, (ok, detail) in checks.items()
@@ -694,7 +701,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             try:
                 from modelscope import snapshot_download
             except ImportError as exc:
-                raise RuntimeError("未安装 modelscope 依赖，请先运行 `uv sync` 安装。") from exc
+                raise RuntimeError("未安装 modelscope 依赖，请先运行 `uv sync --extra local-audio` 安装。") from exc
 
             models_root = get_models_root()
             models_root.mkdir(parents=True, exist_ok=True)
@@ -725,6 +732,34 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             rec = jobs.submit(
                 "system:download_models",
                 f"下载 Qwen3 本地模型 ({', '.join(targets)})",
+                _worker,
+                kind="system",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rec.to_dict()
+
+    @app.post("/api/env/install-runtime")
+    async def api_install_runtime(req: InstallRuntimeRequest) -> dict[str, Any]:
+        from media_common.runtime_installer import (
+            detect_missing_runtime_components,
+            install_runtime_components,
+        )
+
+        targets = list(req.components) or detect_missing_runtime_components()
+        label_map = {"ffmpeg": "FFmpeg", "playwright": "Playwright 浏览器", "fonts": "开源字体"}
+        title_targets = " / ".join(label_map.get(t, t) for t in targets) if targets else "运行环境核验"
+
+        async def _worker(job: JobRecord) -> dict[str, Any]:
+            def _on_progress(msg: str, pct: int) -> None:
+                job.log(msg, stage="install_runtime", progress=pct)
+
+            return await install_runtime_components(targets, on_progress=_on_progress)
+
+        try:
+            rec = jobs.submit(
+                "system:install_runtime",
+                f"一键安装运行组件（{title_targets}）",
                 _worker,
                 kind="system",
             )

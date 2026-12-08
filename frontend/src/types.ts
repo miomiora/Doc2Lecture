@@ -211,6 +211,7 @@ export interface EnvHealth {
     asr?: { ok: boolean; detail: string };
   } | null;
   missing_models?: string[];
+  missing_runtime_components?: string[];
   components: EnvComponent[];
 }
 

@@ -276,6 +276,27 @@ export function ProjectsView({
     }
   }
 
+  const runtimeLabelMap: Record<string, string> = {
+    ffmpeg: 'FFmpeg',
+    playwright: 'Playwright 浏览器',
+    fonts: '开源字体',
+  };
+
+  async function handleInstallMissingRuntime() {
+    try {
+      const job = await apiRequest<JobRecord>('/api/env/install-runtime', {
+        method: 'POST',
+        body: JSON.stringify({ components: env?.missing_runtime_components || [] }),
+      });
+      toast('已启动基础运行组件一键安装任务，进度见顶部状态栏', 'info');
+      onTrackJob(job, () => {
+        void onRefreshEnv(false);
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   async function handleEnvCheck() {
     setCheckingEnv(true);
     try {
@@ -790,16 +811,32 @@ export function ProjectsView({
             <div style={{ fontSize: 13, fontWeight: 700 }}>
               运行时组件状态（支持本地 GPU 与线上 TTS/ASR 混编，按需加载）
             </div>
-            {env?.missing_models && env.missing_models.length > 0 && (
-              <Button
-                size="sm"
-                variant="primary"
-                icon={<Download size={13} />}
-                onClick={() => void handleDownloadMissingModels()}
-              >
-                一键下载缺失模型（{env.missing_models.join(' / ')}）
-              </Button>
-            )}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {env?.missing_runtime_components && env.missing_runtime_components.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Download size={13} />}
+                  onClick={() => void handleInstallMissingRuntime()}
+                >
+                  一键安装缺失组件（
+                  {env.missing_runtime_components
+                    .map((c) => runtimeLabelMap[c] || c)
+                    .join(' / ')}
+                  ）
+                </Button>
+              )}
+              {env?.missing_models && env.missing_models.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Download size={13} />}
+                  onClick={() => void handleDownloadMissingModels()}
+                >
+                  一键下载缺失模型（{env.missing_models.join(' / ')}）
+                </Button>
+              )}
+            </div>
           </div>
           <div className="env-pills">
             {env ? (

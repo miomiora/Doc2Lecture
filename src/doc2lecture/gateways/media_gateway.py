@@ -42,8 +42,15 @@ from doc2lecture.schemas.stage4 import (
     ExtractedFramesManifest,
     MediaQaReport,
 )
-from media_common.env import find_chrome, find_ffmpeg, find_ffprobe, find_fonts_dir
+from media_common.env import (
+    find_chrome,
+    find_ffmpeg,
+    find_ffprobe,
+    find_fonts_dir,
+    find_playwright_chromium,
+)
 from media_common.ffmpeg_utils import get_binary_version
+from media_common.runtime_installer import is_playwright_package_installed
 from media_qa.app import extract_frames_sync, validate_media_sync
 from video_production.app import TimelineDoc, compose_video_sync
 from visual_render.app import render_html_to_frames, render_svg_to_png, shutdown_browser_pool
@@ -160,14 +167,28 @@ class LocalMediaRuntime:
         ffprobe_ver = get_binary_version(ffprobe_bin)
         results["ffprobe"] = (bool(ffprobe_ver), ffprobe_ver or f"Not found ({ffprobe_bin})")
 
+        pw_pkg_ok = is_playwright_package_installed()
         chrome = find_chrome()
-        results["chrome/playwright"] = (bool(chrome), chrome or "Chrome/Edge executable not found")
+        pw_chromium = None if chrome else find_playwright_chromium()
+        browser_bin = chrome or pw_chromium
+        if not pw_pkg_ok:
+            results["chrome/playwright"] = (False, "Python playwright 包未安装（请运行 uv sync）")
+        elif browser_bin:
+            results["chrome/playwright"] = (True, browser_bin)
+        else:
+            results["chrome/playwright"] = (False, "未检测到本机 Chrome/Edge 或 Playwright Chromium")
 
         fonts_dir = find_fonts_dir()
         if fonts_dir:
+            has_sans = any((fonts_dir / n).exists() for n in ("NotoSansSC-VF.ttf", "NotoSansSC-Regular.ttf", "NotoSansSC-Medium.otf"))
+            has_inter = any((fonts_dir / n).exists() for n in ("Google-Inter-opsz-wght-.ttf", "Inter-Regular.ttf"))
+            has_mono = any((fonts_dir / n).exists() for n in ("Google-JetBrainsMono-wght-.ttf", "JetBrainsMono-Regular.ttf"))
             has_static_sub = (fonts_dir / "NotoSansSC-Subtitle-Medium.ttf").exists()
-            tag = "Noto Sans SC (Static Medium)" if has_static_sub else "Noto Sans SC"
-            results["open-source-fonts"] = (True, f"{tag} @ {fonts_dir}")
+            if has_sans and has_inter and has_mono:
+                tag = "Noto Sans SC (Static Medium)" if has_static_sub else "Noto Sans SC"
+                results["open-source-fonts"] = (True, f"{tag} @ {fonts_dir}")
+            else:
+                results["open-source-fonts"] = (False, f"开源字体不完整（缺少 Noto Sans SC / Inter / JetBrains Mono） @ {fonts_dir}")
         else:
             results["open-source-fonts"] = (False, "Bundled Noto Sans SC fonts dir not found")
 
@@ -538,7 +559,7 @@ class LocalMediaRuntime:
             raise RuntimeError(f"workbuddy CLI not found at {wb_script}")
 
         env = dict(os.environ)
-        chrome = find_chrome()
+        chrome = find_chrome() or find_playwright_chromium()
         ffmpeg = find_ffmpeg()
         if chrome:
             env["WORKBUDDY_CHROME_PATH"] = chrome

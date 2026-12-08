@@ -575,6 +575,27 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     }
   }
 
+  const runtimeLabelMap: Record<string, string> = {
+    ffmpeg: 'FFmpeg',
+    playwright: 'Playwright 浏览器',
+    fonts: '开源字体',
+  };
+
+  async function handleInstallMissingRuntime() {
+    try {
+      const job = await apiRequest<JobRecord>('/api/env/install-runtime', {
+        method: 'POST',
+        body: JSON.stringify({ components: env?.missing_runtime_components || [] }),
+      });
+      toast('已启动基础运行组件一键安装任务，进度见顶部状态栏', 'info');
+      onTrackJob(job, () => {
+        void onRefreshEnv(false);
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   function addTerm() {
     const k = newTerm.trim();
     const v = newReplacement.trim();
@@ -1056,6 +1077,31 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                   )}
                 </div>
               </Card>
+
+              {env?.missing_runtime_components && env.missing_runtime_components.length > 0 && (
+                <Card style={{ borderColor: '#3B82F6', background: '#EFF6FF' }}>
+                  <CardHeader
+                    title="检测到基础运行组件缺失（FFmpeg / 浏览器 / 开源字体）"
+                    subtitle={`缺失项：${env.missing_runtime_components
+                      .map((c) => runtimeLabelMap[c] || c)
+                      .join('、')}（即使使用线上 TTS/ASR 也需要本地 FFmpeg 合片、浏览器渲染与开源字体）`}
+                    right={
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Download size={14} />}
+                        onClick={() => void handleInstallMissingRuntime()}
+                      >
+                        一键安装缺失组件
+                      </Button>
+                    }
+                  />
+                  <div className="card-sub">
+                    将自动安装便携版 FFmpeg 到 <span className="mono">services_data/bin/</span>、补齐 Playwright Chromium 与开源字体到{' '}
+                    <span className="mono">services_data/fonts/</span>，无需管理员权限或修改系统 PATH。
+                  </div>
+                </Card>
+              )}
 
               {env?.missing_models && env.missing_models.length > 0 && (
                 <Card style={{ borderColor: '#F59E0B', background: '#FFFBEB' }}>
