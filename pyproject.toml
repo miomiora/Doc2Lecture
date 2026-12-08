@@ -13,12 +13,25 @@ dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
     "pyyaml>=6.0.1",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0",
+    "playwright>=1.48.0",
+    "fonttools>=4.50.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.2.0",
     "pytest-asyncio>=0.23.0",
+]
+local-audio = [
+    "torch>=2.4.0",
+    "qwen-tts>=0.1.0",
+    "qwen-asr>=0.0.6",
+    "modelscope>=1.18.0",
 ]
 
 [project.scripts]
@@ -45,3 +58,10 @@ packages = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.uv]
+# qwen-tts==0.1.1 pins transformers==4.57.3 while qwen-asr==0.0.6 pins transformers==4.57.6;
+# both work together on 4.57.6 when installing optional `--extra local-audio`.
+override-dependencies = [
+    "transformers==4.57.6",
+]
