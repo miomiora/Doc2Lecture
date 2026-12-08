@@ -1193,8 +1193,9 @@ async def run_stage1_curriculum(
     sem = asyncio.Semaphore(max(1, config.pipeline.chapter_concurrency))
     total_ch_count = len(target_chapters)
     done_ch_count = 0
-    chunk_max_chars = max(8000, int(config.pipeline.stage1_chapter_chunk_max_chars))
-    chunk_max_pages = max(5, int(config.pipeline.stage1_chapter_chunk_max_pages))
+    chunk_max_chars, chunk_max_pages, eff_batch_target_kps, eff_hier_threshold = config.llm.stage1_effective_budgets(
+        config.pipeline
+    )
     _emit(f"[A2] 开始逐章提取知识点（共 {total_ch_count} 章，并发数 {max(1, config.pipeline.chapter_concurrency)}）...")
 
     async def _extract_one_chapter(ch: ChapterInfo, extra_hint: str = "") -> ChapterKnowledge:
@@ -1587,7 +1588,7 @@ async def run_stage1_curriculum(
                 return bundle
 
             use_hierarchical = (
-                master.total_count > config.pipeline.stage1_hierarchical_kp_threshold
+                master.total_count > eff_hier_threshold
                 or len(unplanned_chapter_kps) >= 3
                 or bool(preserved_modules)
             )
@@ -1609,7 +1610,7 @@ async def run_stage1_curriculum(
             else:
                 batches = _group_chapters_into_planning_batches(
                     unplanned_chapter_kps,
-                    target_kps=max(4, int(config.pipeline.stage1_batch_target_kps)),
+                    target_kps=max(4, eff_batch_target_kps),
                 )
                 _emit(
                     f"[A3] 第 {round_idx}/{max_rounds} 轮：启用分层分模块规划（共 {master.total_count} 个知识点 → {len(batches)} 个独立规划批次，兼顾全局连贯性与输出稳定性）..."

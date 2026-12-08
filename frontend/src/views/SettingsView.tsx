@@ -30,6 +30,10 @@ import {
   Topbar,
   useToast,
 } from '../components';
+import {
+  ContextWindowSlider,
+  formatContextWindowLabel,
+} from '../components/ContextWindowSlider';
 import type {
   ASRProvider,
   EnvHealth,
@@ -127,7 +131,7 @@ interface LlmVendorTemplate {
   visualModel: string;
   reasoningEffort: ReasoningEffort;
   visualReasoningEffort: ReasoningEffort;
-  maxTokens: number;
+  contextWindow: number;
 }
 
 const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
@@ -142,7 +146,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'deepseek-flash',
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
-    maxTokens: 131072,
+    contextWindow: 131072,
   },
   {
     label: 'DeepSeek V3 通用',
@@ -155,7 +159,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'deepseek-chat',
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
-    maxTokens: 65536,
+    contextWindow: 131072,
   },
   {
     label: '阿里云百炼 Qwen',
@@ -168,7 +172,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'qwen3-coder-plus',
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
-    maxTokens: 65536,
+    contextWindow: 262144,
   },
   {
     label: 'MiniMax M3',
@@ -181,7 +185,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'MiniMax-M3.1-Flash',
     reasoningEffort: 'low',
     visualReasoningEffort: 'low',
-    maxTokens: 131072,
+    contextWindow: 204800,
   },
   {
     label: 'OpenRouter',
@@ -194,7 +198,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'anthropic/claude-sonnet-4',
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
-    maxTokens: 65536,
+    contextWindow: 204800,
   },
   {
     label: '硅基流动',
@@ -207,7 +211,7 @@ const LLM_VENDOR_TEMPLATES: LlmVendorTemplate[] = [
     visualModel: 'deepseek-ai/DeepSeek-V3',
     reasoningEffort: 'none',
     visualReasoningEffort: 'none',
-    maxTokens: 65536,
+    contextWindow: 131072,
   },
 ];
 
@@ -278,7 +282,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   // Token & cost optimization controls
   const [llmReasoningEffort, setLlmReasoningEffort] = useState<ReasoningEffort>('none');
   const [llmVisualReasoningEffort, setLlmVisualReasoningEffort] = useState<ReasoningEffort>('none');
-  const [llmMaxTokens, setLlmMaxTokens] = useState<number>(131072);
+  const [llmContextWindow, setLlmContextWindow] = useState<number>(131072);
   const [unifiedScriptAudit, setUnifiedScriptAudit] = useState(true);
   const [enableDeterministicCardTemplates, setEnableDeterministicCardTemplates] = useState(true);
   const [stage4CacheWarmup, setStage4CacheWarmup] = useState(true);
@@ -317,7 +321,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
   const [presetExistingVisualApiKeyMasked, setPresetExistingVisualApiKeyMasked] = useState('');
   const [presetReasoningEffort, setPresetReasoningEffort] = useState<ReasoningEffort>('none');
   const [presetVisualReasoningEffort, setPresetVisualReasoningEffort] = useState<ReasoningEffort>('none');
-  const [presetMaxTokens, setPresetMaxTokens] = useState<number>(131072);
+  const [presetContextWindow, setPresetContextWindow] = useState<number>(131072);
 
   function syncLlmFieldsFromSettings(res: SettingsResponse) {
     setData(res);
@@ -335,9 +339,9 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setLlmVisualReasoningEffort(
       (res.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) || eff,
     );
-    setLlmMaxTokens(
-      typeof res.config.llm?.max_tokens === 'number' && res.config.llm.max_tokens >= 1024
-        ? res.config.llm.max_tokens
+    setLlmContextWindow(
+      typeof res.config.llm?.context_window === 'number' && res.config.llm.context_window >= 16384
+        ? res.config.llm.context_window
         : 131072,
     );
     setLlmApiKeyInput('');
@@ -384,7 +388,11 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setLlmVisualReasoningEffort(
       (res.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) || eff,
     );
-    setLlmMaxTokens(typeof res.config.llm?.max_tokens === 'number' && res.config.llm.max_tokens >= 1024 ? res.config.llm.max_tokens : 131072);
+    setLlmContextWindow(
+      typeof res.config.llm?.context_window === 'number' && res.config.llm.context_window >= 16384
+        ? res.config.llm.context_window
+        : 131072,
+    );
     setUnifiedScriptAudit(res.config.pipeline?.unified_script_audit !== false);
     setEnableDeterministicCardTemplates(res.config.pipeline?.enable_deterministic_card_templates !== false);
     setStage4CacheWarmup(res.config.pipeline?.stage4_cache_warmup !== false);
@@ -420,7 +428,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           ((data.config.llm?.role_reasoning_effort?.visual_coder as ReasoningEffort) ||
             (data.config.llm?.reasoning_effort as ReasoningEffort) ||
             'none') ||
-        llmMaxTokens !== (data.config.llm?.max_tokens || 131072) ||
+        llmContextWindow !== (data.config.llm?.context_window || 131072) ||
         unifiedScriptAudit !== (data.config.pipeline?.unified_script_audit !== false) ||
         enableDeterministicCardTemplates !==
           (data.config.pipeline?.enable_deterministic_card_templates !== false) ||
@@ -506,7 +514,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
           clear_visual_api_key: clearVisualKey,
           llm_reasoning_effort: llmReasoningEffort,
           llm_visual_reasoning_effort: llmVisualReasoningEffort,
-          llm_max_tokens: llmMaxTokens,
+          llm_context_window: llmContextWindow,
           pronunciation_terms: terms,
         }),
       });
@@ -626,7 +634,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetVisualModel(tpl.visualModel);
     setPresetReasoningEffort(tpl.reasoningEffort);
     setPresetVisualReasoningEffort(tpl.visualReasoningEffort);
-    setPresetMaxTokens(tpl.maxTokens);
+    setPresetContextWindow(tpl.contextWindow);
     setPresetInheritApiKey(false);
     setPresetInheritVisualApiKey(false);
   }
@@ -652,7 +660,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetExistingVisualApiKeyMasked('');
     setPresetReasoningEffort(tpl ? tpl.reasoningEffort : 'none');
     setPresetVisualReasoningEffort(tpl ? tpl.visualReasoningEffort : 'none');
-    setPresetMaxTokens(tpl ? tpl.maxTokens : 131072);
+    setPresetContextWindow(tpl ? tpl.contextWindow : 131072);
     setPresetModalOpen(true);
   }
 
@@ -681,7 +689,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetExistingVisualApiKeyMasked('');
     setPresetReasoningEffort(llmReasoningEffort);
     setPresetVisualReasoningEffort(llmVisualReasoningEffort);
-    setPresetMaxTokens(llmMaxTokens);
+    setPresetContextWindow(llmContextWindow);
     setPresetModalOpen(true);
   }
 
@@ -706,7 +714,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     setPresetExistingVisualApiKeyMasked(preset.has_visual_api_key ? preset.visual_api_key_masked : '');
     setPresetReasoningEffort(preset.reasoning_effort || 'none');
     setPresetVisualReasoningEffort(preset.visual_reasoning_effort || 'none');
-    setPresetMaxTokens(preset.max_tokens || 131072);
+    setPresetContextWindow(preset.context_window || 131072);
     setPresetModalOpen(true);
   }
 
@@ -745,7 +753,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
         clear_visual_api_key: presetClearVisualApiKey,
         reasoning_effort: presetReasoningEffort,
         visual_reasoning_effort: presetVisualReasoningEffort,
-        max_tokens: presetMaxTokens,
+        context_window: presetContextWindow,
         apply_immediately: applyImmediately,
       };
       const endpoint = editingPresetId
@@ -1875,7 +1883,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                                 ) : null}
                                 {' · '}视觉: <strong>{preset.visual_model || preset.default_model}</strong>
                                 {' · '}思考: {preset.reasoning_effort}/{preset.visual_reasoning_effort}
-                                {' · '}上限: {Math.round(preset.max_tokens / 1024)}K
+                                {' · '}上下文: {formatContextWindowLabel(preset.context_window || 131072)}
                                 {primaryHost ? ` · ${primaryHost}` : ''}
                                 {visualHost && visualHost !== primaryHost ? ` (视觉→${visualHost})` : ''}
                               </div>
@@ -2166,27 +2174,11 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                         </div>
                       </div>
 
-                      <div>
-                        <label className="field-label">单次输出上限（max_tokens，非思考模式自动套用防复读保护上限）</label>
-                        <select
-                          className="input mono"
-                          value={
-                            [131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens)
-                              ? String(llmMaxTokens)
-                              : String(llmMaxTokens)
-                          }
-                          onChange={(e) => setLlmMaxTokens(Number(e.target.value) || 131072)}
-                        >
-                          {![131072, 65536, 32768, 16384, 8192].includes(llmMaxTokens) && (
-                            <option value={String(llmMaxTokens)}>{llmMaxTokens}（当前自定义）</option>
-                          )}
-                          <option value="131072">131072（128K · 默认防截断，超厂商上限自动降档）</option>
-                          <option value="65536">65536（64K）</option>
-                          <option value="32768">32768（32K）</option>
-                          <option value="16384">16384（16K）</option>
-                          <option value="8192">8192（8K）</option>
-                        </select>
-                      </div>
+                      <ContextWindowSlider
+                        label="模型上下文窗口（context_window，开放 32K ~ 1M）"
+                        value={llmContextWindow}
+                        onChange={setLlmContextWindow}
+                      />
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
                         <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
@@ -2528,23 +2520,12 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
             </div>
           </div>
 
-          <div>
-            <label className="field-label">单次输出上限（max_tokens）</label>
-            <select
-              className="input mono"
-              value={String(presetMaxTokens)}
-              onChange={(e) => setPresetMaxTokens(Number(e.target.value) || 131072)}
-            >
-              {![131072, 65536, 32768, 16384, 8192].includes(presetMaxTokens) && (
-                <option value={String(presetMaxTokens)}>{presetMaxTokens}（自定义）</option>
-              )}
-              <option value="131072">131072（128K · 默认防截断）</option>
-              <option value="65536">65536（64K）</option>
-              <option value="32768">32768（32K）</option>
-              <option value="16384">16384（16K）</option>
-              <option value="8192">8192（8K）</option>
-            </select>
-          </div>
+          <ContextWindowSlider
+            compact
+            label="模型上下文窗口（context_window，32K ~ 1M）"
+            value={presetContextWindow}
+            onChange={setPresetContextWindow}
+          />
         </div>
       </Modal>
     </>

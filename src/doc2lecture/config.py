@@ -309,6 +309,8 @@ class LLMConfig(BaseModel):
     role_reasoning_effort: dict[str, ReasoningEffort | None] = Field(default_factory=dict)
     role_max_tokens: dict[str, int | None] = Field(default_factory=dict)
     temperature: float = 0.2
+    # Total model context window in tokens (32K ~ 1M+); drives Stage 1 chunk/batch budgets & safe output ceiling.
+    context_window: int = 131072
     max_tokens: int = 131072
     timeout_seconds: float = 240.0
     stream: bool = True
@@ -406,10 +408,73 @@ class LLMConfig(BaseModel):
                 return _normalize_reasoning_effort(vis_eff)
         return _normalize_reasoning_effort(self.reasoning_effort)
 
-    def max_tokens_for_role(self, role: str, *, effective_effort: str | None = None) -> int:
-        """Resolve per-role output token cap bounded by global max_tokens.
+    def effective_output_ceiling(self) -> int:
+        """Derive a safe per-request output token ceiling from `context_window`.
 
-        Thinking modes keep the full 128K ceiling so hidden reasoning never truncates output;
+        Prevents 1M-context endpoints from failing with HTTP 400 when sent `max_tokens=1048576`,
+        while shrinking the output cap proportionally for smaller (32K / 64K) context models.
+        """
+        ctx = max(16384, int(self.context_window or 131072))
+        if ctx >= 131072:
+            return 131072
+        return max(8192, ctx // 2)
+
+    def stage1_effective_budgets(self, pipeline: PipelineConfig) -> tuple[int, int, int, int]:
+        """Return (chunk_max_chars, chunk_max_pages, batch_target_kps, hier_kp_threshold) scaled by `context_window`.
+
+        Explicit non-default overrides set on `pipeline` are always respected.
+        """
+        ctx = max(16384, int(self.context_window or 131072))
+        base_chars = max(8000, int(pipeline.stage1_chapter_chunk_max_chars))
+        base_pages = max(5, int(pipeline.stage1_chapter_chunk_max_pages))
+        base_batch = max(4, int(pipeline.stage1_batch_target_kps))
+        base_hier = max(4, int(pipeline.stage1_hierarchical_kp_threshold))
+
+        fields_set = set(getattr(pipeline, "model_fields_set", set()))
+        chars_default = int(PipelineConfig.model_fields["stage1_chapter_chunk_max_chars"].default)
+        pages_default = int(PipelineConfig.model_fields["stage1_chapter_chunk_max_pages"].default)
+        batch_default = int(PipelineConfig.model_fields["stage1_batch_target_kps"].default)
+        hier_default = int(PipelineConfig.model_fields["stage1_hierarchical_kp_threshold"].default)
+
+        chars_is_default = ("stage1_chapter_chunk_max_chars" not in fields_set) and (base_chars == chars_default)
+        pages_is_default = ("stage1_chapter_chunk_max_pages" not in fields_set) and (base_pages == pages_default)
+        batch_is_default = ("stage1_batch_target_kps" not in fields_set) and (base_batch == batch_default)
+        hier_is_default = ("stage1_hierarchical_kp_threshold" not in fields_set) and (base_hier == hier_default)
+
+        if ctx <= 32768:
+            eff_chars = min(base_chars, 14000) if chars_is_default else base_chars
+            eff_pages = min(base_pages, 12) if pages_is_default else base_pages
+            eff_batch = min(base_batch, 14) if batch_is_default else base_batch
+            eff_hier = min(base_hier, 16) if hier_is_default else base_hier
+        elif ctx <= 65536:
+            eff_chars = min(base_chars, 20000) if chars_is_default else base_chars
+            eff_pages = min(base_pages, 18) if pages_is_default else base_pages
+            eff_batch = min(base_batch, 18) if batch_is_default else base_batch
+            eff_hier = min(base_hier, 22) if hier_is_default else base_hier
+        elif ctx <= 131072:
+            eff_chars, eff_pages, eff_batch, eff_hier = base_chars, base_pages, base_batch, base_hier
+        elif ctx <= 262144:
+            eff_chars = max(base_chars, 56000) if chars_is_default else base_chars
+            eff_pages = max(base_pages, 50) if pages_is_default else base_pages
+            eff_batch = max(base_batch, 30) if batch_is_default else base_batch
+            eff_hier = max(base_hier, 34) if hier_is_default else base_hier
+        elif ctx <= 524288:
+            eff_chars = max(base_chars, 110000) if chars_is_default else base_chars
+            eff_pages = max(base_pages, 95) if pages_is_default else base_pages
+            eff_batch = max(base_batch, 36) if batch_is_default else base_batch
+            eff_hier = max(base_hier, 40) if hier_is_default else base_hier
+        else:
+            eff_chars = max(base_chars, 200000) if chars_is_default else base_chars
+            eff_pages = max(base_pages, 160) if pages_is_default else base_pages
+            eff_batch = max(base_batch, 40) if batch_is_default else base_batch
+            eff_hier = max(base_hier, 44) if hier_is_default else base_hier
+
+        return eff_chars, eff_pages, eff_batch, eff_hier
+
+    def max_tokens_for_role(self, role: str, *, effective_effort: str | None = None) -> int:
+        """Resolve per-role output token cap bounded by global max_tokens & context_window ceiling.
+
+        Thinking modes keep the full safe output ceiling so hidden reasoning never truncates output;
         genuinely non-thinking ("none") calls apply `NON_THINKING_ROLE_MAX_TOKENS` to stop
         degenerate repetition loops without constraining normal code/JSON generation.
         """
@@ -425,6 +490,7 @@ class LLMConfig(BaseModel):
             thinking_actually_off = (eff == "none") and ("minimax" not in url_low and "minimax" not in mod_low)
             if thinking_actually_off:
                 cap = min(cap, NON_THINKING_ROLE_MAX_TOKENS.get(role, cap))
+        cap = min(cap, self.effective_output_ceiling())
         if self.max_tokens > 0:
             return min(int(self.max_tokens), cap)
         return cap
@@ -744,6 +810,7 @@ class LLMPreset(BaseModel):
     visual_api_key: str | None = None
     reasoning_effort: ReasoningEffort = "none"
     visual_reasoning_effort: ReasoningEffort = "none"
+    context_window: int = 131072
     max_tokens: int = 131072
     created_at: str = ""
     updated_at: str = ""
@@ -763,6 +830,7 @@ class LLMPreset(BaseModel):
             "visual_model": self.visual_model,
             "reasoning_effort": self.reasoning_effort,
             "visual_reasoning_effort": self.visual_reasoning_effort,
+            "context_window": self.context_window,
             "max_tokens": self.max_tokens,
             "has_api_key": bool(raw_key),
             "api_key_masked": mask_secret(raw_key),
@@ -784,7 +852,7 @@ class LLMPreset(BaseModel):
             or (self.visual_model or "").strip() != live_vis_model
             or self.reasoning_effort != cfg.reasoning_effort
             or self.visual_reasoning_effort != live_vis_effort
-            or int(self.max_tokens) != int(cfg.max_tokens)
+            or int(self.context_window) != int(cfg.context_window)
         ):
             return False
 
@@ -938,6 +1006,13 @@ def _load_app_config_unlocked(
     combined_env = {**os.environ, **proj_env}
     if _get_env("D2L_LLM_REASONING_EFFORT").lower() in _VALID_REASONING_EFFORTS:
         llm_data["reasoning_effort"] = _get_env("D2L_LLM_REASONING_EFFORT").lower()
+    if _get_env("D2L_LLM_CONTEXT_WINDOW"):
+        try:
+            parsed_ctx = int(_get_env("D2L_LLM_CONTEXT_WINDOW"))
+            if parsed_ctx >= 16384:
+                llm_data["context_window"] = min(2097152, parsed_ctx)
+        except ValueError:
+            pass
     if _get_env("D2L_LLM_MAX_TOKENS"):
         try:
             parsed_mt = int(_get_env("D2L_LLM_MAX_TOKENS"))

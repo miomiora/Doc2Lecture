@@ -336,6 +336,7 @@ class UpdateSettingsRequest(BaseModel):
     clear_visual_api_key: bool = False
     llm_reasoning_effort: ReasoningEffort | None = None
     llm_visual_reasoning_effort: ReasoningEffort | None = None
+    llm_context_window: int | None = None
     llm_max_tokens: int | None = None
     pronunciation_terms: dict[str, str] | None = None
 
@@ -356,7 +357,8 @@ class SaveLLMPresetRequest(BaseModel):
     clear_visual_api_key: bool = False
     reasoning_effort: ReasoningEffort = "none"
     visual_reasoning_effort: ReasoningEffort = "none"
-    max_tokens: int = 131072
+    context_window: int = 131072
+    max_tokens: int | None = None
     apply_immediately: bool = False
 
 
@@ -914,6 +916,14 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 req.llm_visual_reasoning_effort
             )
             dotenv_updates["D2L_LLM_REASONING_EFFORT_VISUAL_CODER"] = req.llm_visual_reasoning_effort
+        if req.llm_context_window is not None:
+            clamped_ctx = max(16384, min(2097152, int(req.llm_context_window)))
+            raw_cfg.setdefault("llm", {})["context_window"] = clamped_ctx
+            dotenv_updates["D2L_LLM_CONTEXT_WINDOW"] = str(clamped_ctx)
+            if req.llm_max_tokens is None:
+                safe_out = 131072 if clamped_ctx >= 131072 else max(8192, clamped_ctx // 2)
+                raw_cfg.setdefault("llm", {})["max_tokens"] = safe_out
+                dotenv_updates["D2L_LLM_MAX_TOKENS"] = str(safe_out)
         if req.llm_max_tokens is not None:
             clamped_mt = max(1024, min(262144, int(req.llm_max_tokens)))
             raw_cfg.setdefault("llm", {})["max_tokens"] = clamped_mt
@@ -1052,6 +1062,10 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                                     p_cfg["llm"].setdefault("role_reasoning_effort", {})["visual_coder"] = (
                                         req.llm_visual_reasoning_effort
                                     )
+                                if req.llm_context_window is not None:
+                                    p_cfg["llm"]["context_window"] = raw_cfg["llm"]["context_window"]
+                                    if req.llm_max_tokens is None:
+                                        p_cfg["llm"]["max_tokens"] = raw_cfg["llm"]["max_tokens"]
                                 if req.llm_max_tokens is not None:
                                     p_cfg["llm"]["max_tokens"] = raw_cfg["llm"]["max_tokens"]
                                 if roles_to_clear or trimmed_base_url or trimmed_default_model:
@@ -1147,6 +1161,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             clear_visual_api_key=not bool(raw_vis_key),
             llm_reasoning_effort=preset.reasoning_effort,
             llm_visual_reasoning_effort=preset.visual_reasoning_effort,
+            llm_context_window=max(16384, min(2097152, int(preset.context_window))),
             llm_max_tokens=max(1024, min(262144, int(preset.max_tokens))),
         )
 
@@ -1185,6 +1200,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         else:
             resolved_vis_key = existing.visual_api_key if existing else None
 
+        clamped_ctx = max(16384, min(2097152, int(req.context_window)))
+        derived_mt = (
+            max(1024, min(262144, int(req.max_tokens)))
+            if req.max_tokens is not None
+            else (131072 if clamped_ctx >= 131072 else max(8192, clamped_ctx // 2))
+        )
         now_iso = local_now_iso()
         return LLMPreset(
             id=existing.id if existing else new_llm_preset_id(),
@@ -1199,7 +1220,8 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             visual_api_key=resolved_vis_key,
             reasoning_effort=req.reasoning_effort,
             visual_reasoning_effort=req.visual_reasoning_effort,
-            max_tokens=max(1024, min(262144, int(req.max_tokens))),
+            context_window=clamped_ctx,
+            max_tokens=derived_mt,
             created_at=(existing.created_at if existing and existing.created_at else now_iso),
             updated_at=now_iso,
         )

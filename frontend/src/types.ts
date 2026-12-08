@@ -724,6 +724,7 @@ export interface LLMPresetItem {
   visual_model?: string | null;
   reasoning_effort: ReasoningEffort;
   visual_reasoning_effort: ReasoningEffort;
+  context_window?: number;
   max_tokens: number;
   has_api_key: boolean;
   api_key_masked: string;
@@ -787,6 +788,7 @@ export interface SettingsResponse {
       role_models?: Record<string, string>;
       reasoning_effort?: ReasoningEffort;
       role_reasoning_effort?: Record<string, ReasoningEffort | null>;
+      context_window?: number;
       max_tokens?: number;
     };
   };
