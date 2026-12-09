@@ -368,7 +368,7 @@ class DownloadModelsRequest(BaseModel):
 
 
 class InstallRuntimeRequest(BaseModel):
-    components: list[Literal["ffmpeg", "playwright", "fonts"]] = Field(default_factory=list)
+    components: list[Literal["ffmpeg", "playwright", "fonts", "remotion"]] = Field(default_factory=list)
 
 
 def _install_win_proactor_disconnect_filter() -> None:

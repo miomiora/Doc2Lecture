@@ -95,7 +95,7 @@ def test_detect_missing_runtime_components_and_web_api(tmp_path: Path, monkeypat
     monkeypatch.setattr(cfg_mod, "get_repo_root", lambda: fake_repo)
     monkeypatch.setattr(server_app_mod, "get_repo_root", lambda: fake_repo)
 
-    monkeypatch.setattr(ri_mod, "detect_missing_runtime_components", lambda: ["ffmpeg", "fonts"])
+    monkeypatch.setattr(ri_mod, "detect_missing_runtime_components", lambda: ["ffmpeg", "fonts", "remotion"])
 
     called_targets: list[list[str]] = []
 
@@ -118,9 +118,12 @@ def test_detect_missing_runtime_components_and_web_api(tmp_path: Path, monkeypat
         env_resp = client.get("/api/env")
         assert env_resp.status_code == 200
         env_data = env_resp.json()
-        assert env_data["missing_runtime_components"] == ["ffmpeg", "fonts"]
+        assert env_data["missing_runtime_components"] == ["ffmpeg", "fonts", "remotion"]
 
-        inst_resp = client.post("/api/env/install-runtime", json={"components": ["ffmpeg", "fonts"]})
+        inst_resp = client.post(
+            "/api/env/install-runtime",
+            json={"components": ["ffmpeg", "fonts", "remotion"]},
+        )
         assert inst_resp.status_code == 200
         job_id = inst_resp.json()["job_id"]
 
@@ -135,7 +138,7 @@ def test_detect_missing_runtime_components_and_web_api(tmp_path: Path, monkeypat
 
         assert final_job is not None
         assert final_job["status"] == "SUCCESS"
-        assert called_targets == [["ffmpeg", "fonts"]]
+        assert called_targets == [["ffmpeg", "fonts", "remotion"]]
 
 
 def test_inspect_and_detect_missing_remotion_deps(tmp_path: Path, monkeypatch) -> None:
