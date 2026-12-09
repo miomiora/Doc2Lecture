@@ -752,6 +752,163 @@ async def test_d2l_camera_zero_idle_jitter_and_overlapping_hold_monotonicity(tmp
         await shutdown_browser_pool()
 
 
+def test_filter_complex_script_flag_detection_and_cache_invalidation(tmp_path: Path, monkeypatch) -> None:
+    """Auto-detect `-/filter_complex` (FFmpeg 7.0+/8.x/9.x) vs `-filter_complex_script` (<7.0) and refresh on binary change."""
+    from media_common import ffmpeg_utils as fu
+
+    fu.clear_ffmpeg_capability_caches()
+    fake_bin = tmp_path / "ffmpeg.exe"
+    fake_bin.write_bytes(b"ffmpeg-v9.1")
+
+    # 1. Modern FFmpeg 9.1: lavfi probe succeeds directly with `-/filter_complex` and caches per binary stat
+    calls: list[list[str]] = []
+
+    def _modern_run_cmd(args: list[str], timeout: float = 600.0, cwd=None):
+        calls.append(list(args))
+        if "-/filter_complex" in args:
+            return 0, "", ""
+        return 1, "", "Unrecognized option 'filter_complex_script'."
+
+    monkeypatch.setattr(fu, "run_cmd", _modern_run_cmd)
+    assert fu.get_filter_complex_script_flag(str(fake_bin)) == "-/filter_complex"
+    assert len(calls) == 1
+    # Second call hits cache with zero extra subprocess invocations
+    assert fu.get_filter_complex_script_flag(str(fake_bin)) == "-/filter_complex"
+    assert len(calls) == 1
+
+    # 2. Replacing the binary on disk (different size/mtime) invalidates cache automatically -> detects legacy FFmpeg 6.1
+    fake_bin.write_bytes(b"ffmpeg-v6.1-legacy-binary")
+    calls.clear()
+
+    def _legacy_run_cmd(args: list[str], timeout: float = 600.0, cwd=None):
+        calls.append(list(args))
+        if "-/filter_complex" in args:
+            return 1, "", "Unrecognized option '/filter_complex'."
+        if "-filter_complex_script" in args:
+            return 0, "", ""
+        return 1, "", "failed"
+
+    monkeypatch.setattr(fu, "run_cmd", _legacy_run_cmd)
+    assert fu.get_filter_complex_script_flag(str(fake_bin)) == "-filter_complex_script"
+    assert len(calls) == 2
+
+    # 3. Version-string fallback (when lavfi probe is unavailable): handles SemVer, BtbN `n7.x`, and git/master `libavfilter`
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026"
+    ) == "-/filter_complex"
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version n7.1.1-12-gabcdef1234 Copyright (c) 2000-2025"
+    ) == "-/filter_complex"
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023"
+    ) == "-filter_complex_script"
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version N-123456-gabcdef1234-20260401\nlibavfilter    12.  8.100 / 12.  8.100\n"
+    ) == "-/filter_complex"
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version 2026-04-01-git-1234567890-essentials_build\nlibavfilter    11.  4.100 / 11.  4.100\n"
+    ) == "-/filter_complex"
+    assert fu._infer_filter_complex_flag_from_version_text(
+        "ffmpeg version N-109000-gabcdef\nlibavfilter     9. 12.100 /  9. 12.100\n"
+    ) == "-filter_complex_script"
+
+    # 4. `-h long` fallback when neither lavfi nor -version yields a version
+    fake_bin.write_bytes(b"ffmpeg-custom-help-only-v1")
+
+    def _help_only_run_cmd(args: list[str], timeout: float = 600.0, cwd=None):
+        if "-h" in args:
+            return 0, "  -filter_complex graph\n  -filter_complex_script filename\n", ""
+        return 1, "", "unsupported"
+
+    monkeypatch.setattr(fu, "run_cmd", _help_only_run_cmd)
+    assert fu.get_filter_complex_script_flag(str(fake_bin)) == "-filter_complex_script"
+    fu.clear_ffmpeg_capability_caches()
+
+
+def test_compose_cmd_hide_banner_and_runtime_flag_self_healing(tmp_path: Path, monkeypatch) -> None:
+    """Composer emits `-hide_banner`, writes LF filter scripts, and self-heals on unrecognized filter_complex flag."""
+    from video_production import app as vp
+
+    assets = tmp_path / "assets"
+    assets.mkdir(parents=True)
+    (assets / "s1.png").write_bytes(b"PNG")
+    (assets / "narration.wav").write_bytes(b"WAV")
+
+    tl = TimelineDoc(
+        lesson_id="L001",
+        audio=TimelineAudio(path="assets/narration.wav"),
+        scenes=[
+            TimelineScene(
+                scene_id="SCENE-001",
+                start_ms=0,
+                duration_ms=2000,
+                source=TimelineSource(type="image", path="assets/s1.png"),
+            )
+        ],
+    )
+    out_mp4 = tmp_path / "out" / "lesson.mp4"
+
+    # Case A: Start with legacy `-filter_complex_script` against an FFmpeg 9.1 mock -> self-heals to `-/filter_complex`
+    # while preserving NVENC (does NOT falsely fall back to CPU encoder!).
+    invocations: list[list[str]] = []
+
+    def _fake_run_ffmpeg_v9(args: list[str], timeout: float = 600.0):
+        invocations.append(list(args))
+        if "-filter_complex_script" in args:
+            return (
+                2880417800,
+                "",
+                "Unrecognized option 'filter_complex_script'.\nError splitting the argument list: Option not found\n",
+            )
+        assert "-hide_banner" in args
+        assert "-/filter_complex" in args
+        script_path = Path(args[args.index("-/filter_complex") + 1])
+        assert b"\r\n" not in script_path.read_bytes()
+        Path(args[-1]).write_bytes(b"FAKE-MP4-BYTES")
+        return 0, "", ""
+
+    monkeypatch.setattr(vp, "_is_nvenc_available", lambda: True)
+    monkeypatch.setattr(vp, "get_filter_complex_script_flag", lambda: "-filter_complex_script")
+    monkeypatch.setattr(vp, "remember_filter_complex_script_flag", lambda flag: None)
+    monkeypatch.setattr(vp, "run_ffmpeg", _fake_run_ffmpeg_v9)
+    monkeypatch.setattr(vp, "get_media_duration_ms", lambda p: 2000)
+
+    report = vp.compose_video_sync(tmp_path, tl, out_mp4)
+    assert report["status"] == "SUCCESS"
+    assert len(invocations) == 2
+    assert "-filter_complex_script" in invocations[0]
+    assert "-/filter_complex" in invocations[1]
+    assert "h264_nvenc" in invocations[1]
+    assert report["warnings"] == []
+
+    # Case B: Start with modern `-/filter_complex` against an FFmpeg 6.1 mock -> self-heals to `-filter_complex_script`
+    out_mp4_b = tmp_path / "out_b" / "lesson.mp4"
+    invocations_b: list[list[str]] = []
+
+    def _fake_run_ffmpeg_v6(args: list[str], timeout: float = 600.0):
+        invocations_b.append(list(args))
+        if "-/filter_complex" in args:
+            return (
+                1,
+                "",
+                "Unrecognized option '/filter_complex'.\nError splitting the argument list: Option not found\n",
+            )
+        assert "-filter_complex_script" in args
+        Path(args[-1]).write_bytes(b"FAKE-MP4-BYTES-V6")
+        return 0, "", ""
+
+    monkeypatch.setattr(vp, "_is_nvenc_available", lambda: False)
+    monkeypatch.setattr(vp, "get_filter_complex_script_flag", lambda: "-/filter_complex")
+    monkeypatch.setattr(vp, "run_ffmpeg", _fake_run_ffmpeg_v6)
+
+    report_b = vp.compose_video_sync(tmp_path, tl, out_mp4_b)
+    assert report_b["status"] == "SUCCESS"
+    assert len(invocations_b) == 2
+    assert "-/filter_complex" in invocations_b[0]
+    assert "-filter_complex_script" in invocations_b[1]
+
+
+
 
 
 

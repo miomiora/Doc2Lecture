@@ -29,7 +29,11 @@ from media_common.env import (
     get_managed_bin_dir,
     get_services_data_root,
 )
-from media_common.ffmpeg_utils import get_binary_version
+from media_common.ffmpeg_utils import (
+    clear_ffmpeg_capability_caches,
+    get_binary_version,
+    get_filter_complex_script_flag,
+)
 
 ProgressCallback = Callable[[str, int], None]
 
@@ -269,8 +273,15 @@ def install_ffmpeg_windows(
     if not installed_ver or not get_binary_version(str(fp_exe)):
         raise RuntimeError(f"FFmpeg 解压后校验失败：{ff_exe}")
 
-    _emit(on_progress, f"✓ FFmpeg 安装就绪：{installed_ver}（{ff_exe}）", base_pct + span_pct)
-    return {"ffmpeg": str(ff_exe), "ffprobe": str(fp_exe), "version": installed_ver}
+    clear_ffmpeg_capability_caches()
+    filter_flag = get_filter_complex_script_flag(str(ff_exe), refresh=True)
+    _emit(on_progress, f"✓ FFmpeg 安装就绪：{installed_ver}（{ff_exe}，滤镜参数：{filter_flag}）", base_pct + span_pct)
+    return {
+        "ffmpeg": str(ff_exe),
+        "ffprobe": str(fp_exe),
+        "version": installed_ver,
+        "filter_complex_flag": filter_flag,
+    }
 
 
 def install_playwright_chromium(

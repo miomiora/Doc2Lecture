@@ -25,7 +25,15 @@ from media_common.env import (
     safe_resolve_under,
     sha256_file,
 )
-from media_common.ffmpeg_utils import get_media_duration_ms, run_ffmpeg
+from media_common.ffmpeg_utils import (
+    FILTER_COMPLEX_FILE_FLAG_LEGACY,
+    FILTER_COMPLEX_FILE_FLAG_MODERN,
+    get_ffmpeg_binary_cache_key,
+    get_filter_complex_script_flag,
+    get_media_duration_ms,
+    remember_filter_complex_script_flag,
+    run_ffmpeg,
+)
 
 
 def _resolve_subtitle_font_name() -> str:
@@ -49,19 +57,19 @@ PROFILES: dict[str, dict[str, Any]] = {
 _SRT_TIME_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})")
 
 
-_NVENC_AVAILABLE_CACHE: bool | None = None
+_NVENC_AVAILABLE_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def _is_nvenc_available() -> bool:
-    """Detect usable h264_nvenc GPU encoder once per process (override via VIDEO_USE_NVENC=0|1|auto)."""
-    global _NVENC_AVAILABLE_CACHE
+    """Detect usable h264_nvenc GPU encoder once per FFmpeg binary (override via VIDEO_USE_NVENC=0|1|auto)."""
     env_val = os.environ.get("VIDEO_USE_NVENC", "auto").strip().lower()
     if env_val in ("0", "false", "off", "no"):
         return False
     if env_val in ("1", "true", "on", "yes"):
         return True
-    if _NVENC_AVAILABLE_CACHE is not None:
-        return _NVENC_AVAILABLE_CACHE
+    key = get_ffmpeg_binary_cache_key()
+    if key in _NVENC_AVAILABLE_CACHE:
+        return _NVENC_AVAILABLE_CACHE[key]
     try:
         code, _, _ = run_ffmpeg(
             [
@@ -82,10 +90,24 @@ def _is_nvenc_available() -> bool:
             ],
             timeout=8.0,
         )
-        _NVENC_AVAILABLE_CACHE = code == 0
+        ok = code == 0
     except Exception:
-        _NVENC_AVAILABLE_CACHE = False
-    return _NVENC_AVAILABLE_CACHE
+        ok = False
+    if key[1] != 0 or key[2] != 0:
+        _NVENC_AVAILABLE_CACHE[key] = ok
+    return ok
+
+
+def _alternate_filter_complex_flag(current_flag: str, stderr: str) -> str | None:
+    """Return the fallback filter_complex script flag when FFmpeg rejects the active option name."""
+    low = (stderr or "").lower()
+    if "unrecognized option" not in low and "option not found" not in low:
+        return None
+    if current_flag == FILTER_COMPLEX_FILE_FLAG_LEGACY and "filter_complex_script" in low:
+        return FILTER_COMPLEX_FILE_FLAG_MODERN
+    if current_flag == FILTER_COMPLEX_FILE_FLAG_MODERN and "/filter_complex" in low:
+        return FILTER_COMPLEX_FILE_FLAG_LEGACY
+    return None
 
 
 def _build_compose_cmd(
@@ -98,11 +120,14 @@ def _build_compose_cmd(
     fps: int,
     cum_dur_s: float,
     output_mp4: Path,
+    filter_complex_flag: str | None = None,
 ) -> list[str]:
+    flag = filter_complex_flag or get_filter_complex_script_flag()
     cmd: list[str] = [
+        "-hide_banner",
         "-y",
         *ffmpeg_inputs,
-        "-filter_complex_script",
+        flag,
         str(filter_script),
         "-map",
         final_v_label,
@@ -517,12 +542,13 @@ def compose_video_sync(
 
     filter_complex = ";\n".join(filter_parts)
     filter_script = wdir / f"{run_id}_filter.txt"
-    filter_script.write_text(filter_complex, encoding="utf-8")
+    filter_script.write_text(filter_complex, encoding="utf-8", newline="\n")
 
     use_nvenc = _is_nvenc_available()
     cpu_vcodec = ["-c:v", "libx264", "-preset", prof["preset"], "-crf", str(prof["crf"])]
     nvenc_vcodec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
     vcodec_args = nvenc_vcodec if use_nvenc else cpu_vcodec
+    filter_flag = get_filter_complex_script_flag()
 
     cmd = _build_compose_cmd(
         ffmpeg_inputs=ffmpeg_inputs,
@@ -534,9 +560,29 @@ def compose_video_sync(
         fps=fps,
         cum_dur_s=cum_dur_s,
         output_mp4=output_mp4,
+        filter_complex_flag=filter_flag,
     )
 
     code, _, err = run_ffmpeg(cmd, timeout=900.0)
+    if code != 0:
+        alt_flag = _alternate_filter_complex_flag(filter_flag, err)
+        if alt_flag is not None:
+            filter_flag = alt_flag
+            remember_filter_complex_script_flag(filter_flag)
+            cmd = _build_compose_cmd(
+                ffmpeg_inputs=ffmpeg_inputs,
+                filter_script=filter_script,
+                final_v_label=final_v_label,
+                audio_map=audio_map,
+                soft_sub_idx=soft_sub_idx,
+                vcodec_args=vcodec_args,
+                fps=fps,
+                cum_dur_s=cum_dur_s,
+                output_mp4=output_mp4,
+                filter_complex_flag=filter_flag,
+            )
+            code, _, err = run_ffmpeg(cmd, timeout=900.0)
+
     if (code != 0 or not output_mp4.exists()) and use_nvenc:
         warnings.append("h264_nvenc encode failed at runtime; fell back to libx264 CPU encoder.")
         fallback_cmd = _build_compose_cmd(
@@ -549,6 +595,7 @@ def compose_video_sync(
             fps=fps,
             cum_dur_s=cum_dur_s,
             output_mp4=output_mp4,
+            filter_complex_flag=filter_flag,
         )
         code, _, err = run_ffmpeg(fallback_cmd, timeout=900.0)
 
