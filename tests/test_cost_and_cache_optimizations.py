@@ -532,6 +532,37 @@ async def test_stage4_deterministic_templates_runtime_injection_prefix_order_and
     saved_html = (tmp_path / "assets2" / "ASSET-002.html").read_text(encoding="utf-8")
     assert 'id="d2l-stage-runtime-js"' in saved_html
 
+    # 5. Outdated inlined D2L runtime on disk hot-upgrades and re-renders frames with 0 LLM calls
+    from visual_render.stage_runtime import is_stage_runtime_outdated
+
+    stale_html = saved_html.replace(
+        "return { tx: 0, ty: 0, scale: 1 };",
+        "return { tx: 3.5, ty: 2.0, scale: 1.012 };",
+        1,
+    )
+    assert is_stage_runtime_outdated(stale_html) is True
+    (tmp_path / "assets2" / "ASSET-002.html").write_text(stale_html, encoding="utf-8")
+    (tmp_path / "assets2" / "ASSET-002_preview.png").write_bytes(b"PNG")
+    res_upgraded = await _produce_single_asset(
+        lesson_id="L001",
+        asset=diag_spec,
+        scene=sc,
+        timing_cues="- 语音 [0.00s ~ 6.00s]（建议视觉提前触发 t=0.00s）：「精确节拍内容」",
+        kp_lookup=kp_lookup,
+        style_guide=style_guide,
+        project_assets_dir=tmp_path / "assets2",
+        max_repair_rounds=1,
+        fps=30,
+        llm=_ForbiddenLLM(),  # type: ignore[arg-type]
+        media=_MockFramesMedia(),  # type: ignore[arg-type]
+        force=False,
+        lesson_visual_prefix=prefix,
+    )
+    assert res_upgraded.render_status == "SUCCESS"
+    refreshed_html = (tmp_path / "assets2" / "ASSET-002.html").read_text(encoding="utf-8")
+    assert is_stage_runtime_outdated(refreshed_html) is False
+    assert "return { tx: 0, ty: 0, scale: 1 };" in refreshed_html
+
 
 def test_settings_api_persists_and_propagates_cost_optimization_controls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

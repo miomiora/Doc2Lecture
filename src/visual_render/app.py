@@ -837,9 +837,6 @@ async def render_html_to_png(
         if font_css:
             await page.add_style_tag(content=font_css)
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
-        await page.evaluate(
-            "() => { document.querySelectorAll('.d2l-cam').forEach(el => { delete el.__d2lCamMeta; delete el.__d2lCamMetaFontsLoaded; }); }"
-        )
 
         if at_seconds is not None:
             has_fn = await page.evaluate("() => typeof window.renderAt === 'function'")
@@ -901,9 +898,6 @@ async def render_html_to_frames(
         if font_css:
             await page.add_style_tag(content=font_css)
         await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
-        await page.evaluate(
-            "() => { document.querySelectorAll('.d2l-cam').forEach(el => { delete el.__d2lCamMeta; delete el.__d2lCamMetaFontsLoaded; }); }"
-        )
 
         has_render_at = await page.evaluate("() => typeof window.renderAt === 'function'")
         if not has_render_at:

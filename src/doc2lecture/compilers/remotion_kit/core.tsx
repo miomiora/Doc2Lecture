@@ -147,14 +147,14 @@ export function winWeight(
   return Math.min(enter, exit);
 }
 
-/** Deterministic sinusoidal micro-motion (zero frame-order state, zero Math.random). */
+/** Disabled globally: sinusoidal micro-motion on text cards causes 1x subpixel jitter. */
 export function breathe(
-  t: number,
-  amp = 1,
-  periodSec = 4.6,
-  phase = 0
+  _t: number,
+  _amp = 1,
+  _periodSec = 4.6,
+  _phase = 0
 ): number {
-  return amp * Math.sin((2 * Math.PI * t) / Math.max(0.2, periodSec) + phase);
+  return 0;
 }
 
 /* ============================================================================
@@ -364,13 +364,7 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
-  const t = frame / fps;
   const progress = frame / Math.max(1, durationInFrames - 1);
-
-  // Living deterministic backdrop: slow dot-grid parallax + deterministic micro-paper grain.
-  // Eliminates freeze frames AND prevents 8-bit radial-gradient banding while keeping all 4 safety margins bright.
-  const dotX = (t * 4.5).toFixed(2);
-  const dotY = (t * 2.8).toFixed(2);
 
   const headSp = springAt(frame, fps, 0);
   const headY = (1 - headSp) * 14;
@@ -385,14 +379,13 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
         overflow: 'hidden',
       }}
     >
-      {/* Subtle drifting whiteboard dot matrix */}
+      {/* Crisp static whiteboard dot matrix (zero subpixel background crawling) */}
       <div
         style={{
           position: 'absolute',
           inset: 0,
           backgroundImage: `radial-gradient(${PALETTE.border} 1.3px, transparent 1.3px)`,
           backgroundSize: '32px 32px',
-          backgroundPosition: `${dotX}px ${dotY}px`,
           opacity: 0.58,
           pointerEvents: 'none',
         }}
@@ -453,7 +446,7 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
           alignItems: 'center',
           justifyContent: 'space-between',
           opacity: headOp,
-          transform: `translateY(${headY.toFixed(2)}px)`,
+          transform: Math.abs(headY) < 0.05 ? 'none' : `translateY(${headY.toFixed(2)}px)`,
           zIndex: 8,
         }}
       >
@@ -534,94 +527,15 @@ export const CameraRig: React.FC<{
   ambientDriftX?: number;
   ambientDriftY?: number;
   children: React.ReactNode;
-}> = ({ keyframes, ambientPush = 0, ambientDriftX = 0, ambientDriftY = 0, children }) => {
-  const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
-  const t = frame / fps;
-  const totalDur = Math.max(1, durationInFrames / fps);
-
-  const raw = keyframes && keyframes.length > 0 ? keyframes : [{ t: 0, x: 0, y: 0, scale: 1 }];
-  const base = raw
-    .map((k, idx) => ({
-      t: k.t,
-      x: k.x ?? 0,
-      y: k.y ?? 0,
-      scale: Math.max(0.96, Math.min(1.07, k.scale ?? 1)),
-      hold: k.hold && k.hold > 0 ? k.hold : 0,
-      idx,
-    }))
-    .sort((a, b) => (a.t !== b.t ? a.t - b.t : a.idx - b.idx));
-
-  const pts: Array<{ t: number; x: number; y: number; scale: number }> = [];
-  for (let i = 0; i < base.length; i++) {
-    const cur = base[i];
-    pts.push({ t: cur.t, x: cur.x, y: cur.y, scale: cur.scale });
-    if (cur.hold > 0) {
-      let holdEnd = cur.t + cur.hold;
-      if (i + 1 < base.length) {
-        const nxt = base[i + 1];
-        const gap = nxt.t - cur.t;
-        if (gap <= 0.05) {
-          holdEnd = cur.t;
-        } else {
-          const maxHoldEnd = nxt.t - Math.min(0.45, gap * 0.25);
-          if (holdEnd > maxHoldEnd) holdEnd = maxHoldEnd;
-        }
-      }
-      if (holdEnd > cur.t + 0.01) {
-        pts.push({ t: holdEnd, x: cur.x, y: cur.y, scale: cur.scale });
-      }
-    }
-  }
-
-  let tx = pts[0].x;
-  let ty = pts[0].y;
-  let sc = pts[0].scale;
-  if (t >= pts[pts.length - 1].t) {
-    const last = pts[pts.length - 1];
-    tx = last.x;
-    ty = last.y;
-    sc = last.scale;
-  } else {
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      if (t >= a.t && t <= b.t) {
-        const span = b.t - a.t;
-        const u =
-          span > 0.001
-            ? interpolate(t, [a.t, b.t], [0, 1], { ...CLAMP, easing: Easing.inOut(Easing.cubic) })
-            : 1;
-        tx = a.x + (b.x - a.x) * u;
-        ty = a.y + (b.y - a.y) * u;
-        sc = a.scale + (b.scale - a.scale) * u;
-        break;
-      }
-    }
-  }
-
-  // Optional gentle breathing push / micro drift (disabled by default to keep whiteboard text razor-sharp)
-  if (ambientPush) sc += ambientPush * Math.sin(Math.PI * Math.min(1, t / totalDur));
-  if (ambientDriftX) tx += breathe(t, ambientDriftX, 9.2, 0);
-  if (ambientDriftY) ty += breathe(t, ambientDriftY, 7.4, 1.1);
-
-  // Hard safe-envelope clamp so edges stay strictly inside the 1784x752 main stage
-  tx = Math.max(-52, Math.min(52, tx));
-  ty = Math.max(-22, Math.min(22, ty));
-  sc = Math.max(0.96, Math.min(1.07, sc));
-
-  const isIdentity = Math.abs(tx) < 0.01 && Math.abs(ty) < 0.01 && Math.abs(sc - 1) < 0.00005;
-
+}> = ({ children }) => {
+  // Locked whiteboard stage container: never pan/zoom/drift so text stays 1:1 pixel-sharp and jitter-free.
   return (
     <div
       style={{
         position: 'relative',
         width: '100%',
         height: '100%',
-        transformOrigin: 'center center',
-        transform: isIdentity
-          ? 'none'
-          : `translate3d(${tx.toFixed(3)}px, ${ty.toFixed(3)}px, 0) scale(${sc.toFixed(6)})`,
+        transform: 'none',
       }}
     >
       {children}
@@ -664,7 +578,7 @@ export const TakeawayStrip: React.FC<{
         boxShadow: '0 8px 22px rgba(15, 23, 42, 0.05)',
         overflow: 'hidden',
         opacity: interpolate(enter, [0, 1], [0.2, 1], CLAMP),
-        transform: `translateY(${((1 - enter) * 12).toFixed(2)}px)`,
+        transform: Math.abs(1 - enter) < 0.002 ? 'none' : `translateY(${((1 - enter) * 12).toFixed(2)}px)`,
         zIndex: 5,
       }}
     >
@@ -691,7 +605,7 @@ export const TakeawayStrip: React.FC<{
               color: PALETTE.text2,
               whiteSpace: 'nowrap',
               opacity: op,
-              transform: `translateY(${yOff.toFixed(2)}px)`,
+              transform: Math.abs(yOff) < 0.05 ? 'none' : `translateY(${yOff.toFixed(2)}px)`,
             }}
           >
             <span

@@ -50,10 +50,8 @@ STAGE_RUNTIME_JS = """(function(){
     return Math.abs(1 - val) < 0.001 && dt > dur ? 1 : val;
   }
   function breathe(t, amp, period, phase){
-    var a = amp == null ? 1 : amp;
-    var per = Math.max(0.2, period == null ? 4.6 : period);
-    var ph = phase == null ? 0 : phase;
-    return a * Math.sin((2 * Math.PI * (t || 0)) / per + ph);
+    // Disabled globally: sinusoidal micro-motion on 1x rasterized text causes subpixel shimmer/jitter.
+    return 0;
   }
   function win(t, start, end, ramp){
     var r = Math.max(0.04, ramp == null ? 0.32 : ramp);
@@ -65,14 +63,19 @@ STAGE_RUNTIME_JS = """(function(){
     if (!el) return 0;
     var p = easeOut(prog(t, start, dur));
     el.style.opacity = p.toFixed(4);
+    el.__d2lRevealT = t;
+    el.__d2lRevealOp = p;
     return p;
   }
   function reveal(el, t, start, dy, dur){
     if (!el) return 0;
     var p = easeOut(prog(t, start, dur));
     var shift = dy == null ? 16 : dy;
+    var ty = (1 - p) * shift;
     el.style.opacity = p.toFixed(4);
-    el.style.transform = 'translateY(' + ((1 - p) * shift).toFixed(2) + 'px)';
+    el.__d2lRevealT = t;
+    el.__d2lRevealOp = p;
+    el.style.transform = Math.abs(ty) < 0.01 ? 'none' : ('translateY(' + ty.toFixed(2) + 'px)');
     return p;
   }
   function revealSpring(el, t, start, opts){
@@ -87,7 +90,13 @@ STAGE_RUNTIME_JS = """(function(){
     var ty = (1 - s) * dy;
     var sc = sc0 + (1 - sc0) * s;
     el.style.opacity = op.toFixed(4);
-    el.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + sc.toFixed(4) + ')';
+    el.__d2lRevealT = t;
+    el.__d2lRevealOp = op;
+    if (Math.abs(tx) < 0.01 && Math.abs(ty) < 0.01 && Math.abs(sc - 1) < 0.0005) {
+      el.style.transform = 'none';
+    } else {
+      el.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + sc.toFixed(4) + ')';
+    }
     return s;
   }
   function focus(el, active){
@@ -101,23 +110,14 @@ STAGE_RUNTIME_JS = """(function(){
     var w = win(t, start, end, o.ramp == null ? 0.34 : o.ramp);
     if (w >= 0.45) el.classList.add('d2l-active');
     else el.classList.remove('d2l-active');
-    if (w <= 0.001 && !o.anyActive) {
-      el.style.boxShadow = '';
-      return w;
-    }
-    var lift = o.lift == null ? -4 : o.lift;
-    var scAmp = o.scaleAmp == null ? 0.018 : o.scaleAmp;
-    var br = o.breatheAmp ? breathe(t, o.breatheAmp, o.breathePeriod || 4.2, o.phase || 0) * w : 0;
-    var dimOp = o.dimOpacity == null ? 0.82 : o.dimOpacity;
-    var baseOp = o.baseOpacity == null ? 1 : o.baseOpacity;
-    var effOp = o.anyActive ? baseOp * (dimOp + (1 - dimOp) * w) : baseOp;
-    el.style.opacity = clamp01(effOp).toFixed(4);
-    var ty = (lift * w) + br;
-    var sc = (o.anyActive ? (0.988 + 0.012 * w) : 1) + scAmp * w;
-    if (Math.abs(ty) < 0.01 && Math.abs(sc - 1) < 0.00005) {
-      el.style.transform = 'none';
-    } else {
-      el.style.transform = 'translate3d(0,' + ty.toFixed(3) + 'px,0) scale(' + sc.toFixed(6) + ')';
+    var baseOp = o.baseOpacity != null
+      ? o.baseOpacity
+      : (el.__d2lRevealT === t && typeof el.__d2lRevealOp === 'number' ? el.__d2lRevealOp : 1);
+    if (o.anyActive) {
+      var dimOp = o.dimOpacity == null ? 0.82 : o.dimOpacity;
+      el.style.opacity = clamp01(baseOp * (dimOp + (1 - dimOp) * w)).toFixed(4);
+    } else if (o.baseOpacity != null) {
+      el.style.opacity = clamp01(baseOp).toFixed(4);
     }
     if (w > 0.01) {
       el.style.boxShadow = '0 ' + (8 + 10 * w).toFixed(1) + 'px ' + (20 + 14 * w).toFixed(1) + 'px rgba(37,99,235,' + (0.06 + 0.14 * w).toFixed(3) + ')';
@@ -205,185 +205,14 @@ STAGE_RUNTIME_JS = """(function(){
     return val;
   }
   function backdrop(dotsEl, t, opts){
-    var o = opts || {};
-    var sx = o.speedX == null ? 4.5 : o.speedX;
-    var sy = o.speedY == null ? 2.8 : o.speedY;
-    var time = t || 0;
-    if (dotsEl) {
-      dotsEl.style.backgroundPosition = (time * sx).toFixed(2) + 'px ' + (time * sy).toFixed(2) + 'px';
-    }
-    var amb = o.ambientEl || (dotsEl && dotsEl.parentElement && dotsEl.parentElement.querySelector('.d2l-ambient'));
-    if (amb) {
-      var x1 = 22 + 8 * Math.sin(time * 0.22);
-      var y1 = 26 + 6 * Math.cos(time * 0.19);
-      amb.style.background =
-        'radial-gradient(1100px 720px at ' + x1.toFixed(1) + '% ' + y1.toFixed(1) + '%, rgba(37,99,235,0.03), transparent 76%)';
-    }
-  }
-  function _measureCamMeta(camEl, keyframes){
-    var fontsLoaded = !document.fonts || document.fonts.status === 'loaded';
-    var cached = camEl.__d2lCamMeta;
-    if (cached && (!fontsLoaded || camEl.__d2lCamMetaFontsLoaded)) {
-      var missing = false;
-      for (var mj = 0; mj < (keyframes || []).length; mj++) {
-        var mkf = keyframes[mj];
-        if (!mkf || !mkf.target) continue;
-        var mkey = typeof mkf.target === 'string' ? mkf.target : ('__el_' + mj);
-        if (!cached.targets[mkey]) { missing = true; break; }
-      }
-      if (!missing) return cached;
-      var mPrevTf = camEl.style.transform;
-      camEl.style.transform = 'none';
-      for (var nj = 0; nj < (keyframes || []).length; nj++) {
-        var nkf = keyframes[nj];
-        if (!nkf || !nkf.target) continue;
-        var nkey = typeof nkf.target === 'string' ? nkf.target : ('__el_' + nj);
-        if (cached.targets[nkey]) continue;
-        var ntel = typeof nkf.target === 'string' ? (camEl.querySelector(nkf.target) || document.querySelector(nkf.target)) : nkf.target;
-        if (ntel) {
-          var ntr = ntel.getBoundingClientRect();
-          cached.targets[nkey] = { cx: ntr.left + ntr.width / 2, cy: ntr.top + ntr.height / 2 };
-        }
-      }
-      camEl.style.transform = mPrevTf;
-      return cached;
-    }
-    var prevTf = camEl.style.transform;
-    camEl.style.transform = 'none';
-    var cr = camEl.getBoundingClientRect();
-    var ox = cr.left + cr.width / 2;
-    var oy = cr.top + cr.height / 2;
-    var minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
-    var kids = camEl.children;
-    for (var i = 0; i < kids.length; i++) {
-      var k = kids[i];
-      var tag = (k.tagName || '').toLowerCase();
-      if (tag === 'svg' || tag === 'script' || tag === 'style') continue;
-      var kr = k.getBoundingClientRect();
-      if (kr.width < 4 || kr.height < 4) continue;
-      if (kr.left < minX) minX = kr.left;
-      if (kr.top < minY) minY = kr.top;
-      if (kr.right > maxX) maxX = kr.right;
-      if (kr.bottom > maxY) maxY = kr.bottom;
-    }
-    if (minX > maxX) { minX = cr.left; minY = cr.top; maxX = cr.right; maxY = cr.bottom; }
-    var targets = {};
-    for (var j = 0; j < (keyframes || []).length; j++) {
-      var kf = keyframes[j];
-      if (!kf || !kf.target) continue;
-      var key = typeof kf.target === 'string' ? kf.target : ('__el_' + j);
-      if (targets[key]) continue;
-      var tel = typeof kf.target === 'string' ? (camEl.querySelector(kf.target) || document.querySelector(kf.target)) : kf.target;
-      if (tel) {
-        var tr = tel.getBoundingClientRect();
-        targets[key] = { cx: tr.left + tr.width / 2, cy: tr.top + tr.height / 2 };
-      }
-    }
-    camEl.style.transform = prevTf;
-    var meta = { ox: ox, oy: oy, minX: minX - 10, minY: minY - 10, maxX: maxX + 10, maxY: maxY + 10, targets: targets };
-    camEl.__d2lCamMeta = meta;
-    camEl.__d2lCamMetaFontsLoaded = fontsLoaded;
-    return meta;
+    // Keep background dot matrix and ambient layer completely steady (zero subpixel crawling or breathing glow).
   }
   function camera(camEl, t, keyframes, opts){
-    if (!camEl) return { tx: 0, ty: 0, scale: 1 };
-    var o = opts || {};
-    var kfs = Array.isArray(keyframes) && keyframes.length ? keyframes : [{ t: 0, x: 0, y: 0, scale: 1 }];
-    var meta = _measureCamMeta(camEl, kfs);
-    var fStr = o.focusStrength == null ? 0.36 : o.focusStrength;
-    var base = [];
-    for (var i = 0; i < kfs.length; i++) {
-      var k = kfs[i];
-      var rx = k.x == null ? 0 : k.x;
-      var ry = k.y == null ? 0 : k.y;
-      if (k.target) {
-        var key = typeof k.target === 'string' ? k.target : ('__el_' + i);
-        var tm = meta.targets[key];
-        if (tm) {
-          var sFocus = k.focusStrength == null ? fStr : k.focusStrength;
-          rx += (meta.ox - tm.cx) * sFocus;
-          ry += (meta.oy - tm.cy) * sFocus;
-        }
-      }
-      var sc = k.scale == null ? 1 : k.scale;
-      base.push({ t: k.t || 0, x: rx, y: ry, scale: sc, hold: k.hold > 0 ? k.hold : 0, idx: i });
-    }
-    base.sort(function(a, b){ return a.t !== b.t ? a.t - b.t : a.idx - b.idx; });
-    var resolved = [];
-    for (var bi = 0; bi < base.length; bi++) {
-      var cur = base[bi];
-      resolved.push({ t: cur.t, x: cur.x, y: cur.y, scale: cur.scale });
-      if (cur.hold > 0) {
-        var holdEnd = cur.t + cur.hold;
-        if (bi + 1 < base.length) {
-          var nxt = base[bi + 1];
-          var gap = nxt.t - cur.t;
-          if (gap <= 0.05) {
-            holdEnd = cur.t;
-          } else {
-            var maxHoldEnd = nxt.t - Math.min(0.45, gap * 0.25);
-            if (holdEnd > maxHoldEnd) holdEnd = maxHoldEnd;
-          }
-        }
-        if (holdEnd > cur.t + 0.01) {
-          resolved.push({ t: holdEnd, x: cur.x, y: cur.y, scale: cur.scale });
-        }
-      }
-    }
-    var time = t || 0;
-    var tx = resolved[0].x, ty = resolved[0].y, scale = resolved[0].scale;
-    if (time >= resolved[resolved.length - 1].t) {
-      var last = resolved[resolved.length - 1];
-      tx = last.x; ty = last.y; scale = last.scale;
-    } else {
-      for (var m = 0; m < resolved.length - 1; m++) {
-        var a = resolved[m], b = resolved[m + 1];
-        if (time >= a.t && time <= b.t) {
-          var span = b.t - a.t;
-          var u = span > 0.0001 ? easeInOut(clamp01((time - a.t) / span)) : 1;
-          tx = a.x + (b.x - a.x) * u;
-          ty = a.y + (b.y - a.y) * u;
-          scale = a.scale + (b.scale - a.scale) * u;
-          break;
-        }
-      }
-    }
-    var dur = Math.max(1, o.duration == null ? 30 : o.duration);
-    var ambPush = o.ambientPush == null ? 0 : o.ambientPush;
-    var ambX = o.ambientDriftX == null ? 0 : o.ambientDriftX;
-    var ambY = o.ambientDriftY == null ? 0 : o.ambientDriftY;
-    if (ambPush) scale += ambPush * Math.sin((Math.PI * clamp01(time / dur)));
-    if (ambX) tx += breathe(time, ambX, 9.5, 0);
-    if (ambY) ty += breathe(time, ambY, 7.2, 1.3);
-    if (o.safeClamp !== false) {
-      var safeL = o.safeLeft == null ? 18 : o.safeLeft;
-      var safeR = o.safeRight == null ? 1902 : o.safeRight;
-      var safeT = o.safeTop == null ? 168 : o.safeTop;
-      var safeB = o.safeBottom == null ? 924 : o.safeBottom;
-      var bw = Math.max(1, meta.maxX - meta.minX);
-      var bh = Math.max(1, meta.maxY - meta.minY);
-      var maxScaleW = (safeR - safeL) / bw;
-      var maxScaleH = (safeB - safeT) / bh;
-      var maxAllowedScale = Math.min(maxScaleW, maxScaleH);
-      if (scale > maxAllowedScale) scale = Math.max(0.85, maxAllowedScale);
-      var loX = safeL - meta.ox - (meta.minX - meta.ox) * scale;
-      var hiX = safeR - meta.ox - (meta.maxX - meta.ox) * scale;
-      if (loX > hiX) tx = (loX + hiX) / 2;
-      else if (tx < loX) tx = loX;
-      else if (tx > hiX) tx = hiX;
-      var loY = safeT - meta.oy - (meta.minY - meta.oy) * scale;
-      var hiY = safeB - meta.oy - (meta.maxY - meta.oy) * scale;
-      if (loY > hiY) ty = (loY + hiY) / 2;
-      else if (ty < loY) ty = loY;
-      else if (ty > hiY) ty = hiY;
-    }
-    camEl.style.transformOrigin = 'center center';
-    if (Math.abs(tx) < 0.01 && Math.abs(ty) < 0.01 && Math.abs(scale - 1) < 0.00005) {
+    // Locked whiteboard camera: never pan or zoom the stage so dense text stays 100% razor-sharp and jitter-free.
+    if (camEl) {
       camEl.style.transform = 'none';
-    } else {
-      camEl.style.transform = 'translate3d(' + tx.toFixed(3) + 'px,' + ty.toFixed(3) + 'px,0) scale(' + scale.toFixed(6) + ')';
     }
-    return { tx: tx, ty: ty, scale: scale };
+    return { tx: 0, ty: 0, scale: 1 };
   }
   function h2r(hex){
     var s = String(hex || '#2563EB').replace('#', '');
@@ -458,7 +287,7 @@ def build_stage_runtime_css(style_guide: dict[str, Any] | None = None) -> str:
         "font-size:18px;font-weight:600;line-height:24px;white-space:nowrap;background:var(--d2l-hi-bg);color:var(--d2l-accent);border:1.5px solid #BFDBFE;}\n"
         ".d2l-mono{font-family:'JetBrains Mono',monospace;}\n"
         ".d2l-canvas{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;}\n"
-        ".d2l-cam{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;transform-origin:center center;}\n"
+        ".d2l-cam{position:relative;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;min-height:0;}\n"
         ".d2l-svg-layer{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;}\n"
         ".d2l-split{position:relative;width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,240px) minmax(0,1fr);align-items:center;gap:28px;z-index:5;}\n"
         ".d2l-split-mid{position:relative;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;min-width:0;}\n"
@@ -478,9 +307,39 @@ _USES_RUNTIME_RE = re.compile(
 )
 
 
+_RUNTIME_JS_BLOCK_RE = re.compile(
+    r'(<script\s+id="d2l-stage-runtime-js"[^>]*>)(.*?)(</script>)',
+    re.IGNORECASE | re.DOTALL,
+)
+_LEGACY_CAM_WILL_CHANGE_RE = re.compile(
+    r"(\.d2l-cam\{[^}]*?)(?:transform-origin:center center;)?(?:will-change:transform;)?(\})",
+    re.IGNORECASE,
+)
+
+
+def is_stage_runtime_outdated(html_code: str) -> bool:
+    """Return True when standalone HTML contains an older inlined `d2l-stage-runtime-js` block."""
+    if not html_code:
+        return False
+    m = _RUNTIME_JS_BLOCK_RE.search(html_code)
+    if not m:
+        return False
+    return m.group(2).strip() != STAGE_RUNTIME_JS.strip()
+
+
 def inject_d2l_stage_runtime(html_code: str, style_guide: dict[str, Any] | None = None) -> str:
-    """Inline shared whiteboard CSS + `window.D2L` into standalone HTML when referenced and not yet present."""
-    if not html_code or "d2l-stage-runtime-js" in html_code:
+    """Inline or hot-upgrade shared whiteboard CSS + `window.D2L` in standalone HTML."""
+    if not html_code:
+        return html_code
+    if _RUNTIME_JS_BLOCK_RE.search(html_code):
+        upgraded = _RUNTIME_JS_BLOCK_RE.sub(
+            lambda m: f"{m.group(1)}\n{STAGE_RUNTIME_JS}\n{m.group(3)}",
+            html_code,
+            count=1,
+        )
+        upgraded = _LEGACY_CAM_WILL_CHANGE_RE.sub(r"\1\2", upgraded, count=1)
+        return upgraded
+    if "d2l-stage-runtime-js" in html_code:
         return html_code
     if not _USES_RUNTIME_RE.search(html_code):
         return html_code

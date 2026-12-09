@@ -71,7 +71,7 @@ from doc2lecture.schemas.stage4 import (
     ProductionManifest,
 )
 from media_common.ffmpeg_utils import run_ffmpeg
-from visual_render.stage_runtime import inject_d2l_stage_runtime
+from visual_render.stage_runtime import inject_d2l_stage_runtime, is_stage_runtime_outdated
 
 
 def _compact_json(obj: object) -> str:
@@ -562,7 +562,7 @@ def _is_asset_cached_on_disk(
                 and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
             ):
                 html_txt = html_file.read_text(encoding="utf-8")
-                if not validate_html_anim_code(html_txt):
+                if not validate_html_anim_code(html_txt) and not is_stage_runtime_outdated(html_txt):
                     # Guard legacy cached HTML (without sidecar) against stale mismatched duration D
                     m_d = re.search(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[;,\n]", html_txt)
                     if m_d:
@@ -1179,14 +1179,7 @@ async def _produce_single_asset(
         frames_dir = project_assets_dir / f"{asset.asset_id}_frames"
         expected_min_frames = max(1, round((asset.duration_ms / 1000.0) * fps))
 
-        if (
-            not force
-            and spec_cache_fresh
-            and html_file.exists()
-            and (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
-            and (frames_dir / "frame_00001.png").exists()
-            and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
-        ):
+        if not force and spec_cache_fresh and html_file.exists():
             cached_html = html_file.read_text(encoding="utf-8")
             m_d_cached = re.search(r"\b(?:var|let|const)\s+D\s*=\s*(\d+(?:\.\d+)?)\s*[;,\n]", cached_html)
             d_ok = True
@@ -1194,19 +1187,58 @@ async def _produce_single_asset(
                 dur_s_chk = max(1.0, render_ms / 1000.0)
                 d_ok = abs(float(m_d_cached.group(1)) - dur_s_chk) <= max(2.0, dur_s_chk * 0.15)
             if d_ok and not validate_html_anim_code(cached_html):
-                return ProducedAsset(
-                    asset_id=asset.asset_id,
-                    scene_ids=asset.scene_ids,
-                    asset_type="html_anim",
-                    source_code_path=str(html_file),
-                    rendered_path=str(frames_dir),
-                    staged_timeline_source_type="frames",
-                    staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
-                    width=asset.width,
-                    height=asset.height,
-                    duration_ms=render_ms,
-                    render_status="SUCCESS",
-                )
+                if is_stage_runtime_outdated(cached_html):
+                    upgraded_html = inject_d2l_stage_runtime(cached_html, style_guide)
+                    if not validate_html_anim_code(upgraded_html):
+                        try:
+                            html_file.write_text(upgraded_html, encoding="utf-8")
+                            _say(f"[D1] {asset.asset_id} (html_anim): 热升级内置防抖运行时（0 Token），重新渲染帧序列...")
+                            frames_dir, frame_pattern = await media.render_html_frames(
+                                lesson_id=lesson_id,
+                                asset_id=asset.asset_id,
+                                html_code=upgraded_html,
+                                duration_ms=render_ms,
+                                fps=fps,
+                                width=asset.width,
+                                height=asset.height,
+                                project_assets_dir=project_assets_dir,
+                            )
+                            _notify_first_llm()
+                            _clear_svg_fallback_meta(project_assets_dir, asset.asset_id)
+                            _write_asset_spec_hash(project_assets_dir, asset.asset_id, asset_spec_hash)
+                            return ProducedAsset(
+                                asset_id=asset.asset_id,
+                                scene_ids=asset.scene_ids,
+                                asset_type="html_anim",
+                                source_code_path=str(html_file),
+                                rendered_path=str(frames_dir),
+                                staged_timeline_source_type="frames",
+                                staged_timeline_rel_path=frame_pattern,
+                                width=asset.width,
+                                height=asset.height,
+                                duration_ms=render_ms,
+                                render_status="SUCCESS",
+                            )
+                        except Exception as exc:
+                            _say(f"⚠ [D1] {asset.asset_id} 运行时热升级重渲失败，转入正常生成修复：{str(exc)[:100]}")
+                elif (
+                    (project_assets_dir / f"{asset.asset_id}_preview.png").exists()
+                    and (frames_dir / "frame_00001.png").exists()
+                    and (frames_dir / f"frame_{expected_min_frames:05d}.png").exists()
+                ):
+                    return ProducedAsset(
+                        asset_id=asset.asset_id,
+                        scene_ids=asset.scene_ids,
+                        asset_type="html_anim",
+                        source_code_path=str(html_file),
+                        rendered_path=str(frames_dir),
+                        staged_timeline_source_type="frames",
+                        staged_timeline_rel_path=f"assets/{asset.asset_id}_frames/frame_%05d.png",
+                        width=asset.width,
+                        height=asset.height,
+                        duration_ms=render_ms,
+                        render_status="SUCCESS",
+                    )
         if not force and spec_cache_fresh and allow_svg_fallback:
             cached_fb = _load_cached_svg_fallback(asset, project_assets_dir)
             if cached_fb is not None:

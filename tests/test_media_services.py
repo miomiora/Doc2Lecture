@@ -685,8 +685,8 @@ async def test_d2l_v2_anti_slideshow_camera_and_primitives_pass_playwright_audit
 
 
 @pytest.mark.asyncio
-async def test_d2l_camera_zero_idle_jitter_and_overlapping_hold_monotonicity(tmp_path: Path) -> None:
-    """D2L.camera must stay 100% still at idle (transform:none) and never snap back when hold overlaps next keyframe."""
+async def test_d2l_camera_locked_zero_jitter_and_spotlight_no_breathing(tmp_path: Path) -> None:
+    """D2L.camera must stay 100% locked (transform:none), D2L.breathe must return 0, and spotlight must never jitter or clobber revealSpring."""
     from visual_render.app import pool, shutdown_browser_pool
     from visual_render.stage_runtime import inject_d2l_stage_runtime
 
@@ -694,7 +694,7 @@ async def test_d2l_camera_zero_idle_jitter_and_overlapping_hold_monotonicity(tmp
     html_path.write_text(
         inject_d2l_stage_runtime(
             """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>
-            <div class="d2l-stage"><div class="d2l-header"><h1 class="d2l-h1">防抖测试</h1></div>
+            <div class="d2l-stage"><div class="d2l-dots" id="dots"></div><div class="d2l-header"><h1 class="d2l-h1">防抖测试</h1></div>
             <div class="d2l-main"><div class="d2l-cam" id="cam">
               <div class="d2l-cols-3">
                 <div class="d2l-card" id="c1">左卡</div>
@@ -711,42 +711,57 @@ async def test_d2l_camera_zero_idle_jitter_and_overlapping_hold_monotonicity(tmp
         page = await context.new_page()
         await page.goto(html_path.as_uri(), wait_until="load")
 
-        # 1. Idle camera (empty keyframes) must have zero drift/zoom and emit `transform: none`
-        idle_states = await page.evaluate(
-            """() => {
-              const cam = document.getElementById('cam');
-              return [0, 3.0, 7.5, 14.2, 22.0].map(t => {
-                const r = D2L.camera(cam, t, [], { duration: 25 });
-                return { t, tx: r.tx, ty: r.ty, scale: r.scale, tf: cam.style.transform };
-              });
-            }"""
-        )
-        for st in idle_states:
-            assert st["tx"] == 0 and st["ty"] == 0 and st["scale"] == 1
-            assert st["tf"] == "none"
-
-        # 2. Overlapping hold (`t=0, hold=6.0` overlapping `t=5.0`) must transition monotonically without whip-panning back
-        overlap_states = await page.evaluate(
+        # 1. Camera stays 100% locked even with aggressive pan/zoom keyframes and ambient options
+        cam_states = await page.evaluate(
             """() => {
               const cam = document.getElementById('cam');
               const kfs = [
-                { t: 0, target: '#c1', scale: 1.03, hold: 6.0 },
-                { t: 5.0, target: '#c3', scale: 1.03, hold: 4.0 }
+                { t: 0, target: '#c1', scale: 1.05, hold: 6.0 },
+                { t: 5.0, target: '#c3', scale: 1.04, hold: 4.0 }
               ];
-              const out = [];
-              for (let i = 35; i <= 75; i++) {
-                const t = i * 0.1;
-                const r = D2L.camera(cam, t, kfs, { duration: 20 });
-                out.push({ t: Number(t.toFixed(1)), tx: r.tx, scale: r.scale });
-              }
-              return out;
+              return [0, 3.0, 5.0, 7.5, 14.2].map(t => {
+                const r = D2L.camera(cam, t, kfs, { duration: 25, ambientPush: 0.03, ambientDriftX: 8, ambientDriftY: 5 });
+                return { t, tx: r.tx, ty: r.ty, scale: r.scale, tf: cam.style.transform, br: D2L.breathe(t, 2.5, 4.0) };
+              });
             }"""
         )
-        # Moving from left card (#c1 -> positive tx) to right card (#c3 -> negative tx) must be non-increasing (never snap back!)
-        txs = [s["tx"] for s in overlap_states]
-        assert txs[0] > txs[-1] + 20.0
-        for prev_tx, next_tx in zip(txs, txs[1:]):
-            assert next_tx <= prev_tx + 1e-6, f"Camera snapped backwards: {prev_tx} -> {next_tx}"
+        for st in cam_states:
+            assert st["tx"] == 0 and st["ty"] == 0 and st["scale"] == 1
+            assert st["tf"] == "none"
+            assert st["br"] == 0
+
+        # 2. spotlight ignores breatheAmp/scale jitter, composes cleanly with revealSpring, and never decays opacity across frames
+        spot_states = await page.evaluate(
+            """() => {
+              const c1 = document.getElementById('c1');
+              const c2 = document.getElementById('c2');
+              // Before c2 enters (t=2.0 < reveal start 5.0), spotlight(anyActive:true) must keep opacity=0
+              D2L.revealSpring(c2, 2.0, 5.0, { dy: 24, scaleFrom: 0.94 });
+              D2L.spotlight(c2, 2.0, 5.0, 10.0, { anyActive: true, breatheAmp: 2.0 });
+              const c2PreOp = parseFloat(c2.style.opacity);
+
+              // After c2 settles (t=7.0), revealSpring snaps transform to 'none' and spotlight does NOT inject breathing/scale transform
+              D2L.revealSpring(c2, 7.0, 5.0, { dy: 24, scaleFrom: 0.94 });
+              D2L.spotlight(c2, 7.0, 5.0, 10.0, { anyActive: true, breatheAmp: 2.0 });
+              const c2ActiveTf = c2.style.transform;
+              const c2ActiveOp = parseFloat(c2.style.opacity);
+              const c2HasActive = c2.classList.contains('d2l-active');
+
+              // Repeated spotlight calls without revealSpring must not decay dimmed opacity
+              D2L.spotlight(c1, 7.0, 0.0, 4.0, { anyActive: true, breatheAmp: 2.0 });
+              const c1Dim1 = parseFloat(c1.style.opacity);
+              D2L.spotlight(c1, 7.5, 0.0, 4.0, { anyActive: true, breatheAmp: 2.0 });
+              const c1Dim2 = parseFloat(c1.style.opacity);
+              return { c2PreOp, c2ActiveTf, c2ActiveOp, c2HasActive, c1Dim1, c1Dim2, c1Tf: c1.style.transform };
+            }"""
+        )
+        assert spot_states["c2PreOp"] == 0.0
+        assert spot_states["c2ActiveTf"] == "none"
+        assert spot_states["c2ActiveOp"] == 1.0
+        assert spot_states["c2HasActive"] is True
+        assert spot_states["c1Dim1"] == pytest.approx(0.82, abs=1e-3)
+        assert spot_states["c1Dim2"] == pytest.approx(0.82, abs=1e-3)
+        assert spot_states["c1Tf"] == ""
     finally:
         await context.close()
         await shutdown_browser_pool()

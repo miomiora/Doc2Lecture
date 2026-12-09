@@ -754,6 +754,29 @@ def test_d2l_v2_runtime_and_remotion_kit_gates_and_staging(tmp_path: Path) -> No
         assert "Math.random(" not in txt
         assert "http://" not in txt and "https://" not in txt
         assert "Microsoft YaHei" not in txt and "PingFang SC" not in txt
+    cards_txt = (kit_dir / "cards.tsx").read_text(encoding="utf-8")
+    assert "breathe(" not in cards_txt
+    assert "Math.sin(" not in cards_txt
+    assert "autoCam" not in cards_txt
+    core_txt = (kit_dir / "core.tsx").read_text(encoding="utf-8")
+    assert "backgroundPosition:" not in core_txt
+    assert "ambientPush * Math.sin" not in core_txt
+
+    # 4. Outdated inlined stage runtime is detected and hot-upgraded in-place idempotently
+    from visual_render.stage_runtime import is_stage_runtime_outdated
+
+    old_html = (
+        '<!DOCTYPE html><html><head>'
+        '<style id="d2l-stage-runtime-css">.d2l-cam{display:flex;transform-origin:center center;will-change:transform;}</style>'
+        '<script id="d2l-stage-runtime-js">(function(){window.D2L={camera:function(){return {tx:3.5};}};})();</script>'
+        '</head><body><div class="d2l-stage"><div class="d2l-cam" id="c"></div></div>'
+        '<script>window.renderAt=function(t){D2L.camera(c,t,[],{});};</script></body></html>'
+    )
+    assert is_stage_runtime_outdated(old_html) is True
+    upgraded = inject_d2l_stage_runtime(old_html)
+    assert is_stage_runtime_outdated(upgraded) is False
+    assert "will-change:transform;" not in upgraded
+    assert inject_d2l_stage_runtime(upgraded) == upgraded
 
 
 def test_validate_animation_timing_sync_recognizes_arrays_vars_camera_and_data_attrs() -> None:

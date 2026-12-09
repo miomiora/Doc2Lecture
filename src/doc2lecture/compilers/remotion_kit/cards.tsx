@@ -13,7 +13,6 @@ import {
   TakeawayStrip,
   TimedStrip,
   WhiteboardStage,
-  breathe,
   progSec,
   quadBezierAt,
   springAt,
@@ -25,8 +24,8 @@ import {
 /**
  * Clean-room Doc2Lecture Parameterized Whiteboard Teaching Cards (`./d2l-kit/cards`).
  *
- * Each card locks its rhythm, spring physics, layout spacing, and Anti-Slideshow camera
- * choreography as FIXED engineering invariants, exposing only clean semantic props.
+ * Each card locks its rhythm, spring physics, layout spacing, and steady zero-jitter framing
+ * as FIXED engineering invariants, exposing only clean semantic props.
  */
 
 /* ============================================================================
@@ -122,45 +121,7 @@ export const CycleFlowCard: React.FC<CycleFlowCardProps> = ({
   const cardX = (i: number) => startX + i * (cardW + gap);
   const midY = cardY + cardH / 2;
   const cardBottom = cardY + cardH;
-
-  // Auto-generate Anti-Slideshow CameraRig keyframes from node highlight windows
-  const autoCam: CameraKeyframe[] = React.useMemo(() => {
-    if (cameraKeyframes && cameraKeyframes.length) return cameraKeyframes;
-    const kfs: CameraKeyframe[] = [{ t: 0, x: 0, y: 6, scale: 0.99 }];
-    nodes.forEach((n, i) => {
-      const cx = cardX(i) + cardW / 2;
-      const dx = (stageW / 2 - cx) * 0.085;
-      const dur = Math.max(0.5, n.highlight[1] - n.highlight[0]);
-      kfs.push({
-        t: Math.max(0.6, n.highlight[0] - 0.15),
-        x: dx,
-        y: 12,
-        scale: 1.038,
-        hold: Math.max(0.4, dur - 0.8),
-      });
-    });
-    if (feedback) {
-      kfs.push({
-        t: Math.max(1, feedback.startSec - 0.1),
-        x: -14,
-        y: -14,
-        scale: 1.03,
-        hold: 2.2,
-      });
-    }
-    if (exitBranch) {
-      kfs.push({
-        t: Math.max(1, exitBranch.startSec - 0.1),
-        x: -22,
-        y: -16,
-        scale: 1.032,
-        hold: 2.0,
-      });
-    }
-    const pullBackAt = loopHighlightSec ?? Math.max(totalSec - 6, totalSec * 0.72);
-    kfs.push({ t: pullBackAt, x: 0, y: 0, scale: 1.0, hold: 3.0 });
-    return kfs;
-  }, [cameraKeyframes, nodes, feedback, exitBranch, loopHighlightSec, totalSec, count]);
+  void cameraKeyframes;
 
   const loopAll =
     loopHighlightSec != null
@@ -206,7 +167,7 @@ export const CycleFlowCard: React.FC<CycleFlowCardProps> = ({
 
   return (
     <WhiteboardStage title={title} subtitle={subtitle} kpBadge={kpBadge}>
-      <CameraRig keyframes={autoCam}>
+      <CameraRig>
         {strips && strips.length ? <TakeawayStrip strips={strips} top={14} width={1140} /> : null}
 
         {/* Vector Edges Layer */}
@@ -314,7 +275,7 @@ export const CycleFlowCard: React.FC<CycleFlowCardProps> = ({
           const st = nodeStrengths[i];
           const dimFactor = anyNodeFocused ? 0.80 + 0.20 * st : 1;
           const accent = toneColor(n.tone);
-          const idleY = breathe(t, 2.2, 4.4, i * 1.4) * (0.35 + 0.65 * st);
+          const enterSettled = Math.abs(1 - sp) < 0.001;
           const scanProg = n.scanSweep
             ? interpolate(t, [n.highlight[0] + 0.2, n.highlight[0] + 2.8], [0, 1], CLAMP)
             : 0;
@@ -337,7 +298,9 @@ export const CycleFlowCard: React.FC<CycleFlowCardProps> = ({
                     ? `0 ${(10 + 10 * st).toFixed(1)}px ${(24 + 14 * st).toFixed(1)}px rgba(37, 99, 235, ${(0.06 + 0.13 * st).toFixed(3)})`
                     : '0 8px 22px rgba(15, 23, 42, 0.06)',
                 opacity: interpolate(sp, [0, 1], [0.2, 1], CLAMP) * dimFactor,
-                transform: `translate3d(0, ${((1 - sp) * 26 - 5 * st + idleY).toFixed(2)}px, 0) scale(${(0.95 + 0.05 * sp + 0.022 * st).toFixed(4)})`,
+                transform: enterSettled
+                  ? 'none'
+                  : `translate3d(0, ${((1 - sp) * 26).toFixed(2)}px, 0) scale(${(0.95 + 0.05 * sp).toFixed(4)})`,
                 transformOrigin: 'center',
                 zIndex: 3,
               }}
@@ -599,31 +562,15 @@ export const TriadArchitectureCard: React.FC<TriadArchitectureCardProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const t = frame / fps;
   const count = Math.max(2, Math.min(4, pillars.length));
-
-  const autoCam: CameraKeyframe[] = React.useMemo(() => {
-    if (cameraKeyframes && cameraKeyframes.length) return cameraKeyframes;
-    const kfs: CameraKeyframe[] = [{ t: 0, x: 0, y: 0, scale: 0.99 }];
-    pillars.slice(0, count).forEach((p, idx) => {
-      const offsetFrac = count > 1 ? idx / (count - 1) - 0.5 : 0;
-      kfs.push({
-        t: Math.max(0.4, p.highlight[0]),
-        x: -offsetFrac * 56,
-        y: 6,
-        scale: 1.036,
-        hold: Math.max(0.5, p.highlight[1] - p.highlight[0] - 0.8),
-      });
-    });
-    return kfs;
-  }, [cameraKeyframes, pillars, count]);
+  void cameraKeyframes;
 
   const activeWeights = pillars.slice(0, count).map((p) => winWeight(frame, fps, p.highlight[0], p.highlight[1], 0.4));
   const anyActive = activeWeights.some((w) => w > 0.25);
 
   return (
     <WhiteboardStage title={title} subtitle={subtitle} kpBadge={kpBadge}>
-      <CameraRig keyframes={autoCam}>
+      <CameraRig>
         <div
           style={{
             position: 'absolute',
@@ -639,7 +586,7 @@ export const TriadArchitectureCard: React.FC<TriadArchitectureCardProps> = ({
             const w = activeWeights[idx];
             const accent = toneColor(p.tone);
             const dim = anyActive ? 0.8 + 0.2 * w : 1;
-            const idleY = breathe(t, 2, 4.5, idx * 1.6) * (0.3 + 0.7 * w);
+            const enterSettled = Math.abs(1 - sp) < 0.001;
             return (
               <div
                 key={idx}
@@ -653,7 +600,9 @@ export const TriadArchitectureCard: React.FC<TriadArchitectureCardProps> = ({
                       ? `0 ${(10 + 10 * w).toFixed(1)}px ${(24 + 14 * w).toFixed(1)}px rgba(37,99,235,${(0.06 + 0.12 * w).toFixed(3)})`
                       : '0 8px 22px rgba(15,23,42,0.06)',
                   opacity: interpolate(sp, [0, 1], [0, 1], CLAMP) * dim,
-                  transform: `translate3d(0, ${((1 - sp) * 26 - 4 * w + idleY).toFixed(2)}px, 0) scale(${(0.95 + 0.05 * sp + 0.018 * w).toFixed(4)})`,
+                  transform: enterSettled
+                    ? 'none'
+                    : `translate3d(0, ${((1 - sp) * 26).toFixed(2)}px, 0) scale(${(0.95 + 0.05 * sp).toFixed(4)})`,
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 20 }}>
@@ -752,21 +701,15 @@ export const CompareSliderCard: React.FC<CompareSliderCardProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const t = frame / fps;
 
   const shift = progSec(frame, fps, shiftSec, 0.85);
   const leftSp = springAt(frame, fps, 0.1);
   const rightSp = springAt(frame, fps, Math.max(0.4, shiftSec - 0.3));
   const vSp = verdict ? springAt(frame, fps, verdict.startSec) : 0;
 
-  const camKfs: CameraKeyframe[] = [
-    { t: 0, x: 24, y: 4, scale: 1.025, hold: Math.max(0.5, shiftSec - 0.6) },
-    { t: shiftSec, x: -24, y: 4, scale: 1.032, hold: 3.5 },
-    { t: shiftSec + 4.5, x: 0, y: 0, scale: 1.0 },
-  ];
-
   const renderSide = (side: CompareSideSpec, sp: number, activeW: number) => {
     const c = toneColor(side.tone);
+    const enterSettled = Math.abs(1 - sp) < 0.001;
     return (
       <div
         style={{
@@ -776,7 +719,9 @@ export const CompareSliderCard: React.FC<CompareSliderCardProps> = ({
           padding: 30,
           boxShadow: `0 ${(8 + 10 * activeW).toFixed(1)}px ${(20 + 12 * activeW).toFixed(1)}px rgba(15,23,42,${(0.05 + 0.08 * activeW).toFixed(3)})`,
           opacity: interpolate(sp, [0, 1], [0.15, 1], CLAMP) * (0.82 + 0.18 * activeW),
-          transform: `translateY(${((1 - sp) * 24 - 4 * activeW).toFixed(1)}px) scale(${(0.97 + 0.03 * sp + 0.016 * activeW).toFixed(4)})`,
+          transform: enterSettled
+            ? 'none'
+            : `translateY(${((1 - sp) * 24).toFixed(1)}px) scale(${(0.97 + 0.03 * sp).toFixed(4)})`,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 22 }}>
@@ -828,7 +773,7 @@ export const CompareSliderCard: React.FC<CompareSliderCardProps> = ({
 
   return (
     <WhiteboardStage title={title} subtitle={subtitle} kpBadge={kpBadge}>
-      <CameraRig keyframes={camKfs}>
+      <CameraRig>
         <div
           style={{
             position: 'absolute',
@@ -857,7 +802,6 @@ export const CompareSliderCard: React.FC<CompareSliderCardProps> = ({
                 fontSize: 22,
                 fontWeight: 800,
                 color: PALETTE.blue,
-                transform: `scale(${(1 + 0.05 * Math.sin(t * 2.2)).toFixed(3)})`,
               }}
             >
               VS
@@ -924,7 +868,6 @@ export const CascadeTreeCard: React.FC<CascadeTreeCardProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const t = frame / fps;
   const count = Math.max(2, Math.min(4, branches.length));
   const stageW = 1784;
   const rootW = 460;
@@ -942,20 +885,9 @@ export const CascadeTreeCard: React.FC<CascadeTreeCardProps> = ({
   const childY = 340;
   const childX = (i: number) => startX + i * (childW + gap);
 
-  const camKfs: CameraKeyframe[] = [
-    { t: 0, x: 0, y: 18, scale: 1.03, hold: 1.5 },
-    ...branches.slice(0, count).map((b, i) => ({
-      t: Math.max(1.2, b.highlight?.[0] ?? b.enterSec),
-      x: (stageW / 2 - (childX(i) + childW / 2)) * 0.075,
-      y: -12,
-      scale: 1.032,
-      hold: 2.0,
-    })),
-  ];
-
   return (
     <WhiteboardStage title={title} subtitle={subtitle} kpBadge={kpBadge}>
-      <CameraRig keyframes={camKfs}>
+      <CameraRig>
         <svg style={{ position: 'absolute', inset: 0, width: stageW, height: 752, zIndex: 1 }} viewBox={`0 0 ${stageW} 752`}>
           {branches.slice(0, count).map((b, i) => {
             const x1 = stageW / 2;
@@ -1028,7 +960,7 @@ export const CascadeTreeCard: React.FC<CascadeTreeCardProps> = ({
           const sp = springAt(frame, fps, b.enterSec);
           const w = b.highlight ? winWeight(frame, fps, b.highlight[0], b.highlight[1], 0.35) : 0;
           const c = toneColor(b.tone);
-          const idleY = breathe(t, 2, 4.4, i * 1.3);
+          const enterSettled = Math.abs(1 - sp) < 0.001;
           return (
             <div
               key={i}
@@ -1044,7 +976,9 @@ export const CascadeTreeCard: React.FC<CascadeTreeCardProps> = ({
                 boxShadow: '0 8px 24px rgba(15,23,42,0.06)',
                 padding: '24px 26px',
                 opacity: interpolate(sp, [0, 1], [0, 1], CLAMP),
-                transform: `translate3d(0, ${((1 - sp) * 28 - 4 * w + idleY).toFixed(1)}px, 0) scale(${(0.94 + 0.06 * sp + 0.018 * w).toFixed(4)})`,
+                transform: enterSettled
+                  ? 'none'
+                  : `translate3d(0, ${((1 - sp) * 28).toFixed(1)}px, 0) scale(${(0.94 + 0.06 * sp).toFixed(4)})`,
                 zIndex: 3,
               }}
             >
