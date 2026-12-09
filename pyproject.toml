@@ -20,6 +20,7 @@ dependencies = [
     "numpy>=1.26.0",
     "playwright>=1.48.0",
     "fonttools>=4.50.0",
+    "json-repair>=0.30.0",
 ]
 
 [project.optional-dependencies]

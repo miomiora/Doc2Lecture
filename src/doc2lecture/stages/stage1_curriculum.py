@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 import httpx
-from openai import APIStatusError, APITimeoutError
+from openai import APIError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, Field
 
 from doc2lecture.compilers.pdf_parser import (
@@ -43,6 +43,7 @@ from doc2lecture.gateways.llm_client import (
     LLMGatewayProtocol,
     QuotaWaitExhaustedError,
     StructuredOutputError,
+    is_provider_invalid_json_error,
 )
 from doc2lecture.prompts import (
     BOOK_STRUCTURE_SYSTEM,
@@ -699,6 +700,8 @@ def _is_splittable_a3_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, (StructuredOutputError, APITimeoutError, httpx.TimeoutException)):
         return True
+    if is_provider_invalid_json_error(exc):
+        return True
     msg_low = str(exc).lower()
     if isinstance(exc, APIStatusError) and exc.status_code in (400, 413, 422):
         return any(
@@ -715,11 +718,47 @@ def _is_splittable_a3_error(exc: BaseException) -> bool:
                 "prompt is too long",
             )
         )
+    if isinstance(exc, APIError) and any(
+        tok in msg_low
+        for tok in (
+            "valid json",
+            "invalid json",
+            "expecting ',' delimiter",
+            "unterminated string",
+            "context length",
+            "too long",
+            "too large",
+            "max_tokens",
+            "token limit",
+        )
+    ):
+        return True
     if isinstance(exc, RuntimeError) and (
         "structured output failed" in msg_low or "finish_reason=length" in msg_low or "json" in msg_low
     ):
         return True
     return False
+
+
+def _is_output_capacity_bisect_error(exc: BaseException) -> bool:
+    """Return True when bisection was triggered by JSON/output/context capacity rather than a transient timeout."""
+    if isinstance(exc, (APITimeoutError, httpx.TimeoutException)):
+        return False
+    if isinstance(exc, StructuredOutputError) or is_provider_invalid_json_error(exc):
+        return True
+    msg_low = str(exc).lower()
+    return any(
+        tok in msg_low
+        for tok in (
+            "json",
+            "finish_reason=length",
+            "delimiter",
+            "unterminated",
+            "context length",
+            "max_tokens",
+            "token limit",
+        )
+    )
 
 
 def _a3_batch_cache_sig(
@@ -1434,6 +1473,8 @@ async def run_stage1_curriculum(
     # Cache per-batch hierarchical results across audit repair rounds so only flagged batches re-run
     batch_bundles: dict[int, _ArchitectBundle] = {}
     a3_batch_cache_dir = stage1_dir / "a3_batch_cache"
+    # Adaptive safe KP ceiling learned during this A3 run when a weak model triggers JSON/truncation bisection
+    learned_safe_slice_kps: int | None = None
 
     with audit_context(project_dir=project_dir, stage="stage1", step_id="A3_curriculum_and_audit") as a3_audit:
         for round_idx in range(1, max_rounds + 1):
@@ -1483,6 +1524,75 @@ async def run_stage1_curriculum(
                 batch_hint: str = "",
                 depth: int = 0,
             ) -> _ArchitectBundle:
+                nonlocal learned_safe_slice_kps
+
+                async def _run_bisected(reason_prefix: str, *, tighten_ceiling: bool) -> _ArchitectBundle:
+                    nonlocal learned_safe_slice_kps
+                    left_kps, right_kps = _split_kps_along_section_boundary(slice_kps)
+                    if tighten_ceiling:
+                        child_max = max(len(left_kps), len(right_kps))
+                        new_cap = max(4, child_max)
+                        if learned_safe_slice_kps is None or new_cap < learned_safe_slice_kps:
+                            learned_safe_slice_kps = new_cap
+                    _emit(
+                        f"[A3] {reason_prefix}沿小节边界自动拆分为 {len(left_kps)} + {len(right_kps)} KP..."
+                    )
+                    left_cids = list(dict.fromkeys(kp.chapter_id for kp in left_kps))
+                    right_cids = list(dict.fromkeys(kp.chapter_id for kp in right_kps))
+                    left_bundle = await _plan_kp_slice(
+                        f"{slice_label} · 前半",
+                        left_cids,
+                        left_kps,
+                        start_mod_num=start_mod_num,
+                        start_les_num=start_les_num,
+                        prior_kps=prior_kps,
+                        prior_lessons=prior_lessons,
+                        batch_hint=batch_hint,
+                        depth=depth + 1,
+                    )
+                    left_mods, left_lid_map = _renumber_modules_and_lessons(
+                        left_bundle.curriculum_plan.modules,
+                        start_mod_num=start_mod_num,
+                        start_lesson_num=start_les_num,
+                    )
+                    left_plan_renum = left_bundle.curriculum_plan.model_copy(update={"modules": left_mods})
+                    next_prior_kps = list(prior_kps) + [f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}" for kp in left_kps]
+                    next_prior_lessons = list(prior_lessons) + _format_lesson_outline_lines(left_plan_renum)
+                    right_bundle = await _plan_kp_slice(
+                        f"{slice_label} · 后半",
+                        right_cids,
+                        right_kps,
+                        start_mod_num=start_mod_num + len(left_mods),
+                        start_les_num=start_les_num + len(left_lid_map),
+                        prior_kps=next_prior_kps,
+                        prior_lessons=next_prior_lessons,
+                        batch_hint=batch_hint,
+                        depth=depth + 1,
+                    )
+                    right_mods, _ = _renumber_modules_and_lessons(
+                        right_bundle.curriculum_plan.modules,
+                        start_mod_num=start_mod_num + len(left_mods),
+                        start_lesson_num=start_les_num + len(left_lid_map),
+                    )
+                    merged_plan = left_plan_renum.model_copy(update={"modules": [*left_mods, *right_mods]})
+                    slice_valid_ids = {kp.knowledge_id for kp in slice_kps} | seen_kp_ids
+                    merged_dep = _merge_dependency_graphs(
+                        [left_bundle.dependency_graph, right_bundle.dependency_graph],
+                        slice_valid_ids,
+                    )
+                    return _ArchitectBundle(dependency_graph=merged_dep, curriculum_plan=merged_plan)
+
+                if (
+                    learned_safe_slice_kps is not None
+                    and len(slice_kps) > learned_safe_slice_kps
+                    and len(slice_kps) >= 6
+                    and depth < 3
+                ):
+                    return await _run_bisected(
+                        f"根据前序稳定上限（≤{learned_safe_slice_kps} KP），预先将批次「{slice_label}」（{len(slice_kps)} KP）",
+                        tighten_ceiling=False,
+                    )
+
                 prior_ctx = "\n".join(prior_kps[-160:]) if prior_kps else "（无前序知识点）"
                 prior_les_ctx = "\n".join(prior_lessons[-60:]) if prior_lessons else "（无前序课程）"
                 s_prompt = (
@@ -1512,55 +1622,10 @@ async def run_stage1_curriculum(
                     )
                 except Exception as exc:
                     if _is_splittable_a3_error(exc) and len(slice_kps) >= 6 and depth < 3:
-                        left_kps, right_kps = _split_kps_along_section_boundary(slice_kps)
-                        _emit(
-                            f"[A3] 批次「{slice_label}」（{len(slice_kps)} KP）触发输出截断/JSON或上下文异常，"
-                            f"沿小节边界自动拆分为 {len(left_kps)} + {len(right_kps)} KP 重试..."
+                        return await _run_bisected(
+                            f"批次「{slice_label}」（{len(slice_kps)} KP）触发输出截断/JSON或上下文异常，",
+                            tighten_ceiling=_is_output_capacity_bisect_error(exc),
                         )
-                        left_cids = list(dict.fromkeys(kp.chapter_id for kp in left_kps))
-                        right_cids = list(dict.fromkeys(kp.chapter_id for kp in right_kps))
-                        left_bundle = await _plan_kp_slice(
-                            f"{slice_label} · 前半",
-                            left_cids,
-                            left_kps,
-                            start_mod_num=start_mod_num,
-                            start_les_num=start_les_num,
-                            prior_kps=prior_kps,
-                            prior_lessons=prior_lessons,
-                            batch_hint=batch_hint,
-                            depth=depth + 1,
-                        )
-                        left_mods, left_lid_map = _renumber_modules_and_lessons(
-                            left_bundle.curriculum_plan.modules,
-                            start_mod_num=start_mod_num,
-                            start_lesson_num=start_les_num,
-                        )
-                        left_plan_renum = left_bundle.curriculum_plan.model_copy(update={"modules": left_mods})
-                        next_prior_kps = list(prior_kps) + [f"{kp.knowledge_id} | {kp.chapter_id} | {kp.name}" for kp in left_kps]
-                        next_prior_lessons = list(prior_lessons) + _format_lesson_outline_lines(left_plan_renum)
-                        right_bundle = await _plan_kp_slice(
-                            f"{slice_label} · 后半",
-                            right_cids,
-                            right_kps,
-                            start_mod_num=start_mod_num + len(left_mods),
-                            start_les_num=start_les_num + len(left_lid_map),
-                            prior_kps=next_prior_kps,
-                            prior_lessons=next_prior_lessons,
-                            batch_hint=batch_hint,
-                            depth=depth + 1,
-                        )
-                        right_mods, _ = _renumber_modules_and_lessons(
-                            right_bundle.curriculum_plan.modules,
-                            start_mod_num=start_mod_num + len(left_mods),
-                            start_lesson_num=start_les_num + len(left_lid_map),
-                        )
-                        merged_plan = left_plan_renum.model_copy(update={"modules": [*left_mods, *right_mods]})
-                        slice_valid_ids = {kp.knowledge_id for kp in slice_kps} | seen_kp_ids
-                        merged_dep = _merge_dependency_graphs(
-                            [left_bundle.dependency_graph, right_bundle.dependency_graph],
-                            slice_valid_ids,
-                        )
-                        return _ArchitectBundle(dependency_graph=merged_dep, curriculum_plan=merged_plan)
                     raise
 
                 # Local per-slice gate check (1 quick local retry if batch dropped core KPs)
@@ -1579,12 +1644,20 @@ async def run_stage1_curriculum(
                 )
                 if b_errs:
                     _emit(f"[A3] 批次「{slice_label}」局部闸门未通过（{b_errs[0][:80]}），局部重试 1 次...")
-                    bundle = await llm.complete_structured(
-                        role="curriculum_architect",
-                        system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                        user_prompt=s_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
-                        response_model=_ArchitectBundle,
-                    )
+                    try:
+                        bundle = await llm.complete_structured(
+                            role="curriculum_architect",
+                            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                            user_prompt=s_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
+                            response_model=_ArchitectBundle,
+                        )
+                    except Exception as exc:
+                        if _is_splittable_a3_error(exc) and len(slice_kps) >= 6 and depth < 3:
+                            return await _run_bisected(
+                                f"批次「{slice_label}」（{len(slice_kps)} KP）局部重试触发输出截断/JSON或上下文异常，",
+                                tighten_ceiling=_is_output_capacity_bisect_error(exc),
+                            )
+                        raise
                 return bundle
 
             use_hierarchical = (

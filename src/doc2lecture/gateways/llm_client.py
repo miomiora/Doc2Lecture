@@ -21,6 +21,7 @@ from typing import Any, Protocol, TypeVar
 import httpx
 from openai import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
@@ -30,6 +31,11 @@ from openai import (
     RateLimitError,
 )
 from pydantic import BaseModel, ValidationError
+
+try:
+    import json_repair as _json_repair
+except ImportError:  # pragma: no cover - optional fallback if env has not synced deps yet
+    _json_repair = None
 
 from doc2lecture.config import LLMConfig, watch_config_changes
 from doc2lecture.engine.observability import (
@@ -234,6 +240,80 @@ def extract_json_payload(raw_text: str) -> str:
     return cleaned
 
 
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+_COMPLETED_FINISH_REASONS = frozenset({"stop", "end_turn", "eos", "completed"})
+
+
+def _is_truncated_finish_reason(finish_reason: str | None) -> bool:
+    return (finish_reason or "").strip().lower() in _TRUNCATED_FINISH_REASONS
+
+
+def _can_safely_repair_json(json_str: str, finish_reason: str | None) -> bool:
+    """Allow local 0-token JSON repair only when the response finished normally (never truncated)."""
+    fr_low = (finish_reason or "").strip().lower()
+    if fr_low in _TRUNCATED_FINISH_REASONS:
+        return False
+    stripped = json_str.strip()
+    if not stripped or not stripped.startswith("{"):
+        return False
+    if fr_low in _COMPLETED_FINISH_REASONS:
+        return True
+    # When a proxy omits finish_reason, require a visibly closed root object to avoid
+    # silently closing a mid-stream truncated list or object.
+    return stripped.endswith("}")
+
+
+def _validate_structured_json(
+    raw_content: str,
+    response_model: type[TModel],
+    *,
+    finish_reason: str | None,
+    role: str,
+) -> TModel:
+    """Validate structured JSON with safe 0-token local syntax repair on completed responses."""
+    json_str = extract_json_payload(raw_content)
+    try:
+        return response_model.model_validate_json(json_str)
+    except (ValidationError, ValueError) as primary_exc:
+        # Only attempt local JSON syntax repair when the error is actually invalid JSON syntax,
+        # never when JSON parsed cleanly and only Pydantic field validation failed.
+        if isinstance(primary_exc, ValidationError) and not any(
+            err.get("type") == "json_invalid" for err in primary_exc.errors()
+        ):
+            raise
+        if not _can_safely_repair_json(json_str, finish_reason):
+            raise
+
+        # Step 1: Tolerant stdlib JSON decode (handles raw unescaped control chars inside strings)
+        try:
+            obj = json.loads(json_str, strict=False)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            try:
+                parsed = response_model.model_validate(obj)
+                _log_to_active_job(f"🔧 [{role}] 本地 0-token 宽松解析修复了控制字符并通过 Schema 校验")
+                return parsed
+            except (ValidationError, ValueError):
+                pass
+
+        # Step 2: json-repair 0-token local syntax repair (unescaped quotes, missing/trailing commas, etc.)
+        if _json_repair is not None:
+            try:
+                repaired = _json_repair.loads(json_str)
+            except Exception:
+                repaired = None
+            if isinstance(repaired, dict) and repaired:
+                try:
+                    parsed = response_model.model_validate(repaired)
+                    _log_to_active_job(f"🔧 [{role}] 本地 0-token json-repair 修复了非标准 JSON 并通过 Schema 校验")
+                    return parsed
+                except (ValidationError, ValueError):
+                    pass
+
+        raise primary_exc
+
+
 def extract_code_payload(raw_text: str, expected_tag: str | None = None) -> str:
     cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
     if expected_tag == "patch":
@@ -258,10 +338,107 @@ def extract_code_payload(raw_text: str, expected_tag: str | None = None) -> str:
     return cleaned
 
 
+_PROVIDER_INVALID_JSON_STRONG_PATTERNS = (
+    "model did not return valid json",
+    "did not return valid json",
+    "json_validate_failed",
+    "failed to generate json",
+    "failed to produce valid json",
+    "failed to parse json",
+    "model output is not valid json",
+    "response is not valid json",
+    "expecting ',' delimiter",
+    "expecting ':' delimiter",
+    "expecting property name enclosed in double quotes",
+    "expecting value: line ",
+    "unterminated string starting at",
+    "extra data: line ",
+    "jsondecodeerror",
+)
+
+
+def _extract_api_error_info(exc: APIError) -> tuple[int | None, str, str]:
+    """Extract (status_code_hint, error_code_low, combined_msg_low) from APIError / APIStatusError."""
+    status_hint: int | None = None
+    raw_status = getattr(exc, "status_code", None)
+    if isinstance(raw_status, int):
+        status_hint = raw_status
+
+    code_parts: list[str] = []
+    msg_parts: list[str] = [str(exc)]
+
+    exc_code = getattr(exc, "code", None)
+    if exc_code is not None:
+        code_parts.append(str(exc_code))
+        msg_parts.append(str(exc_code))
+    exc_type = getattr(exc, "type", None)
+    if exc_type is not None:
+        msg_parts.append(str(exc_type))
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err_obj = body.get("error") if isinstance(body.get("error"), dict) else body
+        for k in ("status", "status_code", "http_status", "code"):
+            val = err_obj.get(k)
+            if status_hint is None and isinstance(val, int) and 400 <= val <= 599:
+                status_hint = val
+            elif status_hint is None and isinstance(val, str) and val.isdigit():
+                iv = int(val)
+                if 400 <= iv <= 599:
+                    status_hint = iv
+        for k in ("code", "type"):
+            val = err_obj.get(k)
+            if val is not None:
+                code_parts.append(str(val))
+                msg_parts.append(str(val))
+        for k in ("message", "detail", "error"):
+            val = err_obj.get(k)
+            if isinstance(val, str):
+                msg_parts.append(val)
+
+    code_low = " ".join(code_parts).strip().lower()
+    msg_low = " ".join(msg_parts).strip().lower()
+    return status_hint, code_low, msg_low
+
+
+def is_provider_invalid_json_error(exc: BaseException) -> bool:
+    """Detect upstream provider/gateway JSON-output validation failures (SSE APIError or HTTP 400/422)."""
+    if not isinstance(exc, APIError):
+        return False
+    if isinstance(exc, APIStatusError) and exc.status_code not in (400, 422, 500, 502):
+        return False
+    status_hint, code_low, msg_low = _extract_api_error_info(exc)
+    if status_hint in (401, 402, 403, 429):
+        return False
+    if any(tok in code_low for tok in ("json_validate_failed", "invalid_json", "json_parse_error")):
+        return True
+    if any(pat in msg_low for pat in _PROVIDER_INVALID_JSON_STRONG_PATTERNS):
+        return True
+    if any(pat in msg_low for pat in ("invalid json", "malformed json", "not valid json")):
+        # Exclude unsupported-parameter or client request-body errors.
+        if any(
+            excl in msg_low
+            for excl in (
+                "not supported",
+                "unsupported",
+                "does not support",
+                "unknown parameter",
+                "unrecognized",
+                "request body",
+                "request payload",
+            )
+        ):
+            return False
+        return True
+    return False
+
+
 def is_quota_or_rate_limit_error(exc: BaseException) -> bool:
     """Vendor-agnostic detection of HTTP 429 / rolling-window quota exhaustion / rate limits."""
     if isinstance(exc, RateLimitError):
         return True
+    if is_provider_invalid_json_error(exc):
+        return False
     if isinstance(exc, APIStatusError):
         if exc.status_code == 429:
             return True
@@ -270,26 +447,86 @@ def is_quota_or_rate_limit_error(exc: BaseException) -> bool:
             return True
         if any(kw in msg for kw in ("insufficient_quota", "usage limit", "5小时", "5-hour", "quota exceeded", "配额", "额度已用完")):
             return True
+    elif isinstance(exc, APIError):
+        status_hint, code_low, msg_low = _extract_api_error_info(exc)
+        if status_hint == 429 or any(
+            tok in code_low for tok in ("rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "too_many_requests")
+        ):
+            return True
+        if status_hint in (402, 403, 503, 529) and any(kw in msg_low for kw in _QUOTA_ERROR_KEYWORDS):
+            return True
+        if any(
+            kw in msg_low
+            for kw in (
+                "insufficient_quota",
+                "usage limit",
+                "5小时",
+                "5-hour",
+                "quota exceeded",
+                "rate_limit_exceeded",
+                "too many requests",
+                "配额",
+                "额度已用完",
+            )
+        ):
+            return True
     return False
 
 
 def is_fatal_auth_error(exc: BaseException) -> bool:
     """Detect non-retryable API key / auth errors (excluding quota-worded 403s)."""
-    if is_quota_or_rate_limit_error(exc):
+    if is_quota_or_rate_limit_error(exc) or is_provider_invalid_json_error(exc):
         return False
     if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
         return True
     if isinstance(exc, APIStatusError) and exc.status_code in (401, 403):
         return True
+    if isinstance(exc, APIError) and not isinstance(exc, APIStatusError):
+        status_hint, code_low, _ = _extract_api_error_info(exc)
+        if status_hint in (401, 403) or any(
+            tok in code_low for tok in ("invalid_api_key", "authentication_error", "permission_denied", "unauthorized")
+        ):
+            return True
     return False
 
 
 def is_transient_llm_error(exc: BaseException) -> bool:
     """Detect retryable network, timeout, and upstream 5xx transient failures."""
+    if is_provider_invalid_json_error(exc):
+        return False
     if isinstance(exc, (APITimeoutError, APIConnectionError, InternalServerError, httpx.TimeoutException, httpx.TransportError)):
         return True
     if isinstance(exc, APIStatusError) and exc.status_code in (408, 409, 500, 502, 503, 504, 520, 522, 524, 529):
         return True
+    if isinstance(exc, APIError) and not isinstance(exc, APIStatusError):
+        status_hint, code_low, msg_low = _extract_api_error_info(exc)
+        if status_hint in (408, 409, 500, 502, 503, 504, 520, 522, 524, 529):
+            return True
+        if any(
+            tok in code_low
+            for tok in (
+                "server_error",
+                "internal_error",
+                "overloaded_error",
+                "service_unavailable",
+                "bad_gateway",
+                "gateway_timeout",
+            )
+        ):
+            return True
+        if any(
+            kw in msg_low
+            for kw in (
+                "internal server error",
+                "bad gateway",
+                "service unavailable",
+                "gateway timeout",
+                "overloaded",
+                "upstream error",
+                "temporarily unavailable",
+            )
+        ):
+            return True
     return False
 
 
@@ -1133,39 +1370,76 @@ class OpenAICompatClient:
 
         last_err: Exception | None = None
         last_truncated = False
+        last_provider_json_err = False
+        force_prompt_only = False
         cfg_init = self._resolve_live_config(role, log_change=False)
         max_attempts = max(1, int(cfg_init.max_retries) + 1)
         for attempt in range(max_attempts):
             self._last_finish_reason = None
-            raw_content = await self._chat_call(
-                role=role,
-                messages=messages,
-                want_json=True,
-                model=model_override,
-                reasoning_override=reasoning_override,
-            )
-            was_truncated = self._last_finish_reason == "length"
-            json_str = extract_json_payload(raw_content)
             try:
-                return response_model.model_validate_json(json_str)
+                raw_content = await self._chat_call(
+                    role=role,
+                    messages=messages,
+                    want_json=True,
+                    model=model_override,
+                    reasoning_override=reasoning_override,
+                    force_prompt_only=force_prompt_only,
+                )
+            except APIError as exc:
+                if not is_provider_invalid_json_error(exc):
+                    raise
+                last_err = exc
+                last_truncated = False
+                last_provider_json_err = True
+                cur_max = max(1, int(self.config.max_retries) + 1)
+                if attempt >= cur_max - 1:
+                    break
+                cfg_now = self._resolve_live_config(role, log_change=False)
+                if cfg_now.structured_mode == "auto":
+                    force_prompt_only = True
+                _log_to_active_job(
+                    f"⚠ [{role}] 服务端 JSON 校验失败（{str(exc)[:120]}），"
+                    f"{'临时切换纯 Prompt 约束并' if force_prompt_only else ''}精简重试（第 {attempt + 2}/{cur_max} 次）..."
+                )
+                retry_note = (
+                    f"\n\n【格式纠错重试（第 {attempt + 2}/{cur_max} 次）】\n"
+                    f"上一次输出因 JSON 语法错误被服务端拒绝（{str(exc)[:240]}）。\n"
+                    "请大幅精简各列表描述字数（每项 1~2 句），严禁在字符串值内使用未转义的英文双引号 `\"`"
+                    "（如需引号请改用中文引号「」或单引号），确保所有逗号与括号严格闭合，仅重新输出完整的合法 JSON 对象。"
+                )
+                messages = [
+                    {"role": "system", "content": full_system},
+                    {"role": "user", "content": user_prompt + retry_note},
+                ]
+                continue
+
+            was_truncated = _is_truncated_finish_reason(self._last_finish_reason)
+            try:
+                return _validate_structured_json(
+                    raw_content,
+                    response_model,
+                    finish_reason=self._last_finish_reason,
+                    role=role,
+                )
             except (ValidationError, ValueError) as exc:
                 last_err = exc
                 last_truncated = was_truncated
+                last_provider_json_err = False
                 cur_max = max(1, int(self.config.max_retries) + 1)
                 if attempt >= cur_max - 1:
                     break
                 if was_truncated:
                     # Truncated outputs hit the model's output token cap: do not echo the giant partial
                     # JSON back into context; instead ask for a strictly tighter valid JSON object.
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "上一次输出因达到长度上限被截断，导致 JSON 不完整。"
-                                "请大幅精简各列表描述字数（每项 1~2 句精炼要点），仅重新输出完整且闭合的合法 JSON 对象。"
-                            ),
-                        }
+                    trunc_retry_note = (
+                        f"\n\n【输出截断重试（第 {attempt + 2}/{cur_max} 次）】\n"
+                        "上一次输出因达到长度上限被截断，导致 JSON 不完整。"
+                        "请大幅精简各列表描述字数（每项 1~2 句精炼要点），仅重新输出完整且闭合的合法 JSON 对象。"
                     )
+                    messages = [
+                        {"role": "system", "content": full_system},
+                        {"role": "user", "content": user_prompt + trunc_retry_note},
+                    ]
                 else:
                     assistant_echo = raw_content if len(raw_content) <= 12000 else (raw_content[:12000] + "\n...[truncated]")
                     messages.append({"role": "assistant", "content": assistant_echo})
@@ -1179,8 +1453,9 @@ class OpenAICompatClient:
                         }
                     )
         trunc_note = " (output truncated at finish_reason=length)" if last_truncated else ""
+        provider_note = " (provider rejected invalid JSON)" if last_provider_json_err else ""
         raise StructuredOutputError(
-            f"[{role}] Structured output failed after {max_attempts} attempts{trunc_note}: {last_err}",
+            f"[{role}] Structured output failed after {max_attempts} attempts{trunc_note}{provider_note}: {last_err}",
             truncated=last_truncated,
         )
 
@@ -1314,8 +1589,18 @@ class OpenAICompatClient:
                     _log_to_active_job(f"⚠ [{role}] {reason}")
                 raise
             raw = resp.choices[0].message.content or "{}"
+            resp_choices = getattr(resp, "choices", None) or []
+            vision_fr = (
+                getattr(resp, "finish_reason", None)
+                or (getattr(resp_choices[0], "finish_reason", None) if resp_choices else None)
+            )
             try:
-                parsed = response_model.model_validate_json(extract_json_payload(raw))
+                parsed = _validate_structured_json(
+                    raw,
+                    response_model,
+                    finish_reason=str(vision_fr) if vision_fr else None,
+                    role=role,
+                )
                 self._vision_consecutive_errors[r_key] = 0
                 return parsed
             except (ValidationError, ValueError) as exc:
@@ -1336,6 +1621,7 @@ class OpenAICompatClient:
         *,
         model: str | None = None,
         reasoning_override: str | None = None,
+        force_prompt_only: bool = False,
     ) -> str:
         cur_reasoning_override = reasoning_override
         for _reload_round in range(12):
@@ -1345,7 +1631,7 @@ class OpenAICompatClient:
             r_key = f"{base_url}|{eff_model}"
             default_json_ok = cfg.structured_mode in ("auto", "json_object")
             json_supported = self._json_object_supported_map.get(r_key, default_json_ok)
-            use_json_fmt = want_json and json_supported and cfg.structured_mode != "prompt_only"
+            use_json_fmt = want_json and json_supported and cfg.structured_mode != "prompt_only" and not force_prompt_only
             effort = cur_reasoning_override if cur_reasoning_override is not None else cfg.reasoning_effort_for_role(role)
             apply_reasoning = bool(effort) and self._reasoning_param_supported.get(r_key, True)
             mt_key = f"{r_key}|{effort or 'auto'}"
@@ -1402,7 +1688,14 @@ class OpenAICompatClient:
                     cur_reasoning_override = ""
                     continue
                 # Automatic graceful fallback if provider rejects response_format={"type": "json_object"}
-                if use_json_fmt and exc.status_code in (400, 422) and cfg.structured_mode == "auto":
+                # (do not permanently disable json_object on per-output JSON validation errors;
+                # let complete_structured handle retry + per-call prompt-only fallback cleanly)
+                if (
+                    use_json_fmt
+                    and exc.status_code in (400, 422)
+                    and cfg.structured_mode == "auto"
+                    and not is_provider_invalid_json_error(exc)
+                ):
                     self._json_object_supported_map[r_key] = False
                     self._json_object_supported = False
                     continue

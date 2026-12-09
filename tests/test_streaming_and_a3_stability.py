@@ -10,12 +10,19 @@ from typing import Any
 
 import httpx
 import pytest
-from openai import BadRequestError
+from openai import APIError, BadRequestError
 from pydantic import BaseModel
 
 from doc2lecture.config import AppConfig, LLMConfig
 from doc2lecture.engine.state import ProjectStatus, StepRecord, TaskStatus
-from doc2lecture.gateways.llm_client import OpenAICompatClient, StructuredOutputError
+from doc2lecture.gateways.llm_client import (
+    OpenAICompatClient,
+    StructuredOutputError,
+    is_fatal_auth_error,
+    is_provider_invalid_json_error,
+    is_quota_or_rate_limit_error,
+    is_transient_llm_error,
+)
 from doc2lecture.schemas.common import AuditReport, AuditVerdict, Difficulty, Importance
 from doc2lecture.schemas.stage1 import (
     BookStructure,
@@ -429,3 +436,474 @@ async def test_stage1_a3_adaptive_bisection_continuity_and_batch_checkpoint(tmp_
     assert len(plan2.iter_lessons()) == 6
     assert cov2.core.coverage_rate == 1.0
     assert arch_prompts == []  # 100% reused from disk batch checkpoint cache!
+
+
+class _StreamRaiseAfterChunks:
+    """Fake AsyncStream that yields partial chunks then raises an SSE APIError."""
+
+    def __init__(self, chunks: list[Any], exc: BaseException) -> None:
+        self._chunks = chunks
+        self._exc = exc
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for ch in self._chunks:
+            yield ch
+        raise self._exc
+
+    async def close(self) -> None:
+        return None
+
+
+class _DetailedReply(BaseModel):
+    answer: str
+    items: list[str]
+
+
+@pytest.mark.asyncio
+async def test_llm_client_local_zero_token_json_repair_and_truncation_guard(monkeypatch) -> None:
+    cfg = LLMConfig(
+        base_url="https://api.repair.example/v1",
+        api_key="sk-repair",
+        default_model="weak-model",
+        reasoning_effort="none",
+        max_retries=1,
+        stream=True,
+    )
+    client = OpenAICompatClient(cfg)
+    calls = 0
+
+    async def _fake_create_malformed_completed(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        # Completed response with unescaped inner double quotes + trailing comma
+        bad_json = '{"answer": "使用 "ReAct" 框架", "items": ["第一点", "第二点",]}'
+        return _FakeAsyncStream(
+            [
+                SimpleNamespace(
+                    model="weak-model",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content=bad_json), finish_reason="stop")],
+                    usage=None,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create_malformed_completed)
+    res = await client.complete_structured("curriculum_architect", "sys", "usr", _DetailedReply)
+    assert calls == 1  # Repaired locally with 0 extra LLM calls!
+    assert "ReAct" in res.answer
+    assert res.items == ["第一点", "第二点"]
+
+    # Control char inside string (stdlib strict=False fast-path)
+    calls = 0
+
+    async def _fake_create_control_char(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raw = '{"answer": "第一行\n第二行", "items": ["ok"]}'
+        return _FakeAsyncStream(
+            [
+                SimpleNamespace(
+                    model="weak-model",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content=raw), finish_reason="stop")],
+                    usage=None,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create_control_char)
+    res2 = await client.complete_structured("curriculum_architect", "sys", "usr", _DetailedReply)
+    assert calls == 1
+    assert res2.answer == "第一行\n第二行"
+
+    # Guard: missing finish_reason + unclosed JSON must NOT be silently closed by json-repair!
+    async def _fake_create_unclosed_no_fr(**kwargs: Any) -> Any:
+        return _FakeAsyncStream(
+            [
+                SimpleNamespace(
+                    model="weak-model",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{"answer": "ok", "items": ["part1"'), finish_reason=None)],
+                    usage=None,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create_unclosed_no_fr)
+    with pytest.raises(StructuredOutputError):
+        await client.complete_structured("curriculum_architect", "sys", "usr", _DetailedReply)
+
+
+@pytest.mark.asyncio
+async def test_llm_client_sse_invalid_json_api_error_fallback_and_classification(monkeypatch) -> None:
+    req = httpx.Request("POST", "https://api.gateway.example/v1/chat/completions")
+    sse_json_err = APIError(
+        message="model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)",
+        request=req,
+        body={"message": "model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)"},
+    )
+    assert is_provider_invalid_json_error(sse_json_err) is True
+    assert is_transient_llm_error(sse_json_err) is False
+    assert is_quota_or_rate_limit_error(sse_json_err) is False
+    assert is_fatal_auth_error(sse_json_err) is False
+
+    # Stream-level quota / auth / transient APIError classification
+    assert is_quota_or_rate_limit_error(
+        APIError(message="Rate limit exceeded", request=req, body={"code": "rate_limit_exceeded", "status": 429})
+    ) is True
+    assert is_fatal_auth_error(
+        APIError(message="Invalid API key", request=req, body={"code": "invalid_api_key", "status": 401})
+    ) is True
+    assert is_transient_llm_error(
+        APIError(message="Upstream overloaded", request=req, body={"type": "overloaded_error", "status": 503})
+    ) is True
+    # Parameter-unsupported 400 is NOT classified as per-output invalid JSON
+    assert is_provider_invalid_json_error(
+        BadRequestError("response_format json_object is not supported", response=httpx.Response(400, request=req), body={})
+    ) is False
+
+    cfg = LLMConfig(
+        base_url="https://api.gateway.example/v1",
+        api_key="sk-gw",
+        default_model="weak-model",
+        reasoning_effort="none",
+        max_retries=2,
+        structured_mode="auto",
+        stream=True,
+    )
+    client = OpenAICompatClient(cfg)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        if len(seen_kwargs) == 1:
+            # Attempt 1: server streams partial text then aborts with SSE APIError (must discard partial text, never repair it!)
+            return _StreamRaiseAfterChunks(
+                [
+                    SimpleNamespace(
+                        model="weak-model",
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='{"answer": "halfway_only"'), finish_reason=None)],
+                        usage=None,
+                    )
+                ],
+                sse_json_err,
+            )
+        if len(seen_kwargs) == 2:
+            # Attempt 2 (prompt-only retry): model completes normally with minor syntax glitch -> local 0-token repair rescues it!
+            return _FakeAsyncStream(
+                [
+                    SimpleNamespace(
+                        model="weak-model",
+                        choices=[
+                            SimpleNamespace(
+                                delta=SimpleNamespace(content='{"answer": "完整修复 "ReAct" 回答",}'),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage=None,
+                    )
+                ]
+            )
+        # Subsequent fresh call should still send response_format={"type": "json_object"}
+        return _FakeAsyncStream(
+            [
+                SimpleNamespace(
+                    model="weak-model",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{"answer": "fresh_ok"}'), finish_reason="stop")],
+                    usage=None,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create)
+    res1 = await client.complete_structured("curriculum_architect", "sys", "usr", _SimpleReply)
+    assert "ReAct" in res1.answer
+    assert seen_kwargs[0].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in seen_kwargs[1]
+    assert [m["role"] for m in seen_kwargs[1]["messages"]] == ["system", "user"]
+
+    res2 = await client.complete_structured("curriculum_architect", "sys", "usr", _SimpleReply)
+    assert res2.answer == "fresh_ok"
+    assert seen_kwargs[2].get("response_format") == {"type": "json_object"}
+
+
+@pytest.mark.asyncio
+async def test_llm_client_sse_invalid_json_exhausted_raises_structured_output_error(monkeypatch) -> None:
+    req = httpx.Request("POST", "https://api.strict-gw.example/v1/chat/completions")
+    sse_json_err = APIError(
+        message="model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)",
+        request=req,
+        body={"message": "model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)"},
+    )
+    cfg = LLMConfig(
+        base_url="https://api.strict-gw.example/v1",
+        api_key="sk-gw",
+        default_model="weak-model",
+        reasoning_effort="none",
+        max_retries=1,
+        structured_mode="auto",
+        stream=True,
+    )
+    client = OpenAICompatClient(cfg)
+    attempts = 0
+
+    async def _always_fail(**kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return _StreamRaiseAfterChunks([], sse_json_err)
+
+    monkeypatch.setattr(client._client.chat.completions, "create", _always_fail)
+    with pytest.raises(StructuredOutputError) as exc_info:
+        await client.complete_structured("curriculum_architect", "sys", "usr", _SimpleReply)
+    assert attempts == 2
+    assert "provider rejected invalid JSON" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_stage1_a3_sse_invalid_json_bisects_and_learns_safe_slice_ceiling(tmp_path: Path) -> None:
+    pdir = tmp_path / "proj_sse_bisect"
+    (pdir / "source").mkdir(parents=True)
+    s1_dir = pdir / "stage1_curriculum"
+    ch_dir = s1_dir / "chapters"
+    ch_dir.mkdir(parents=True)
+
+    demo_src = pdir / "source" / "demo.pdf"
+    demo_src.write_bytes(b"%PDF-1.4\n%fake\n")
+    pages = [ParsedPage(pdf_page=i, char_count=200, text=f"Page {i} content") for i in range(1, 13)]
+    parsed = ParsedBook(source_filename="demo.pdf", total_pages=12, pages=pages)
+    (pdir / "source" / "parsed_pages.json").write_text(parsed.model_dump_json(), encoding="utf-8")
+
+    ch1 = ChapterInfo(chapter_id="CH-001", title="核心基础", start_pdf_page=1, end_pdf_page=6)
+    ch2 = ChapterInfo(chapter_id="CH-002", title="工程实战", start_pdf_page=7, end_pdf_page=12)
+    book_struct = BookStructure(book_title="Agent 工程指南", core_thread="从原理到实战", total_pages=12, chapters=[ch1, ch2])
+    (s1_dir / "book_structure.json").write_text(book_struct.model_dump_json(), encoding="utf-8")
+
+    ch1_kps = [
+        _make_kp("CH-001", 1, "1.1 导论"),
+        _make_kp("CH-001", 2, "1.1 导论", prereqs=["KP-CH001-001"]),
+        _make_kp("CH-001", 3, "1.2 记忆", prereqs=["KP-CH001-002"]),
+        _make_kp("CH-001", 4, "1.2 记忆", prereqs=["KP-CH001-003"]),
+        _make_kp("CH-001", 5, "1.3 工具", prereqs=["KP-CH001-004"]),
+        _make_kp("CH-001", 6, "1.3 工具", prereqs=["KP-CH001-005"]),
+    ]
+    ch2_kps = [
+        _make_kp("CH-002", 1, "2.1 调度", prereqs=["KP-CH001-006"]),
+        _make_kp("CH-002", 2, "2.1 调度", prereqs=["KP-CH002-001"]),
+        _make_kp("CH-002", 3, "2.2 评测", prereqs=["KP-CH002-002"]),
+        _make_kp("CH-002", 4, "2.2 评测", prereqs=["KP-CH002-003"]),
+        _make_kp("CH-002", 5, "2.3 生产", prereqs=["KP-CH002-004"]),
+        _make_kp("CH-002", 6, "2.3 生产", prereqs=["KP-CH002-005"]),
+    ]
+    ck1 = ChapterKnowledge(chapter_id="CH-001", chapter_title=ch1.title, start_pdf_page=1, end_pdf_page=6, knowledge_points=ch1_kps)
+    ck2 = ChapterKnowledge(chapter_id="CH-002", chapter_title=ch2.title, start_pdf_page=7, end_pdf_page=12, knowledge_points=ch2_kps)
+    (ch_dir / "CH-001_knowledge.json").write_text(ck1.model_dump_json(), encoding="utf-8")
+    (ch_dir / "CH-002_knowledge.json").write_text(ck2.model_dump_json(), encoding="utf-8")
+
+    from doc2lecture.engine.state import compute_inputs_hash
+    from doc2lecture.stages.stage1_curriculum import _chapter_content_sig
+
+    parsed_path = pdir / "source" / "parsed_pages.json"
+    status = ProjectStatus(
+        project_id="proj_sse_bisect",
+        source_pdf="source/demo.pdf",
+        steps={
+            "A0_parse_pdf": StepRecord(task_id="A0_parse_pdf", status=TaskStatus.SUCCESS, input_hash=compute_inputs_hash([demo_src]), output_files=[str(parsed_path)]),
+            "A1_book_structure": StepRecord(task_id="A1_book_structure", status=TaskStatus.SUCCESS, input_hash=compute_inputs_hash([parsed_path]), output_files=[str(s1_dir / "book_structure.json")]),
+            "A2_CH-001": StepRecord(task_id="A2_CH-001", status=TaskStatus.SUCCESS, input_hash=_chapter_content_sig(parsed, ch1), output_files=[str(ch_dir / "CH-001_knowledge.json")]),
+            "A2_CH-002": StepRecord(task_id="A2_CH-002", status=TaskStatus.SUCCESS, input_hash=_chapter_content_sig(parsed, ch2), output_files=[str(ch_dir / "CH-002_knowledge.json")]),
+        },
+    )
+    status.save(pdir)
+
+    seen_slice_sizes: list[int] = []
+    req = httpx.Request("POST", "https://api.weak.example/v1/chat/completions")
+
+    class _WeakSSELLM:
+        async def complete_structured(self, role, system_prompt, user_prompt, response_model, **kwargs):
+            if role == "book_analyst":
+                if "CH-001" in user_prompt:
+                    return ck1
+                if "CH-002" in user_prompt:
+                    return ck2
+                return book_struct
+            if role == "curriculum_architect":
+                marker = "本批待排课知识点详情"
+                after = user_prompt.split(marker, 1)[1]
+                kp_items = json.loads(after[after.index("[") : after.index("\n\n排课硬要求")])
+                seen_slice_sizes.append(len(kp_items))
+                if len(kp_items) > 4:
+                    raise APIError(
+                        message="model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)",
+                        request=req,
+                        body={"message": "model did not return valid JSON: Expecting ',' delimiter: line 1 column 10330 (char 10329)"},
+                    )
+                lessons = [
+                    LessonPlanItem(
+                        lesson_id=f"L{idx // 2 + 1:03d}",
+                        lesson_title=f"专题：{' & '.join(g['name'] for g in kp_items[idx : idx + 2])}",
+                        duration_minutes=10,
+                        knowledge_points=[g["id"] for g in kp_items[idx : idx + 2]],
+                        learning_objectives=["掌握核心机制"],
+                        teaching_sequence=["原理拆解"],
+                        visualization_requirements=["结构图"],
+                    )
+                    for idx in range(0, len(kp_items), 2)
+                ]
+                return _ArchitectBundle(
+                    dependency_graph=KnowledgeDependencyGraph(edges=[]),
+                    curriculum_plan=CurriculumPlan(
+                        course_id="COURSE-SSE",
+                        course_title="Agent 工程指南",
+                        source_book="demo.pdf",
+                        modules=[
+                            CurriculumModule(
+                                module_id="M01",
+                                module_title=f"模块 {kp_items[0]['ch']}",
+                                chapters=[CurriculumChapter(chapter_id=kp_items[0]["ch"], chapter_title="章", lessons=lessons)],
+                            )
+                        ],
+                    ),
+                )
+            if role == "curriculum_auditor":
+                return AuditReport(
+                    stage="stage1_curriculum",
+                    target_id="proj_sse_bisect",
+                    round_index=1,
+                    verdict=AuditVerdict.PASS,
+                    summary="通过",
+                    issues=[],
+                )
+            raise AssertionError(f"Unexpected role {role}")
+
+        async def complete_code(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def complete_vision_structured(self, *args, **kwargs):
+            raise NotImplementedError
+
+    cfg = AppConfig()
+    cfg.pipeline.stage1_hierarchical_kp_threshold = 6
+    cfg.pipeline.stage1_batch_target_kps = 6
+
+    events: list[str] = []
+    plan, cov, audit = await run_stage1_curriculum(pdir, cfg, _WeakSSELLM(), on_progress=events.append)
+    assert audit.is_passed
+    assert cov.core.coverage_rate == 1.0
+    assert len(plan.iter_lessons()) == 6
+    # Batch 1 failed once at 6 KPs -> bisected to [4, 2] or [3, 3]; Batch 2 proactively pre-split without wasting a 6-KP call!
+    assert seen_slice_sizes.count(6) == 1
+    assert any("预先将批次" in ev for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_stage1_a3_local_gate_retry_failure_also_bisects(tmp_path: Path) -> None:
+    pdir = tmp_path / "proj_gate_retry_bisect"
+    (pdir / "source").mkdir(parents=True)
+    s1_dir = pdir / "stage1_curriculum"
+    ch_dir = s1_dir / "chapters"
+    ch_dir.mkdir(parents=True)
+
+    demo_src = pdir / "source" / "demo.pdf"
+    demo_src.write_bytes(b"%PDF-1.4\n%fake\n")
+    pages = [ParsedPage(pdf_page=i, char_count=200, text=f"Page {i} content") for i in range(1, 7)]
+    parsed = ParsedBook(source_filename="demo.pdf", total_pages=6, pages=pages)
+    (pdir / "source" / "parsed_pages.json").write_text(parsed.model_dump_json(), encoding="utf-8")
+
+    ch1 = ChapterInfo(chapter_id="CH-001", title="核心基础", start_pdf_page=1, end_pdf_page=6)
+    book_struct = BookStructure(book_title="Agent 工程指南", core_thread="从原理到实战", total_pages=6, chapters=[ch1])
+    (s1_dir / "book_structure.json").write_text(book_struct.model_dump_json(), encoding="utf-8")
+
+    ch1_kps = [
+        _make_kp("CH-001", 1, "1.1 导论"),
+        _make_kp("CH-001", 2, "1.1 导论", prereqs=["KP-CH001-001"]),
+        _make_kp("CH-001", 3, "1.2 记忆", prereqs=["KP-CH001-002"]),
+        _make_kp("CH-001", 4, "1.2 记忆", prereqs=["KP-CH001-003"]),
+        _make_kp("CH-001", 5, "1.3 工具", prereqs=["KP-CH001-004"]),
+        _make_kp("CH-001", 6, "1.3 工具", prereqs=["KP-CH001-005"]),
+    ]
+    ck1 = ChapterKnowledge(chapter_id="CH-001", chapter_title=ch1.title, start_pdf_page=1, end_pdf_page=6, knowledge_points=ch1_kps)
+    (ch_dir / "CH-001_knowledge.json").write_text(ck1.model_dump_json(), encoding="utf-8")
+
+    from doc2lecture.engine.state import compute_inputs_hash
+    from doc2lecture.stages.stage1_curriculum import _chapter_content_sig
+
+    parsed_path = pdir / "source" / "parsed_pages.json"
+    status = ProjectStatus(
+        project_id="proj_gate_retry_bisect",
+        source_pdf="source/demo.pdf",
+        steps={
+            "A0_parse_pdf": StepRecord(task_id="A0_parse_pdf", status=TaskStatus.SUCCESS, input_hash=compute_inputs_hash([demo_src]), output_files=[str(parsed_path)]),
+            "A1_book_structure": StepRecord(task_id="A1_book_structure", status=TaskStatus.SUCCESS, input_hash=compute_inputs_hash([parsed_path]), output_files=[str(s1_dir / "book_structure.json")]),
+            "A2_CH-001": StepRecord(task_id="A2_CH-001", status=TaskStatus.SUCCESS, input_hash=_chapter_content_sig(parsed, ch1), output_files=[str(ch_dir / "CH-001_knowledge.json")]),
+        },
+    )
+    status.save(pdir)
+
+    class _GateRetryChokeLLM:
+        async def complete_structured(self, role, system_prompt, user_prompt, response_model, **kwargs):
+            if role == "book_analyst":
+                return ck1 if "CH-001" in user_prompt else book_struct
+            if role == "curriculum_architect":
+                marker = "本批待排课知识点详情"
+                after = user_prompt.split(marker, 1)[1]
+                kp_items = json.loads(after[after.index("[") : after.index("\n\n排课硬要求")])
+                if "本批次局部闸门错误" in user_prompt and len(kp_items) >= 6:
+                    # Local gate retry chokes with StructuredOutputError -> must bisect!
+                    raise StructuredOutputError("provider rejected invalid JSON on local gate retry")
+                # First call at 6 KPs intentionally drops the last core KP to trigger local gate retry
+                use_items = kp_items[:-1] if len(kp_items) >= 6 else kp_items
+                lessons = [
+                    LessonPlanItem(
+                        lesson_id=f"L{idx // 2 + 1:03d}",
+                        lesson_title=f"专题：{' & '.join(g['name'] for g in use_items[idx : idx + 2])}",
+                        duration_minutes=10,
+                        knowledge_points=[g["id"] for g in use_items[idx : idx + 2]],
+                        learning_objectives=["掌握核心机制"],
+                        teaching_sequence=["原理拆解"],
+                        visualization_requirements=["结构图"],
+                    )
+                    for idx in range(0, len(use_items), 2)
+                ]
+                return _ArchitectBundle(
+                    dependency_graph=KnowledgeDependencyGraph(edges=[]),
+                    curriculum_plan=CurriculumPlan(
+                        course_id="COURSE-GATE",
+                        course_title="Agent 工程指南",
+                        source_book="demo.pdf",
+                        modules=[
+                            CurriculumModule(
+                                module_id="M01",
+                                module_title="模块 CH-001",
+                                chapters=[CurriculumChapter(chapter_id="CH-001", chapter_title="章", lessons=lessons)],
+                            )
+                        ],
+                    ),
+                )
+            if role == "curriculum_auditor":
+                return AuditReport(
+                    stage="stage1_curriculum",
+                    target_id="proj_gate_retry_bisect",
+                    round_index=1,
+                    verdict=AuditVerdict.PASS,
+                    summary="通过",
+                    issues=[],
+                )
+            raise AssertionError(f"Unexpected role {role}")
+
+        async def complete_code(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def complete_vision_structured(self, *args, **kwargs):
+            raise NotImplementedError
+
+    cfg = AppConfig()
+    cfg.pipeline.stage1_hierarchical_kp_threshold = 4
+    cfg.pipeline.stage1_batch_target_kps = 6
+
+    events: list[str] = []
+    plan, cov, audit = await run_stage1_curriculum(pdir, cfg, _GateRetryChokeLLM(), on_progress=events.append)
+    assert audit.is_passed
+    assert cov.core.coverage_rate == 1.0
+    assert len(plan.iter_lessons()) == 3
+    assert any("局部重试触发输出截断/JSON" in ev for ev in events)
