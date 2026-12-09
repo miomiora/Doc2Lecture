@@ -684,5 +684,74 @@ async def test_d2l_v2_anti_slideshow_camera_and_primitives_pass_playwright_audit
         await shutdown_browser_pool()
 
 
+@pytest.mark.asyncio
+async def test_d2l_camera_zero_idle_jitter_and_overlapping_hold_monotonicity(tmp_path: Path) -> None:
+    """D2L.camera must stay 100% still at idle (transform:none) and never snap back when hold overlaps next keyframe."""
+    from visual_render.app import pool, shutdown_browser_pool
+    from visual_render.stage_runtime import inject_d2l_stage_runtime
+
+    html_path = tmp_path / "cam_stability.html"
+    html_path.write_text(
+        inject_d2l_stage_runtime(
+            """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>
+            <div class="d2l-stage"><div class="d2l-header"><h1 class="d2l-h1">防抖测试</h1></div>
+            <div class="d2l-main"><div class="d2l-cam" id="cam">
+              <div class="d2l-cols-3">
+                <div class="d2l-card" id="c1">左卡</div>
+                <div class="d2l-card" id="c2">中卡</div>
+                <div class="d2l-card" id="c3">右卡</div>
+              </div>
+            </div></div><div class="d2l-footer"></div></div></body></html>"""
+        ),
+        encoding="utf-8",
+    )
+    browser = await pool.get_browser()
+    context = await browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+    try:
+        page = await context.new_page()
+        await page.goto(html_path.as_uri(), wait_until="load")
+
+        # 1. Idle camera (empty keyframes) must have zero drift/zoom and emit `transform: none`
+        idle_states = await page.evaluate(
+            """() => {
+              const cam = document.getElementById('cam');
+              return [0, 3.0, 7.5, 14.2, 22.0].map(t => {
+                const r = D2L.camera(cam, t, [], { duration: 25 });
+                return { t, tx: r.tx, ty: r.ty, scale: r.scale, tf: cam.style.transform };
+              });
+            }"""
+        )
+        for st in idle_states:
+            assert st["tx"] == 0 and st["ty"] == 0 and st["scale"] == 1
+            assert st["tf"] == "none"
+
+        # 2. Overlapping hold (`t=0, hold=6.0` overlapping `t=5.0`) must transition monotonically without whip-panning back
+        overlap_states = await page.evaluate(
+            """() => {
+              const cam = document.getElementById('cam');
+              const kfs = [
+                { t: 0, target: '#c1', scale: 1.03, hold: 6.0 },
+                { t: 5.0, target: '#c3', scale: 1.03, hold: 4.0 }
+              ];
+              const out = [];
+              for (let i = 35; i <= 75; i++) {
+                const t = i * 0.1;
+                const r = D2L.camera(cam, t, kfs, { duration: 20 });
+                out.push({ t: Number(t.toFixed(1)), tx: r.tx, scale: r.scale });
+              }
+              return out;
+            }"""
+        )
+        # Moving from left card (#c1 -> positive tx) to right card (#c3 -> negative tx) must be non-increasing (never snap back!)
+        txs = [s["tx"] for s in overlap_states]
+        assert txs[0] > txs[-1] + 20.0
+        for prev_tx, next_tx in zip(txs, txs[1:]):
+            assert next_tx <= prev_tx + 1e-6, f"Camera snapped backwards: {prev_tx} -> {next_tx}"
+    finally:
+        await context.close()
+        await shutdown_browser_pool()
+
+
+
 
 

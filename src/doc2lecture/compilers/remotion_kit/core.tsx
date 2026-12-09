@@ -531,25 +531,48 @@ export interface CameraKeyframe {
 export const CameraRig: React.FC<{
   keyframes?: CameraKeyframe[];
   ambientPush?: number;
+  ambientDriftX?: number;
+  ambientDriftY?: number;
   children: React.ReactNode;
-}> = ({ keyframes, ambientPush = 0.014, children }) => {
+}> = ({ keyframes, ambientPush = 0, ambientDriftX = 0, ambientDriftY = 0, children }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
   const t = frame / fps;
   const totalDur = Math.max(1, durationInFrames / fps);
 
   const raw = keyframes && keyframes.length > 0 ? keyframes : [{ t: 0, x: 0, y: 0, scale: 1 }];
+  const base = raw
+    .map((k, idx) => ({
+      t: k.t,
+      x: k.x ?? 0,
+      y: k.y ?? 0,
+      scale: Math.max(0.96, Math.min(1.07, k.scale ?? 1)),
+      hold: k.hold && k.hold > 0 ? k.hold : 0,
+      idx,
+    }))
+    .sort((a, b) => (a.t !== b.t ? a.t - b.t : a.idx - b.idx));
+
   const pts: Array<{ t: number; x: number; y: number; scale: number }> = [];
-  for (const k of raw) {
-    const x = k.x ?? 0;
-    const y = k.y ?? 0;
-    const sc = Math.max(0.96, Math.min(1.07, k.scale ?? 1));
-    pts.push({ t: k.t, x, y, scale: sc });
-    if (k.hold && k.hold > 0) {
-      pts.push({ t: k.t + k.hold, x, y, scale: sc });
+  for (let i = 0; i < base.length; i++) {
+    const cur = base[i];
+    pts.push({ t: cur.t, x: cur.x, y: cur.y, scale: cur.scale });
+    if (cur.hold > 0) {
+      let holdEnd = cur.t + cur.hold;
+      if (i + 1 < base.length) {
+        const nxt = base[i + 1];
+        const gap = nxt.t - cur.t;
+        if (gap <= 0.05) {
+          holdEnd = cur.t;
+        } else {
+          const maxHoldEnd = nxt.t - Math.min(0.45, gap * 0.25);
+          if (holdEnd > maxHoldEnd) holdEnd = maxHoldEnd;
+        }
+      }
+      if (holdEnd > cur.t + 0.01) {
+        pts.push({ t: holdEnd, x: cur.x, y: cur.y, scale: cur.scale });
+      }
     }
   }
-  pts.sort((a, b) => a.t - b.t);
 
   let tx = pts[0].x;
   let ty = pts[0].y;
@@ -577,15 +600,17 @@ export const CameraRig: React.FC<{
     }
   }
 
-  // Anti-Slideshow continuous gentle breathing push + micro drift
-  sc += ambientPush * Math.sin(Math.PI * Math.min(1, t / totalDur));
-  tx += breathe(t, 4, 9.2, 0);
-  ty += breathe(t, 2.2, 7.4, 1.1);
+  // Optional gentle breathing push / micro drift (disabled by default to keep whiteboard text razor-sharp)
+  if (ambientPush) sc += ambientPush * Math.sin(Math.PI * Math.min(1, t / totalDur));
+  if (ambientDriftX) tx += breathe(t, ambientDriftX, 9.2, 0);
+  if (ambientDriftY) ty += breathe(t, ambientDriftY, 7.4, 1.1);
 
   // Hard safe-envelope clamp so edges stay strictly inside the 1784x752 main stage
   tx = Math.max(-52, Math.min(52, tx));
   ty = Math.max(-22, Math.min(22, ty));
   sc = Math.max(0.96, Math.min(1.07, sc));
+
+  const isIdentity = Math.abs(tx) < 0.01 && Math.abs(ty) < 0.01 && Math.abs(sc - 1) < 0.00005;
 
   return (
     <div
@@ -594,7 +619,9 @@ export const CameraRig: React.FC<{
         width: '100%',
         height: '100%',
         transformOrigin: 'center center',
-        transform: `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`,
+        transform: isIdentity
+          ? 'none'
+          : `translate3d(${tx.toFixed(3)}px, ${ty.toFixed(3)}px, 0) scale(${sc.toFixed(6)})`,
       }}
     >
       {children}
