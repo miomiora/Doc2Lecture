@@ -612,6 +612,7 @@ async def _produce_single_asset(
     svg_fallback_rounds: int = 2,
     scene_index: int | None = None,
     total_scenes: int | None = None,
+    trailing_summary_start: int | None = None,
 ) -> ProducedAsset:
     """Isolated single-asset context: deterministic card template or LLM code -> static safety gate -> render -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
@@ -747,7 +748,10 @@ async def _produce_single_asset(
     # Zero-token deterministic whiteboard templates for title_card & summary_card
     # -------------------------------------------------------------------------
     if enable_deterministic_card_templates and is_deterministic_card_eligible(
-        asset, scene_index=scene_index, total_scenes=total_scenes
+        asset,
+        scene_index=scene_index,
+        total_scenes=total_scenes,
+        trailing_summary_start=trailing_summary_start,
     ):
         if asset.asset_type == "svg":
             svg_file = project_assets_dir / f"{asset.asset_id}.svg"
@@ -1629,13 +1633,24 @@ async def run_stage4_production(
         scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
         scene_idx_by_id = {sc.scene_id: idx for idx, sc in enumerate(storyboard.scenes)}
         total_scene_count = len(storyboard.scenes)
+        trailing_summary_start = total_scene_count
+        for idx in range(total_scene_count - 1, -1, -1):
+            if storyboard.scenes[idx].visual_type == "summary_card":
+                trailing_summary_start = idx
+            else:
+                break
         warmup_events: dict[str, asyncio.Event] = {}
         warmup_leader_ids: set[str] = set()
         if use_warmup:
             by_type: dict[str, list[AssetSpec]] = {}
             for a in asset_manifest.assets:
                 s_idx = scene_idx_by_id.get(a.scene_ids[0]) if a.scene_ids else None
-                if use_tpl and is_deterministic_card_eligible(a, scene_index=s_idx, total_scenes=total_scene_count):
+                if use_tpl and is_deterministic_card_eligible(
+                    a,
+                    scene_index=s_idx,
+                    total_scenes=total_scene_count,
+                    trailing_summary_start=trailing_summary_start,
+                ):
                     continue
                 if not eff_asset_force and _is_asset_cached_on_disk(a, assets_dir, config.video.fps):
                     continue
@@ -1651,7 +1666,10 @@ async def run_stage4_production(
             s_idx = scene_idx_by_id.get(a.scene_ids[0]) if a.scene_ids else None
             cues = _format_scene_timing_cues(sc, audio_manifest, alignments)
             is_tpl_asset = use_tpl and is_deterministic_card_eligible(
-                a, scene_index=s_idx, total_scenes=total_scene_count
+                a,
+                scene_index=s_idx,
+                total_scenes=total_scene_count,
+                trailing_summary_start=trailing_summary_start,
             )
             evt = None if is_tpl_asset else warmup_events.get(a.asset_type)
             is_leader = a.asset_id in warmup_leader_ids
@@ -1687,6 +1705,7 @@ async def run_stage4_production(
                             svg_fallback_rounds=config.pipeline.stage4_svg_fallback_rounds,
                             scene_index=s_idx,
                             total_scenes=total_scene_count,
+                            trailing_summary_start=trailing_summary_start,
                         )
                         done_assets += 1
                         pct = 10 + int((done_assets / total_assets) * 66)

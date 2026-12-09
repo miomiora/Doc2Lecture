@@ -158,7 +158,12 @@ def test_deepseek_rmb_cost_estimator_matches_official_rates() -> None:
 async def test_llm_client_reasoning_tokens_compact_schema_and_400_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for k in ("D2L_VISUAL_LLM_BASE_URL", "D2L_VISUAL_LLM_API_KEY"):
+    for k in (
+        "D2L_VISUAL_LLM_BASE_URL",
+        "D2L_VISUAL_LLM_API_KEY",
+        "D2L_LLM_MODEL_VISUAL_CODER",
+        "D2L_LLM_REASONING_EFFORT_VISUAL_CODER",
+    ):
         monkeypatch.delenv(k, raising=False)
     # 1. DeepSeek call sends reasoning_effort + extra_body, uses compact JSON schema, and records reasoning_tokens + cost
     ds_cfg = LLMConfig(

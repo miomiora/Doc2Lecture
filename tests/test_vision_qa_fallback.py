@@ -231,3 +231,35 @@ def test_llm_preset_toggles_enable_vision_qa_globally(tmp_path: Path, monkeypatc
         assert r2.json()["settings"]["config"]["pipeline"]["enable_vision_qa"] is False
         proj_cfg2 = yaml.safe_load((proj_dir / "config.yaml").read_text(encoding="utf-8"))
         assert proj_cfg2["pipeline"]["enable_vision_qa"] is False
+
+
+def test_vision_qa_image_compression_downscales_1080p_png_and_keeps_fallback(tmp_path: Path) -> None:
+    import base64
+    import io
+    from PIL import Image
+    from doc2lecture.gateways.llm_client import _encode_vision_image_data_url
+
+    # 1. Real 1920x1080 PNG -> downscaled <=1024px JPEG data URL with dramatically smaller payload
+    png_path = tmp_path / "frame_1080p.png"
+    img = Image.new("RGB", (1920, 1080), (250, 248, 245))
+    # Paint varied geometric bands so PNG isn't trivially 1-color
+    px = img.load()
+    for y in range(0, 1080, 4):
+        for x in range(0, 1920, 4):
+            px[x, y] = ((x * 7) % 255, (y * 5) % 255, ((x + y) * 3) % 255)
+    img.save(png_path, format="PNG")
+    orig_size = png_path.stat().st_size
+
+    data_url = _encode_vision_image_data_url(png_path)
+    assert data_url.startswith("data:image/jpeg;base64,")
+    decoded = base64.b64decode(data_url.split(",", 1)[1])
+    assert len(decoded) < orig_size
+    with Image.open(io.BytesIO(decoded)) as out_im:
+        assert out_im.size == (1024, 576)
+
+    # 2. Non-decodable fake PNG (unit test fixture) gracefully falls back to raw PNG bytes
+    fake_png = tmp_path / "fake.png"
+    fake_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    fb_url = _encode_vision_image_data_url(fake_png)
+    assert fb_url.startswith("data:image/png;base64,")
+

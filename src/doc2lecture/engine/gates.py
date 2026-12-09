@@ -451,6 +451,62 @@ def _extract_user_script_body(code: str, lang: str) -> str:
     return "\n".join(parts)
 
 
+_CUSTOM_LATE_KEY_RE = re.compile(
+    r"(?:\b(?:t|start|startSec|endSec|hl|hs|s|at|begin|trigger|enter|time)\s*:\s*|\bprog\s*\(\s*t\s*,\s*)(\d+(?:\.\d+)?)"
+)
+_HTML_DATA_TIME_ATTR_RE = re.compile(r"""\bdata-(?:s|t|start|at|time)\s*=\s*["'](\d+(?:\.\d+)?)["']""", re.IGNORECASE)
+_JS_NUM_ARRAY_RE = re.compile(r"[:=]\s*(\[[\s\[\]0-9.,]+\])")
+_JS_SCALAR_TIME_VAR_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*=\s*(\d+\.\d+)\b")
+_NON_TRIGGER_VAR_NAMES = frozenset({"d", "dur", "duration", "fps", "width", "height", "w", "h", "pi"})
+
+
+def _has_late_custom_schedule(
+    code: str,
+    body: str,
+    *,
+    lang: str,
+    min_expected: float,
+    duration_s: float,
+) -> bool:
+    """Detect valid late-timeline schedules stored in D2L.camera keyframes, JS arrays/vars, or data-* attrs."""
+    upper = duration_s + 2.0
+    body_no_d = _HTML_D_DECL_RE.sub("", body)
+
+    # 1. Object-literal timing keys (e.g. D2L.camera `{t: 22.70}`, `{start: 16.81}`) or `prog(t, 14.57, ...)`
+    for m in _CUSTOM_LATE_KEY_RE.findall(body_no_d):
+        val = float(m)
+        if min_expected <= val <= upper:
+            return True
+
+    # 2. HTML data-s / data-t / data-start timing attributes
+    if lang == "html":
+        for m in _HTML_DATA_TIME_ATTR_RE.findall(code or ""):
+            val = float(m)
+            if min_expected <= val <= upper:
+                return True
+
+    # 3. Numeric timestamp arrays/tuples (e.g. `var HI=[2.57,4.89,12.09]`, `var wins=[[0,4.81],[17.13,22.57]]`)
+    for arr_raw in _JS_NUM_ARRAY_RE.findall(body_no_d):
+        nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", arr_raw)]
+        if len(nums) >= 2 and all(0.0 <= n <= upper for n in nums):
+            has_increasing = any(nums[i] < nums[i + 1] for i in range(len(nums) - 1))
+            if has_increasing and max(nums) >= min_expected:
+                return True
+
+    # 4. Named float timestamp constants referenced inside renderAt (e.g. `var S1=5.05, S2=10.57, S3=16.65;`)
+    render_split = re.split(r"\brenderAt\s*=", body_no_d, maxsplit=1)
+    if len(render_split) == 2:
+        preamble, render_body = render_split
+        for var_name, raw_val in _JS_SCALAR_TIME_VAR_RE.findall(preamble):
+            if var_name.lower() in _NON_TRIGGER_VAR_NAMES:
+                continue
+            val = float(raw_val)
+            if min_expected <= val <= upper and re.search(rf"\b{re.escape(var_name)}\b", render_body):
+                return True
+
+    return False
+
+
 def validate_animation_timing_sync(
     code: str,
     *,
@@ -524,16 +580,7 @@ def validate_animation_timing_sync(
         max_trig = max(triggers)
         min_expected = max(3.5, duration_s * 0.25)
         if max_trig < min_expected:
-            # Check whether code defines a custom data-driven schedule (e.g. `{start: 16.81}` / `prog(t, 14.57, ...)`)
-            custom_late = [
-                float(m)
-                for m in re.findall(
-                    r"(?:\b(?:start|startSec|hl|hs|s|at|begin|trigger)\s*:\s*|\bprog\s*\(\s*t\s*,\s*)(\d+(?:\.\d+)?)",
-                    body,
-                )
-                if min_expected <= float(m) <= duration_s + 2.0
-            ]
-            if not custom_late:
+            if not _has_late_custom_schedule(code, body, lang=lang, min_expected=min_expected, duration_s=duration_s):
                 errors.append(
                     f"Animation triggers finish too early (max trigger t={max_trig:.2f}s for a {duration_s:.1f}s scene with speech cues up to {max(cue_ts):.1f}s). "
                     "Distribute card reveals and focus highlights across the full speech timing_cues timeline."

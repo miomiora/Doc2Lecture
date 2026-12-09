@@ -25,20 +25,28 @@ def is_deterministic_card_eligible(
     *,
     scene_index: int | None = None,
     total_scenes: int | None = None,
+    trailing_summary_start: int | None = None,
 ) -> bool:
     """Return True when an asset can be rendered deterministically without spending LLM tokens.
 
     When scene position is known in a multi-scene lesson, restricts `title_card` to the opening
-    scene and `summary_card` to the closing scene so mid-lesson scenes or rich narrative diagrams
-    are never flattened into generic bullet cards.
+    scene and `summary_card` to the closing summary block (including multi-part closing summaries
+    such as 1/2 + 2/2) so mid-lesson scenes or rich narrative diagrams are never flattened into
+    generic bullet cards.
     """
     if asset.visual_type not in ("title_card", "summary_card"):
         return False
     if scene_index is not None and total_scenes is not None and total_scenes >= 3:
         if asset.visual_type == "title_card" and scene_index > 0:
             return False
-        if asset.visual_type == "summary_card" and scene_index < total_scenes - 1:
-            return False
+        if asset.visual_type == "summary_card":
+            summary_floor = (
+                trailing_summary_start
+                if trailing_summary_start is not None
+                else total_scenes - 1
+            )
+            if scene_index < summary_floor:
+                return False
     return True
 
 

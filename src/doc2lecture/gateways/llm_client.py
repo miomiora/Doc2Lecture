@@ -7,6 +7,7 @@ import base64
 from collections.abc import Callable
 from datetime import timedelta
 import hashlib
+import io
 import json
 import logging
 import random
@@ -525,6 +526,54 @@ class LLMGatewayProtocol(Protocol):
         image_paths: list[Path],
         response_model: type[TModel],
     ) -> TModel: ...
+
+
+def _encode_vision_image_data_url(
+    img_path: Path,
+    *,
+    max_width: int = 1024,
+    jpeg_quality: int = 82,
+) -> str:
+    """Downscale and JPEG-compress a Vision QA image into a base64 data URL.
+
+    Cuts 1080p PNG vision token cost & payload size substantially while keeping text and layout
+    edges sharp for collision/balance auditing; falls back to raw bytes if Pillow is unavailable
+    or the file is not a decodable raster image.
+    """
+    raw_bytes = img_path.read_bytes()
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = img.convert("RGB")
+
+            w, h = rgb.size
+            resized = False
+            if max_width > 0 and w > max_width:
+                new_h = max(1, round(h * (max_width / float(w))))
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                rgb = rgb.resize((max_width, new_h), resampling)
+                resized = True
+
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            encoded = buf.getvalue()
+            if encoded and (resized or len(encoded) < len(raw_bytes)):
+                b64 = base64.b64encode(encoded).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        pass
+
+    suffix = img_path.suffix.lower()
+    mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else ("image/webp" if suffix == ".webp" else "image/png")
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 class OpenAICompatClient:
@@ -1168,9 +1217,9 @@ class OpenAICompatClient:
         content_parts: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
         for img_path in image_paths[:8]:
             if img_path.exists():
-                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                data_url = _encode_vision_image_data_url(img_path)
                 content_parts.append(
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+                    {"type": "image_url", "image_url": {"url": data_url}}
                 )
 
         for _reload_round in range(12):

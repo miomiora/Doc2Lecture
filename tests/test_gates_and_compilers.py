@@ -756,6 +756,58 @@ def test_d2l_v2_runtime_and_remotion_kit_gates_and_staging(tmp_path: Path) -> No
         assert "Microsoft YaHei" not in txt and "PingFang SC" not in txt
 
 
+def test_validate_animation_timing_sync_recognizes_arrays_vars_camera_and_data_attrs() -> None:
+    from doc2lecture.compilers.visual_templates import is_deterministic_card_eligible
+    from doc2lecture.engine.gates import validate_animation_timing_sync
+    from doc2lecture.schemas.stage3 import AssetSpec
+
+    cues = (
+        "- 语音 [0.00s ~ 5.00s]（建议视觉提前触发 t=0.00s）：「第一段」\n"
+        "- 语音 [18.00s ~ 26.00s]（建议视觉提前触发 t=17.85s）：「后半段」\n"
+    )
+    # 1. JS array & nested interval schedule (like HI=[...], wins=[[...]])
+    array_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div><script>(function(){"
+        "var D=26.4;var HI=[2.57,4.89,8.17,12.09];var wins=[[0.0,4.81],[17.13,22.57]];"
+        "window.renderAt=function(t){D2L.revealSpring(a,t,0.2);D2L.focus(a,t>=wins[1][0]);};"
+        "})();</script></body></html>"
+    )
+    assert validate_animation_timing_sync(array_html, lang="html", duration_s=26.4, timing_cues=cues) == []
+
+    # 2. Named scalar timestamp vars referenced inside renderAt
+    var_html = (
+        "<!DOCTYPE html><html><body><div id='a'></div><script>(function(){"
+        "var D=22.0;var S1=5.05,S2=10.57,S3=16.65;"
+        "window.renderAt=function(t){D2L.revealSpring(a,t,0.1);D2L.spotlight(a,t,S2,S3);};"
+        "})();</script></body></html>"
+    )
+    assert validate_animation_timing_sync(var_html, lang="html", duration_s=22.0, timing_cues=cues) == []
+
+    # 3. D2L.camera keyframe timestamps & data-s attributes
+    cam_html = (
+        "<!DOCTYPE html><html><body><div id='a' data-s='19.5'></div><script>(function(){"
+        "var D=26.0;window.renderAt=function(t){D2L.reveal(a,t,0.2);"
+        "D2L.camera(cam,t,[{t:0,target:'#a'},{t:18.5,target:'#a',scale:1.02}],{duration:D});};"
+        "})();</script></body></html>"
+    )
+    assert validate_animation_timing_sync(cam_html, lang="html", duration_s=26.0, timing_cues=cues) == []
+
+    # 4. Multi-part closing summary cards (1/2 + 2/2) both hit zero-token template while mid-lesson summary does not
+    summary = AssetSpec(
+        asset_id="ASSET-032",
+        scene_ids=["SCENE-032"],
+        asset_type="html_anim",
+        visual_type="summary_card",
+        title="本课知识地图（1/2）",
+        description="知识地图",
+        duration_ms=26000,
+    )
+    assert is_deterministic_card_eligible(summary, scene_index=31, total_scenes=33, trailing_summary_start=31) is True
+    assert is_deterministic_card_eligible(summary, scene_index=32, total_scenes=33, trailing_summary_start=31) is True
+    assert is_deterministic_card_eligible(summary, scene_index=15, total_scenes=33, trailing_summary_start=31) is False
+
+
+
 
 
 
