@@ -88,7 +88,7 @@ from doc2lecture.gateways.llm_client import (
     OpenAICompatClient,
     QuotaWaitExhaustedError,
 )
-from doc2lecture.gateways.media_gateway import LocalMediaRuntime
+from doc2lecture.gateways.media_gateway import LocalMediaRuntime, MediaEnvironmentError
 from doc2lecture.prompts import (
     CURRICULUM_AUDITOR_SYSTEM,
     CURRICULUM_SURGICAL_REVISER_SYSTEM,
@@ -750,7 +750,12 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         )
 
         targets = list(req.components) or detect_missing_runtime_components()
-        label_map = {"ffmpeg": "FFmpeg", "playwright": "Playwright 浏览器", "fonts": "开源字体"}
+        label_map = {
+            "ffmpeg": "FFmpeg",
+            "playwright": "Playwright 浏览器",
+            "fonts": "开源字体",
+            "remotion": "Remotion 动效引擎",
+        }
         title_targets = " / ".join(label_map.get(t, t) for t in targets) if targets else "运行环境核验"
 
         async def _worker(job: JobRecord) -> dict[str, Any]:
@@ -2099,6 +2104,32 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     bq.clean_shutdown = False
                     bq.halt_reason = str(auth_exc)
                     bq.save(pdir)
+                    raise
+                except MediaEnvironmentError as env_exc:
+                    missing_desc = ", ".join(env_exc.missing_components) or "runtime"
+                    reason = (
+                        f"课时 {lid} 运行环境体检未通过（缺失组件：{missing_desc}），"
+                        f"已自动早停暂停批量队列以防后续课时消耗 LLM Token。\n{env_exc}"
+                    )
+                    bq.status = "HALTED"
+                    bq.auto_resume = False
+                    bq.clean_shutdown = False
+                    bq.halt_reason = reason
+                    bq.current_lesson_id = lid
+                    bq.save(pdir)
+                    record_incident(
+                        "media_env_missing",
+                        reason,
+                        severity="critical",
+                        project_id=project_id,
+                        lesson_id=lid,
+                        details={
+                            "stage": env_exc.stage,
+                            "missing_components": env_exc.missing_components,
+                            "error": str(env_exc)[:600],
+                        },
+                    )
+                    job.log(f"⛔ {reason}", stage="project_auto", progress=base_p)
                     raise
                 except QuotaWaitExhaustedError as q_exc:
                     bq.status = "PAUSED"

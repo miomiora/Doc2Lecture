@@ -27,7 +27,7 @@ from doc2lecture.engine.state import (
     mark_step_running,
 )
 from doc2lecture.gateways.llm_client import LLMGatewayProtocol
-from doc2lecture.gateways.media_gateway import MediaServiceGateway
+from doc2lecture.gateways.media_gateway import MediaEnvironmentError, MediaServiceGateway
 from doc2lecture.prompts import FAST_STORYBOARD_SYSTEM, PRO_STORYBOARD_SYSTEM
 from doc2lecture.schemas.stage2 import LessonScript, RelatedKnowledgePack
 from doc2lecture.schemas.stage3 import (
@@ -659,6 +659,16 @@ async def run_stage3_audio_and_storyboard(
                 alignments[p.paragraph_id] = ParagraphAlignment.model_validate_json(ap.read_text(encoding="utf-8"))
         _emit(f"[C1] 命中配音与对齐缓存（共 {len(audio_manifest.paragraphs)} 段，总长 {audio_manifest.total_duration_ms / 1000:.1f}s）", 55)
     else:
+        preflight_s3 = getattr(media, "ensure_stage3_environment", None)
+        if preflight_s3 is not None:
+            _emit("[体检] 正在校验 Stage 3A 配音与音频处理环境（FFmpeg / TTS / ASR）...", 8)
+            try:
+                await preflight_s3()
+            except MediaEnvironmentError as env_exc:
+                _emit(f"⛔ {env_exc}", 8)
+                raise
+            _emit("[体检] Stage 3A 配音与音频环境就绪", 12)
+
         tts_desc = (
             f"本地 GPU Qwen3-TTS（音色 {eff_voice}）"
             if config.tts.is_local()

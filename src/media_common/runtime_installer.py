@@ -25,8 +25,11 @@ from media_common.env import (
     find_ffmpeg,
     find_ffprobe,
     find_fonts_dir,
+    find_node,
+    find_npm,
     find_playwright_chromium,
     get_managed_bin_dir,
+    get_repo_root,
     get_services_data_root,
 )
 from media_common.ffmpeg_utils import (
@@ -98,6 +101,8 @@ WINDOWS_FFMPEG_ZIP_URLS: tuple[str, ...] = (
 )
 
 _VALID_FONT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+WORKBUDDY_REQUIRED_PACKAGES: tuple[str, ...] = ("@babel/parser", "@babel/traverse", "npm")
+SUPPORTED_RUNTIME_COMPONENTS: tuple[str, ...] = ("ffmpeg", "playwright", "fonts", "remotion")
 
 
 def _emit(cb: ProgressCallback | None, msg: str, progress: int) -> None:
@@ -114,8 +119,58 @@ def is_playwright_package_installed() -> bool:
         return False
 
 
-def detect_missing_runtime_components() -> list[str]:
-    """Return missing base runtime components among ['ffmpeg', 'playwright', 'fonts']."""
+def get_workbuddy_scripts_dir(repo_root: Path | None = None) -> Path:
+    root = repo_root if repo_root is not None else get_repo_root()
+    return root / "src" / "motion_render" / "workbuddy" / "scripts"
+
+
+def _missing_workbuddy_packages(scripts_dir: Path) -> list[str]:
+    dev_entry = scripts_dir / "bin" / "wb.mjs"
+    node_modules_dir = scripts_dir / "node_modules" if dev_entry.exists() else (scripts_dir / ".runtime" / "node_modules")
+    missing: list[str] = []
+    for pkg in WORKBUDDY_REQUIRED_PACKAGES:
+        pkg_json = node_modules_dir.joinpath(*pkg.split("/"), "package.json")
+        if not pkg_json.is_file():
+            missing.append(pkg)
+    return missing
+
+
+def inspect_workbuddy_remotion_deps(repo_root: Path | None = None) -> dict[str, object]:
+    """Inspect Node.js, vendored workbuddy CLI, and required npm dependencies."""
+    scripts_dir = get_workbuddy_scripts_dir(repo_root)
+    wb_script = scripts_dir / "wb.mjs"
+    node_bin = find_node()
+    npm_bin = find_npm()
+    wb_exists = wb_script.is_file()
+    missing_pkgs = _missing_workbuddy_packages(scripts_dir) if wb_exists else []
+
+    ok = bool(node_bin and wb_exists and not missing_pkgs)
+    if not node_bin:
+        detail = "未检测到 Node.js（Pro 模式 Remotion 动效需要 Node.js 20+）"
+    elif not wb_exists:
+        detail = f"workbuddy CLI 缺失：{wb_script}"
+    elif missing_pkgs:
+        detail = (
+            f"缺少 Remotion 引擎 Node 依赖（{', '.join(missing_pkgs)}）；"
+            f"请在 Web UI 点击「一键安装缺失组件」，或在 `{scripts_dir}` 执行 `npm install --omit=dev`"
+        )
+    else:
+        detail = f"node={node_bin} | wb.mjs=ok | deps=ok ({', '.join(WORKBUDDY_REQUIRED_PACKAGES)})"
+
+    return {
+        "ok": ok,
+        "detail": detail,
+        "node_bin": node_bin,
+        "npm_bin": npm_bin,
+        "scripts_dir": str(scripts_dir),
+        "wb_script_exists": wb_exists,
+        "missing_packages": missing_pkgs,
+        "installable": bool(node_bin and npm_bin and wb_exists and missing_pkgs),
+    }
+
+
+def detect_missing_runtime_components(repo_root: Path | None = None) -> list[str]:
+    """Return missing base runtime components among ['ffmpeg', 'playwright', 'fonts', 'remotion']."""
     missing: list[str] = []
 
     ffmpeg_ok = bool(get_binary_version(find_ffmpeg())) and bool(get_binary_version(find_ffprobe()))
@@ -135,6 +190,10 @@ def detect_missing_runtime_components() -> list[str]:
         fonts_ok = has_sans and has_inter and has_mono
     if not fonts_ok:
         missing.append("fonts")
+
+    wb_info = inspect_workbuddy_remotion_deps(repo_root=repo_root)
+    if wb_info["installable"]:
+        missing.append("remotion")
 
     return missing
 
@@ -428,18 +487,100 @@ def install_open_source_fonts(
     }
 
 
+def install_remotion_deps(
+    *,
+    scripts_dir: Path | None = None,
+    on_progress: ProgressCallback | None = None,
+    base_pct: int = 80,
+    span_pct: int = 18,
+) -> dict[str, object]:
+    """Install required Node.js dependencies for vendored Remotion workbuddy CLI."""
+    target_dir = (scripts_dir or get_workbuddy_scripts_dir()).resolve()
+    pkg_json = target_dir / "package.json"
+    if not pkg_json.is_file():
+        raise RuntimeError(f"未找到 Remotion 引擎依赖清单：{pkg_json}")
+
+    node_bin = find_node()
+    npm_bin = find_npm()
+    if not node_bin or not npm_bin:
+        raise RuntimeError("未检测到 Node.js / npm，请先安装 Node.js 20+ 后再安装 Remotion 动效引擎依赖。")
+
+    missing_before = _missing_workbuddy_packages(target_dir)
+    if not missing_before:
+        _emit(on_progress, f"✓ Remotion 动效引擎 Node 依赖已就绪：{target_dir}", base_pct + span_pct)
+        return {
+            "scripts_dir": str(target_dir),
+            "installed_packages": [],
+            "reused": True,
+            "node": node_bin,
+            "npm": npm_bin,
+        }
+
+    _emit(
+        on_progress,
+        f"正在安装 Remotion 动效引擎 Node 依赖（{', '.join(missing_before)}，约 21MB）...",
+        base_pct + 2,
+    )
+    cmd = [npm_bin, "install", "--omit=dev", "--no-audit", "--no-fund"]
+    custom_registry = os.environ.get("DRAWAI_RUNTIME_REGISTRY", "").strip()
+    if custom_registry:
+        cmd.append(f"--registry={custom_registry}")
+
+    env = dict(os.environ)
+    node_dir = str(Path(node_bin).resolve().parent)
+    env["PATH"] = f"{node_dir}{os.pathsep}{env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(target_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300.0,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-500:]
+        raise RuntimeError(
+            f"Remotion 引擎依赖安装失败（npm exit={proc.returncode}）：{detail}\n"
+            f"可手动进入 `{target_dir}` 运行 `npm install --omit=dev`。"
+        )
+
+    missing_after = _missing_workbuddy_packages(target_dir)
+    if missing_after:
+        raise RuntimeError(
+            f"npm install 执行完成，但仍缺少必要包：{', '.join(missing_after)}（目录：{target_dir}）。"
+        )
+
+    _emit(
+        on_progress,
+        f"✓ Remotion 动效引擎 Node 依赖安装就绪（{', '.join(WORKBUDDY_REQUIRED_PACKAGES)}）",
+        base_pct + span_pct,
+    )
+    return {
+        "scripts_dir": str(target_dir),
+        "installed_packages": list(missing_before),
+        "reused": False,
+        "node": node_bin,
+        "npm": npm_bin,
+    }
+
+
 async def install_runtime_components(
     targets: list[str] | None = None,
     *,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, object]:
-    """Install requested (or all missing) Windows runtime components asynchronously."""
-    requested = [t for t in (targets or detect_missing_runtime_components()) if t in ("ffmpeg", "playwright", "fonts")]
+    """Install requested (or all missing) runtime components asynchronously."""
+    requested = [
+        t for t in (targets or detect_missing_runtime_components()) if t in SUPPORTED_RUNTIME_COMPONENTS
+    ]
     if not requested:
-        _emit(on_progress, "✓ 所有基础运行组件（FFmpeg / 浏览器 / 开源字体）均已就绪！", 100)
+        _emit(on_progress, "✓ 所有基础运行组件（FFmpeg / 浏览器 / 开源字体 / Remotion）均已就绪！", 100)
         return {
             "installed": [],
-            "skipped": ["ffmpeg", "playwright", "fonts"],
+            "skipped": list(SUPPORTED_RUNTIME_COMPONENTS),
             "details": {},
             "missing_runtime_components": [],
             "message": "所有基础运行组件均已就绪，无需重复安装。",
@@ -476,6 +617,14 @@ async def install_runtime_components(
                 span_pct=span_pct,
             )
             installed.append("fonts")
+        elif comp == "remotion":
+            details["remotion"] = await asyncio.to_thread(
+                install_remotion_deps,
+                on_progress=on_progress,
+                base_pct=base_pct,
+                span_pct=span_pct,
+            )
+            installed.append("remotion")
 
     remaining = detect_missing_runtime_components()
     _emit(on_progress, "✓ 基础运行组件安装流程完成！", 100)

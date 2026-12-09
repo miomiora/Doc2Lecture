@@ -48,7 +48,11 @@ from doc2lecture.gateways.llm_client import (
     VisionUnsupportedError,
     extract_code_payload,
 )
-from doc2lecture.gateways.media_gateway import MediaServiceGateway
+from doc2lecture.gateways.media_gateway import (
+    MediaEnvironmentError,
+    MediaServiceGateway,
+    is_remotion_environment_error,
+)
 from doc2lecture.prompts import (
     HTML_ANIM_CODER_SYSTEM,
     REMOTION_TSX_CODER_SYSTEM,
@@ -613,9 +617,18 @@ async def _produce_single_asset(
     scene_index: int | None = None,
     total_scenes: int | None = None,
     trailing_summary_start: int | None = None,
+    skip_env_preflight: bool = False,
 ) -> ProducedAsset:
     """Isolated single-asset context: deterministic card template or LLM code -> static safety gate -> render -> self-repair."""
     project_assets_dir.mkdir(parents=True, exist_ok=True)
+    if not skip_env_preflight and (force or not _is_asset_cached_on_disk(asset, project_assets_dir, fps)):
+        preflight_s4 = getattr(media, "ensure_stage4_environment", None)
+        if preflight_s4 is not None:
+            await preflight_s4(
+                require_remotion=(asset.asset_type == "remotion_motion"),
+                require_browser=True,
+                require_compose=False,
+            )
     shared_prefix = (
         lesson_visual_prefix
         if lesson_visual_prefix is not None
@@ -1147,6 +1160,8 @@ async def _produce_single_asset(
                     render_status="SUCCESS",
                     repair_attempts=attempt,
                 )
+            except MediaEnvironmentError:
+                raise
             except Exception as exc:
                 code_error_feedback = f"视觉渲染引擎 (Playwright/SVG) 渲染失败：{exc}"
                 last_error = code_error_feedback
@@ -1347,6 +1362,8 @@ async def _produce_single_asset(
                     render_status="SUCCESS",
                     repair_attempts=attempt,
                 )
+            except MediaEnvironmentError:
+                raise
             except Exception as exc:
                 code_error_feedback = f"视觉渲染引擎 (Playwright/HTML 逐帧) 渲染失败：{exc}"
                 last_error = code_error_feedback
@@ -1515,7 +1532,20 @@ async def _produce_single_asset(
                     render_status="SUCCESS",
                     repair_attempts=attempt,
                 )
+            except MediaEnvironmentError as env_exc:
+                _say(f"⛔ [D1] {asset.asset_id} (remotion) 检测到运行环境异常，立即早停：{str(env_exc)[:160]}")
+                raise
             except Exception as exc:
+                if is_remotion_environment_error(exc):
+                    _say(
+                        f"⛔ [D1] {asset.asset_id} (remotion) 检测到运行环境依赖缺失/异常，"
+                        f"已停止无效自动修复：{str(exc)[:160]}"
+                    )
+                    raise MediaEnvironmentError(
+                        f"Remotion 动效引擎运行环境异常（已早停，不再消耗视觉模型 Token 修复）：{exc}",
+                        missing_components=["remotion-workbuddy"],
+                        stage="stage4",
+                    ) from exc
                 code_error_feedback = f"Remotion 动效引擎渲染或质检失败：{exc}"
                 last_error = code_error_feedback
                 _say(f"⚠ [D1] {asset.asset_id} (remotion) 第 {attempt + 1} 次渲染/质检失败，自动修复：{str(exc)[:140]}")
@@ -1635,11 +1665,50 @@ async def run_stage4_production(
         except Exception:
             pass
 
+    scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
+    scene_idx_by_id = {sc.scene_id: idx for idx, sc in enumerate(storyboard.scenes)}
+    total_scene_count = len(storyboard.scenes)
+    trailing_summary_start = total_scene_count
+    for idx in range(total_scene_count - 1, -1, -1):
+        if storyboard.scenes[idx].visual_type == "summary_card":
+            trailing_summary_start = idx
+        else:
+            break
+    use_tpl = bool(config.pipeline.enable_deterministic_card_templates)
+    needs_remotion = any(
+        a.asset_type == "remotion_motion"
+        and not (
+            use_tpl
+            and is_deterministic_card_eligible(
+                a,
+                scene_index=(scene_idx_by_id.get(a.scene_ids[0]) if a.scene_ids else None),
+                total_scenes=total_scene_count,
+                trailing_summary_start=trailing_summary_start,
+            )
+        )
+        and (eff_asset_force or not _is_asset_cached_on_disk(a, assets_dir, config.video.fps))
+        for a in asset_manifest.assets
+    )
+
+    preflight_s4 = getattr(media, "ensure_stage4_environment", None)
+    if preflight_s4 is not None:
+        check_desc = "FFmpeg / 浏览器 / 开源字体 / Remotion" if needs_remotion else "FFmpeg / 浏览器 / 开源字体"
+        _emit(f"[体检] 正在校验 Stage 4 本地渲染与合片环境（{check_desc}）...", 4)
+        try:
+            await preflight_s4(
+                require_remotion=needs_remotion,
+                require_browser=True,
+                require_compose=True,
+            )
+        except MediaEnvironmentError as env_exc:
+            _emit(f"⛔ {env_exc}", 4)
+            raise
+        _emit(f"[体检] Stage 4 运行环境就绪（{check_desc}）", 5)
+
     d1_rec = mark_step_running(l_status.steps, "D1_render_assets", d1_inputs, d1_hash)
     l_status.current_stage = "stage4_assets"
     l_status.save(lesson_dir)
 
-    scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
     sem = asyncio.Semaphore(max(1, config.pipeline.asset_concurrency))
     llm_conc = max(1, min(config.pipeline.asset_concurrency, config.pipeline.stage4_llm_concurrency))
     llm_sem = asyncio.Semaphore(llm_conc)
@@ -1657,20 +1726,10 @@ async def run_stage4_production(
         lesson_id=lesson_id,
     ) as d1_audit:
         lesson_visual_prefix = _build_lesson_visual_prefix(style_guide, kp_lookup)
-        use_tpl = bool(config.pipeline.enable_deterministic_card_templates)
         use_warmup = bool(config.pipeline.stage4_cache_warmup)
 
         # Group uncached LLM-authored assets by asset_type so each type warms the provider's KV prefix cache
         # with 1st real LLM call before fanning out parallel workers (even on partial lesson resumes).
-        scene_by_id = {sc.scene_id: sc for sc in storyboard.scenes}
-        scene_idx_by_id = {sc.scene_id: idx for idx, sc in enumerate(storyboard.scenes)}
-        total_scene_count = len(storyboard.scenes)
-        trailing_summary_start = total_scene_count
-        for idx in range(total_scene_count - 1, -1, -1):
-            if storyboard.scenes[idx].visual_type == "summary_card":
-                trailing_summary_start = idx
-            else:
-                break
         warmup_events: dict[str, asyncio.Event] = {}
         warmup_leader_ids: set[str] = set()
         if use_warmup:
@@ -1738,6 +1797,7 @@ async def run_stage4_production(
                             scene_index=s_idx,
                             total_scenes=total_scene_count,
                             trailing_summary_start=trailing_summary_start,
+                            skip_env_preflight=True,
                         )
                         done_assets += 1
                         pct = 10 + int((done_assets / total_assets) * 66)
@@ -1750,9 +1810,18 @@ async def run_stage4_production(
                 if evt is not None and is_leader and not evt.is_set():
                     evt.set()
 
-        produced_list: list[ProducedAsset] = list(
-            await asyncio.gather(*[_bounded_produce(a) for a in asset_manifest.assets])
-        )
+        tasks = [asyncio.create_task(_bounded_produce(a)) for a in asset_manifest.assets]
+        try:
+            produced_list: list[ProducedAsset] = list(await asyncio.gather(*tasks))
+        except BaseException as exc:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(exc, (MediaEnvironmentError, FatalLLMAuthError)):
+                mark_step_finished(d1_rec, TaskStatus.FAILED, error_message=str(exc))
+                l_status.save(lesson_dir)
+            raise
         d1_fp = d1_audit.to_fingerprint(note=f"assets={len(produced_list)} | llm_concurrency={llm_conc}")
         if not d1_fp.engines:
             d1_fp = local_engine_fingerprint("local:playwright+remotion", note=f"assets={len(produced_list)} (cached)")

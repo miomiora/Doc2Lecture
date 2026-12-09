@@ -101,11 +101,13 @@ uv sync --extra dev
 # 2. 准备环境变量（也可跳过，稍后直接在 Web UI「画面与声音偏好」中填写并自动写入 .env）
 Copy-Item .env.example .env
 
-# 3. 下载本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重到 models/
+# 3. 下载本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重到 models/（若全部使用线上 TTS/ASR 可跳过）
 uv run python scripts/download_models.py
 
-# 4. 体检本地依赖与 LLM 连通性
-uv run d2l check-env
+# 4. 体检并一键补齐缺失的基础运行组件（FFmpeg / 浏览器 / 开源字体 / Pro 模式 Remotion Node 依赖）
+uv run d2l check-env --install-runtime
+# 也可手动安装 Pro 模式 Remotion 引擎依赖：
+# cd src/motion_render/workbuddy/scripts && npm install --omit=dev
 ```
 
 ---

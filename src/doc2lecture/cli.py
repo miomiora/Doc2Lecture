@@ -81,8 +81,24 @@ def check_env(
         bool,
         typer.Option("--download-models", help="若检测到缺失 Qwen3 语音/对齐权重，自动从 ModelScope 下载"),
     ] = False,
+    install_runtime: Annotated[
+        bool,
+        typer.Option(
+            "--install-runtime",
+            help="若检测到缺失基础运行组件（FFmpeg / 浏览器 / 开源字体 / Remotion 依赖），自动补齐安装",
+        ),
+    ] = False,
 ) -> None:
     """检查 OpenAI 兼容接口与本地音视频运行环境（FFmpeg / Chrome / 开源字体 / Qwen3 模型 / Remotion）。"""
+    if install_runtime:
+        from media_common.runtime_installer import install_runtime_components
+
+        console.print("[cyan]正在检查并自动补齐缺失的基础运行组件（FFmpeg / 浏览器 / 开源字体 / Remotion 依赖）...[/cyan]")
+        asyncio.run(
+            install_runtime_components(
+                on_progress=lambda msg, pct: console.print(f"[dim][{pct:3d}%][/dim] {msg}")
+            )
+        )
     if download_models:
         from media_common.env import get_models_root
         from modelscope import snapshot_download

@@ -133,6 +133,49 @@ def find_playwright_chromium() -> str | None:
     return None
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def find_node() -> str | None:
+    """Locate a Node.js executable on PATH or common Windows install locations."""
+    found = shutil.which("node")
+    if found:
+        return found
+    candidates = [
+        Path.home() / "AppData" / "Local" / "Author Software" / "nvm" / ".nodejs" / "node.exe",
+        Path(r"C:\Program Files\nodejs\node.exe"),
+        Path(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ]
+    for cand in candidates:
+        if _safe_is_file(cand):
+            return str(cand)
+    return None
+
+
+def find_npm() -> str | None:
+    """Locate an npm executable matching PATH or alongside `find_node()`."""
+    names = ("npm.cmd", "npm") if os.name == "nt" else ("npm",)
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    node_bin = find_node()
+    if node_bin:
+        try:
+            node_dir = Path(node_bin).resolve().parent
+        except OSError:
+            node_dir = Path(node_bin).parent
+        for name in names:
+            cand = node_dir / name
+            if _safe_is_file(cand):
+                return str(cand)
+    return None
+
+
 def safe_resolve_under(root: Path, rel_or_abs: str | Path) -> Path:
     """Resolve a path and enforce that it stays strictly inside `root`."""
     root_resolved = root.resolve()

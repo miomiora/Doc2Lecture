@@ -280,6 +280,7 @@ export function ProjectsView({
     ffmpeg: 'FFmpeg',
     playwright: 'Playwright 浏览器',
     fonts: '开源字体',
+    remotion: 'Remotion 动效引擎',
   };
 
   async function handleInstallMissingRuntime() {

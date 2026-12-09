@@ -592,6 +592,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
     ffmpeg: 'FFmpeg',
     playwright: 'Playwright 浏览器',
     fonts: '开源字体',
+    remotion: 'Remotion 动效引擎',
   };
 
   async function handleInstallMissingRuntime() {
@@ -1099,10 +1100,10 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
               {env?.missing_runtime_components && env.missing_runtime_components.length > 0 && (
                 <Card style={{ borderColor: '#3B82F6', background: '#EFF6FF' }}>
                   <CardHeader
-                    title="检测到基础运行组件缺失（FFmpeg / 浏览器 / 开源字体）"
+                    title="检测到基础运行组件缺失（FFmpeg / 浏览器 / 开源字体 / Remotion）"
                     subtitle={`缺失项：${env.missing_runtime_components
                       .map((c) => runtimeLabelMap[c] || c)
-                      .join('、')}（即使使用线上 TTS/ASR 也需要本地 FFmpeg 合片、浏览器渲染与开源字体）`}
+                      .join('、')}（Pro 模式 Remotion 动效与本地合片前将自动校验，缺失会早停以防浪费 Token）`}
                     right={
                       <Button
                         size="sm"
@@ -1116,7 +1117,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                   />
                   <div className="card-sub">
                     将自动安装便携版 FFmpeg 到 <span className="mono">services_data/bin/</span>、补齐 Playwright Chromium 与开源字体到{' '}
-                    <span className="mono">services_data/fonts/</span>，无需管理员权限或修改系统 PATH。
+                    <span className="mono">services_data/fonts/</span>，并按需为 <span className="mono">workbuddy/scripts</span> 安装 Remotion Node 依赖，无需管理员权限或修改系统 PATH。
                   </div>
                 </Card>
               )}

@@ -47,23 +47,76 @@ from media_common.env import (
     find_ffmpeg,
     find_ffprobe,
     find_fonts_dir,
+    find_node,
     find_playwright_chromium,
 )
 from media_common.ffmpeg_utils import get_binary_version
-from media_common.runtime_installer import is_playwright_package_installed
+from media_common.runtime_installer import (
+    inspect_workbuddy_remotion_deps,
+    is_playwright_package_installed,
+)
 from media_qa.app import extract_frames_sync, validate_media_sync
 from video_production.app import TimelineDoc, compose_video_sync
 from visual_render.app import render_html_to_frames, render_svg_to_png, shutdown_browser_pool
 
 
+class MediaEnvironmentError(RuntimeError):
+    """Raised when required local/configured media runtime dependencies are missing or broken.
+
+    Treated as a system-level environment fault so Stage 3 / Stage 4 fail fast before
+    consuming LLM tokens, Stage 4 never asks visual LLMs to 'repair' missing dependencies,
+    and batch queues HALT cleanly.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_components: list[str] | None = None,
+        stage: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.missing_components: list[str] = list(missing_components or [])
+        self.stage: str = stage
+
+
+_REMOTION_ENV_ERROR_MARKERS: tuple[str, ...] = (
+    "cannot find package '@babel/",
+    "cannot find module '@babel/",
+    "cannot find package 'npm'",
+    "cannot find module 'npm'",
+    "node.js not found",
+    "workbuddy cli not found",
+    "视频运行环境未就绪",
+    "视频依赖安装失败",
+    "视频二进制验证失败",
+    "技能包不完整",
+    "依赖没装上",
+    "err_module_not_found",
+)
+
+
+def is_remotion_environment_error(exc: BaseException, *, during_create: bool = False) -> bool:
+    """Detect whether a Remotion CLI failure is caused by missing runtime/Node deps rather than TSX code."""
+    if isinstance(exc, MediaEnvironmentError):
+        return True
+    msg = str(exc or "").lower()
+    if not msg:
+        return False
+    if during_create and ("cannot find package" in msg or "cannot find module" in msg):
+        return True
+    if any(marker in msg for marker in _REMOTION_ENV_ERROR_MARKERS):
+        # Avoid misclassifying an LLM-authored import inside `scene-0.tsx` during `wb render`
+        if "err_module_not_found" in msg and not during_create:
+            return ("workbuddy" in msg) or ("@babel/" in msg) or ("'npm'" in msg)
+        return True
+    if ("cannot find package" in msg or "cannot find module" in msg) and "workbuddy" in msg:
+        return True
+    return False
+
+
 def _find_node() -> str | None:
-    found = shutil.which("node")
-    if found:
-        return found
-    nvm_node = Path.home() / "AppData" / "Local" / "Author Software" / "nvm" / ".nodejs" / "node.exe"
-    if nvm_node.exists():
-        return str(nvm_node)
-    return None
+    return find_node()
 
 
 def _try_parse_json(text: str) -> Any:
@@ -250,15 +303,78 @@ class LocalMediaRuntime:
                 else f"线上 {self.asr_config.provider} 未配置 API Key（请填写 {self.asr_config.api_key_env}）",
             )
 
-        wb_script = get_repo_root() / "src" / "motion_render" / "workbuddy" / "scripts" / "wb.mjs"
-        node_bin = _find_node()
-        wb_ok = bool(node_bin and wb_script.exists())
+        wb_info = inspect_workbuddy_remotion_deps(repo_root=get_repo_root())
         results["remotion-workbuddy"] = (
-            wb_ok,
-            f"node={node_bin or 'missing'} | wb.mjs={'ok' if wb_script.exists() else 'missing'}",
+            bool(wb_info["ok"]),
+            str(wb_info["detail"]),
         )
 
         return results
+
+    async def ensure_stage3_environment(self) -> dict[str, tuple[bool, str]]:
+        """Preflight check before Stage 3A audio synthesis (FFmpeg / FFprobe / TTS / ASR)."""
+        health = await self.check_all_health()
+        required = ("ffmpeg", "ffprobe", "tts", "asr")
+        missing: list[tuple[str, str]] = []
+        for comp_id in required:
+            ok, detail = health.get(comp_id, (False, "未检测到组件"))
+            if not ok:
+                missing.append((comp_id, detail))
+        if missing:
+            lines = [f"- {cid}: {detail}" for cid, detail in missing]
+            msg = (
+                "Stage 3A 配音与对齐环境体检未通过，已早停以防浪费 Token 与无效等待：\n"
+                + "\n".join(lines)
+                + "\n请在 Web UI 底部状态栏点击「一键安装缺失组件 / 一键下载缺失模型」，或在「画面与声音偏好」配置线上 TTS/ASR 后重试。"
+            )
+            raise MediaEnvironmentError(
+                msg,
+                missing_components=[cid for cid, _ in missing],
+                stage="stage3",
+            )
+        return health
+
+    async def ensure_stage4_environment(
+        self,
+        *,
+        require_remotion: bool = False,
+        require_browser: bool = True,
+        require_compose: bool = True,
+    ) -> dict[str, tuple[bool, str]]:
+        """Preflight check before Stage 4 asset generation & video composition."""
+        health = await self.check_all_health()
+        required: list[str] = []
+        if require_compose:
+            required.extend(["ffmpeg", "ffprobe", "open-source-fonts"])
+        if require_browser:
+            required.append("chrome/playwright")
+        if require_remotion:
+            required.append("remotion-workbuddy")
+
+        missing: list[tuple[str, str]] = []
+        for comp_id in required:
+            ok, detail = health.get(comp_id, (False, "未检测到组件"))
+            if not ok:
+                missing.append((comp_id, detail))
+
+        if missing:
+            lines = [f"- {cid}: {detail}" for cid, detail in missing]
+            hints: list[str] = ["请在 Web UI 点击「一键安装缺失组件」或运行 `uv run d2l check-env --install-runtime` 补齐缺失依赖。"]
+            if any(cid == "remotion-workbuddy" for cid, _ in missing):
+                scripts_dir = get_repo_root() / "src" / "motion_render" / "workbuddy" / "scripts"
+                hints.append(f"若缺少 Remotion 依赖，也可手动在 `{scripts_dir}` 执行 `npm install --omit=dev`。")
+            msg = (
+                "Stage 4 渲染与合片环境体检未通过，已早停（未消耗任何视觉模型 Token）：\n"
+                + "\n".join(lines)
+                + "\n"
+                + " ".join(hints)
+            )
+            raise MediaEnvironmentError(
+                msg,
+                missing_components=[cid for cid, _ in missing],
+                stage="stage4",
+            )
+        return health
 
     async def ping_audio_services(self) -> dict[str, tuple[bool, str]]:
         """Actively test configured TTS & ASR services (real HTTP ping for online providers; weight check for local)."""
@@ -564,11 +680,19 @@ class LocalMediaRuntime:
     async def _run_wb_cli(self, args: list[str], timeout_s: float = 600.0) -> tuple[int, str, str]:
         node_bin = _find_node()
         if not node_bin:
-            raise RuntimeError("Node.js not found; required for Pro mode Remotion rendering.")
+            raise MediaEnvironmentError(
+                "Node.js not found; required for Pro mode Remotion rendering.",
+                missing_components=["remotion-workbuddy"],
+                stage="stage4",
+            )
         wb_root = get_repo_root() / "src" / "motion_render" / "workbuddy"
         wb_script = wb_root / "scripts" / "wb.mjs"
         if not wb_script.exists():
-            raise RuntimeError(f"workbuddy CLI not found at {wb_script}")
+            raise MediaEnvironmentError(
+                f"workbuddy CLI not found at {wb_script}",
+                missing_components=["remotion-workbuddy"],
+                stage="stage4",
+            )
 
         env = dict(os.environ)
         chrome = find_chrome() or find_playwright_chromium()
@@ -617,6 +741,14 @@ class LocalMediaRuntime:
         if project_assets_dir is None:
             raise ValueError("project_assets_dir is required for Remotion rendering.")
 
+        wb_info = inspect_workbuddy_remotion_deps(repo_root=get_repo_root())
+        if not wb_info["ok"]:
+            raise MediaEnvironmentError(
+                f"Remotion 动效引擎运行环境未就绪：{wb_info['detail']}",
+                missing_components=["remotion-workbuddy"],
+                stage="stage4",
+            )
+
         projects_root = self.config.resolve_path(self.config.motion_render_root) / "projects"
         proj_dir = projects_root / f"{lesson_id}_{scene_id}"
         proj_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -650,7 +782,14 @@ class LocalMediaRuntime:
                     create_args.extend(["--style", style])
                 code, out, err = await self._run_wb_cli(create_args, timeout_s=120.0)
                 if code != 0:
-                    raise RuntimeError(f"wb create failed (exit={code}): {(err or out)[-600:]}")
+                    create_msg = f"wb create failed (exit={code}): {(err or out)[-600:]}"
+                    if is_remotion_environment_error(RuntimeError(create_msg), during_create=True):
+                        raise MediaEnvironmentError(
+                            f"Remotion 动效引擎环境异常（wb create 失败）：{create_msg}",
+                            missing_components=["remotion-workbuddy"],
+                            stage="stage4",
+                        )
+                    raise RuntimeError(create_msg)
 
                 target_rel = "scene-0.tsx"
                 tl_path = proj_dir / "timeline.json"
@@ -669,7 +808,14 @@ class LocalMediaRuntime:
                     timeout_s=600.0,
                 )
                 if r_code != 0:
-                    raise RuntimeError(f"wb render failed (exit={r_code}): {(r_err or r_out)[-800:]}")
+                    render_msg = f"wb render failed (exit={r_code}): {(r_err or r_out)[-800:]}"
+                    if is_remotion_environment_error(RuntimeError(render_msg), during_create=False):
+                        raise MediaEnvironmentError(
+                            f"Remotion 动效引擎运行环境初始化/渲染异常：{render_msg}",
+                            missing_components=["remotion-workbuddy"],
+                            stage="stage4",
+                        )
+                    raise RuntimeError(render_msg)
                 r_parsed = _try_parse_json(r_out) or {}
 
                 q_code, q_out, q_err = await self._run_wb_cli(
