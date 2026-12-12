@@ -96,6 +96,7 @@ from doc2lecture.prompts import (
 )
 from doc2lecture.schemas.common import AuditReport
 from doc2lecture.schemas.stage1 import (
+    CurriculumChapter,
     CurriculumPlan,
     KnowledgeDependencyGraph,
     KnowledgeMaster,
@@ -110,11 +111,10 @@ from doc2lecture.schemas.stage3 import (
 )
 from doc2lecture.stages.stage1_curriculum import (
     _backfill_plan_source_mapping,
-    _format_compact_kp_digest,
     append_project_sources,
-    build_curriculum_audit_prompt,
     render_curriculum_outline_md,
     run_stage1_curriculum,
+    run_stage1_curriculum_audit,
 )
 from doc2lecture.stages.stage2_script import normalize_lesson_script, run_stage2_script
 from doc2lecture.stages.stage3_audio_storyboard import run_stage3_audio_and_storyboard
@@ -200,6 +200,158 @@ def _read_json_if_exists(path: Path) -> Any:
         except Exception:
             return None
     return None
+
+
+_STAGE1_A2_FRAC_RE = re.compile(r"\((\d+)/(\d+)\)")
+_STAGE1_A3_BATCH_RE = re.compile(r"批次\s*(\d+)/(\d+)")
+
+
+def _stage1_progress_from_message(msg: str, current_pct: int) -> int:
+    """Derive monotonic 0..98 progress percentage from Stage 1 on_progress log lines."""
+    text = (msg or "").strip()
+    if "[A0]" in text:
+        return max(current_pct, 8)
+    if "[A1]" in text:
+        return max(current_pct, 22 if "完成" in text else 15)
+    if "[A2]" in text:
+        m = _STAGE1_A2_FRAC_RE.search(text)
+        if m:
+            done, total = int(m.group(1)), max(1, int(m.group(2)))
+            return max(current_pct, min(60, 22 + round(38 * done / total)))
+        return max(current_pct, 24)
+    if "[A3]" in text:
+        m = _STAGE1_A3_BATCH_RE.search(text)
+        if m:
+            idx, total = int(m.group(1)), max(1, int(m.group(2)))
+            done = idx if "复用" in text else max(0, idx - 1)
+            return max(current_pct, min(88, 62 + round(26 * done / total)))
+        return max(current_pct, 62)
+    if "[A4]" in text:
+        if "通过" in text or "审计完成" in text:
+            return max(current_pct, 98)
+        return max(current_pct, 90)
+    return current_pct
+
+
+def _chapter_kp_ids(ch: CurriculumChapter, kp_map: dict[str, Any]) -> set[str]:
+    cids: set[str] = set()
+    if ch.chapter_id:
+        cids.add(ch.chapter_id)
+    for les in ch.lessons:
+        for kid in les.knowledge_points:
+            kp = kp_map.get(kid)
+            if kp is not None and getattr(kp, "chapter_id", None):
+                cids.add(str(kp.chapter_id))
+    return cids
+
+
+def _replace_lessons_in_plan(
+    plan: CurriculumPlan,
+    target_set: set[str],
+    primary_lid: str,
+    replacement_lessons: list[LessonPlanItem],
+    kp_map: dict[str, Any],
+) -> None:
+    """Apply surgical lesson replacements without dumping cross-chapter lessons into the wrong chapter."""
+    touched_chapters: list[tuple[int, int]] = []
+    primary_loc: tuple[int, int] | None = None
+    for m_idx, mod in enumerate(plan.modules):
+        for c_idx, ch in enumerate(mod.chapters):
+            lids_here = {les.lesson_id for les in ch.lessons}
+            if lids_here & target_set:
+                touched_chapters.append((m_idx, c_idx))
+            if primary_lid in lids_here:
+                primary_loc = (m_idx, c_idx)
+
+    def _lesson_single_chapter_id(les: LessonPlanItem) -> str | None:
+        cids = {
+            str(kp_map[kid].chapter_id)
+            for kid in les.knowledge_points
+            if kid in kp_map and getattr(kp_map[kid], "chapter_id", None)
+        }
+        return next(iter(cids)) if len(cids) == 1 else None
+
+    def _find_matching_chapter(target_cid: str) -> CurriculumChapter | None:
+        for mod in plan.modules:
+            for ch in mod.chapters:
+                if ch.chapter_id == target_cid or target_cid in _chapter_kp_ids(ch, kp_map):
+                    return ch
+        return None
+
+    in_place = {r.lesson_id: r for r in replacement_lessons if r.lesson_id in target_set}
+    extra_lessons = [r for r in replacement_lessons if r.lesson_id not in target_set]
+
+    if len(touched_chapters) == 1:
+        m_idx, c_idx = touched_chapters[0]
+        anchor_ch = plan.modules[m_idx].chapters[c_idx]
+        anchor_cids = _chapter_kp_ids(anchor_ch, kp_map)
+
+        same_ch_replacements: list[LessonPlanItem] = []
+        routed_extras: list[tuple[CurriculumChapter, LessonPlanItem]] = []
+        for rep in replacement_lessons:
+            if rep.lesson_id not in target_set:
+                rep_cid = _lesson_single_chapter_id(rep)
+                if rep_cid and rep_cid not in anchor_cids:
+                    dest = _find_matching_chapter(rep_cid)
+                    if dest is not None and dest is not anchor_ch:
+                        routed_extras.append((dest, rep))
+                        continue
+            same_ch_replacements.append(rep)
+
+        inserted = False
+        new_lessons: list[LessonPlanItem] = []
+        for les in anchor_ch.lessons:
+            if les.lesson_id in target_set:
+                if not inserted:
+                    new_lessons.extend(same_ch_replacements)
+                    inserted = True
+            else:
+                new_lessons.append(les)
+        anchor_ch.lessons = new_lessons
+
+        for dest_ch, extra in routed_extras:
+            dest_ch.lessons.append(extra)
+        return
+
+    # Cross-chapter surgical edit: keep each existing lesson in its own chapter
+    for mod in plan.modules:
+        for ch in mod.chapters:
+            new_lessons = []
+            for les in ch.lessons:
+                if les.lesson_id in target_set:
+                    if les.lesson_id in in_place:
+                        new_lessons.append(in_place[les.lesson_id])
+                else:
+                    new_lessons.append(les)
+            ch.lessons = new_lessons
+
+    # Place newly split lessons near the matching chapter's replaced lesson (or matching chapter / primary chapter)
+    for extra in extra_lessons:
+        extra_cid = _lesson_single_chapter_id(extra)
+        placed = False
+        if extra_cid:
+            for mod in plan.modules:
+                for ch in mod.chapters:
+                    if extra_cid in _chapter_kp_ids(ch, kp_map):
+                        last_match_idx = -1
+                        for idx_l, les in enumerate(ch.lessons):
+                            if les.lesson_id in in_place:
+                                last_match_idx = idx_l
+                        if last_match_idx >= 0:
+                            ch.lessons.insert(last_match_idx + 1, extra)
+                        else:
+                            ch.lessons.append(extra)
+                        placed = True
+                        break
+                if placed:
+                    break
+        if not placed and primary_loc is not None:
+            p_ch = plan.modules[primary_loc[0]].chapters[primary_loc[1]]
+            p_idx = next((i for i, l in enumerate(p_ch.lessons) if l.lesson_id == primary_lid), len(p_ch.lessons) - 1)
+            p_ch.lessons.insert(p_idx + 1, extra)
+            placed = True
+        if not placed and plan.modules and plan.modules[0].chapters:
+            plan.modules[0].chapters[0].lessons.append(extra)
 
 
 class RunStage1Request(BaseModel):
@@ -2241,6 +2393,11 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             llm = _build_llm_client(pdir, cfg)
             ch_filter = set(req.chapters) if req.chapters else None
             job.log("正在执行 Stage 1（文档结构识别 → 逐章知识点提取 → 课程规划与审计）...", stage="stage1", progress=5)
+
+            def _on_stage1_progress(msg: str) -> None:
+                pct = _stage1_progress_from_message(msg, job.progress)
+                job.log(msg, stage="stage1", progress=pct)
+
             plan, cov, audit = await run_stage1_curriculum(
                 pdir,
                 cfg,
@@ -2248,7 +2405,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 chapter_filter=ch_filter,
                 force=req.force,
                 incremental=req.incremental,
-                on_progress=lambda msg: job.log(msg, stage="stage1"),
+                on_progress=_on_stage1_progress,
             )
             all_lids = [les.lesson_id for _, _, les in plan.iter_lessons()]
             live_st = ProjectStatus.load(pdir)
@@ -2279,13 +2436,23 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     **prod_res,
                 }
 
+            blocking_cnt = len(audit.blocking_issues)
+            issue_cnt = len(audit.issues)
+            if audit.is_passed:
+                done_msg = f"半自动模式：Stage 1 课程大纲规划与 A4 审计通过（共 {len(all_lids)} 课），暂停等待人工审校与放行。"
+            else:
+                done_msg = (
+                    f"半自动模式：Stage 1 规划与 A4 审计完成（共 {len(all_lids)} 课，发现 {blocking_cnt} 条阻断项 / {issue_cnt} 条建议），"
+                    "已暂停等待你决定直接放行或按建议修订。"
+                )
+            job.progress = 100
             return {
                 "course_title": plan.course_title,
                 "lesson_count": len(all_lids),
                 "core_coverage": cov.core.coverage_rate,
                 "verdict": str(audit.verdict),
                 "paused_for_review": True,
-                "message": "半自动模式：Stage 1 课程大纲规划完成，暂停等待人工审校与放行。",
+                "message": done_msg,
             }
 
         try:
@@ -2546,18 +2713,13 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         if missing_core:
             patch.replacement_lessons[0].knowledge_points.extend(missing_core)
 
-        inserted = False
-        for mod in plan.modules:
-            for ch in mod.chapters:
-                new_lessons: list[LessonPlanItem] = []
-                for les in ch.lessons:
-                    if les.lesson_id in target_set:
-                        if not inserted:
-                            new_lessons.extend(patch.replacement_lessons)
-                            inserted = True
-                    else:
-                        new_lessons.append(les)
-                ch.lessons = new_lessons
+        _replace_lessons_in_plan(
+            plan=plan,
+            target_set=target_set,
+            primary_lid=primary_lid,
+            replacement_lessons=patch.replacement_lessons,
+            kp_map=kp_map,
+        )
 
         _backfill_plan_source_mapping(plan, master)
         cov, errs = compute_and_validate_curriculum(master, dep, plan)
@@ -2603,35 +2765,32 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             except Exception:
                 prev_round = 1
         next_round = prev_round + 1
-        kp_payload_text = (
-            _format_compact_kp_digest(master)
-            if master.total_count > 30
-            else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
-        )
         job.log(
             f"{step_prefix}正在调用独立教学审计专家执行第 {next_round} 轮复审（共 {len(plan.iter_lessons())} 节课 / {master.total_count} 项知识点）...",
             stage="a4_reaudit",
             progress=progress_start,
         )
-        audit_prompt = build_curriculum_audit_prompt(
-            master=master,
-            kp_payload_text=kp_payload_text,
-            plan=plan,
-            coverage=cov,
-            round_idx=next_round,
-            reaudit_note="（修订后独立复审）",
-        )
         with audit_context(project_dir=pdir, stage="stage1_reaudit", step_id="A4_reaudit"):
-            new_audit = await llm.complete_structured(
-                role="curriculum_auditor",
-                system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-                user_prompt=audit_prompt,
-                response_model=AuditReport,
+            new_audit = await run_stage1_curriculum_audit(
+                project_id=project_id,
+                llm=llm,
+                master=master,
+                plan=plan,
+                coverage=cov,
+                round_idx=next_round,
+                reaudit_note="（修订后独立复审）",
             )
-        new_audit.stage = "stage1_curriculum"
-        new_audit.target_id = project_id
-        new_audit.round_index = next_round
         audit_path.write_text(new_audit.model_dump_json(indent=2), encoding="utf-8")
+        try:
+            st = ProjectStatus.load(pdir)
+            if not st.curriculum_approved:
+                st.current_stage = "stage1_completed_awaiting_approval" if new_audit.is_passed else "stage1_needs_review"
+            st.unresolved_issues = [
+                f"{i.issue_id} ({i.severity}): {i.description}" for i in new_audit.blocking_issues
+            ]
+            st.save(pdir)
+        except Exception:
+            pass
         return new_audit
 
     @app.post("/api/projects/{project_id}/curriculum/apply-audit-issue")

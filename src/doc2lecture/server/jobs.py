@@ -559,9 +559,12 @@ class JobManager:
                 if rec.cancel_requested_by_user:
                     rec.error = "任务已由用户取消"
                     rec.log("任务已由用户手动取消（已完成步骤的缓存仍会保留，下次可断点续跑）")
-                else:
+                elif rec.kind == "batch":
                     rec.error = "服务关闭中断（重启后将自动从断点续跑）"
-                    rec.log("服务正在关闭，任务已保存断点（重启应用后将自动续跑）")
+                    rec.log("服务正在关闭，批量队列已保存断点（重启应用后将自动续跑）")
+                else:
+                    rec.error = "服务关闭中断（已完成步骤已缓存，重启后可点击继续）"
+                    rec.log("服务正在关闭，已完成步骤的缓存已保存（重启应用后可手动点击继续）")
             except Exception as exc:
                 rec.status = "FAILED"
                 rec.quota_wait = None

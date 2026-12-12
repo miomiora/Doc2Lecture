@@ -22,6 +22,22 @@ export interface Stage1StepperProps {
   onRunStage1: (force?: boolean) => void;
 }
 
+function detectLiveStage1Phase(liveJob: JobRecord | null): Stage1TabKey | null {
+  if (!liveJob) return null;
+  if (liveJob.stage === 'a4_revise' || liveJob.stage === 'a4_reaudit') return 'a4';
+  if (liveJob.stage && liveJob.stage !== 'stage1') return null;
+  const logs = liveJob.logs || [];
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    const line = logs[i] || '';
+    if (line.includes('[A4]')) return 'a4';
+    if (line.includes('[A3]')) return 'a3';
+    if (line.includes('[A2]')) return 'a2';
+    if (line.includes('[A1]')) return 'a1';
+    if (line.includes('[A0]')) return 'a0';
+  }
+  return null;
+}
+
 export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord | null) {
   const isRunning = Boolean(
     liveJob &&
@@ -29,6 +45,7 @@ export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord 
         liveJob.status === 'PENDING' ||
         liveJob.status === 'WAITING_QUOTA'),
   );
+  const livePhase = isRunning ? detectLiveStage1Phase(liveJob) : null;
   const steps = detail.steps || {};
   const chapters = detail.chapter_progress || [];
   const totalChapters = chapters.length;
@@ -39,34 +56,47 @@ export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord 
     detail.knowledge_master?.knowledge_points?.length ||
     chapters.reduce((acc, c) => acc + (c.kp_count || 0), 0);
 
-  const a0Status = steps['A0_parse_pdf']?.status || (detail.total_pages > 0 ? 'SUCCESS' : 'PENDING');
+  const a0Status =
+    livePhase === 'a0'
+      ? 'RUNNING'
+      : steps['A0_parse_pdf']?.status || (detail.total_pages > 0 ? 'SUCCESS' : 'PENDING');
   const a1Status =
-    steps['A1_book_structure']?.status || (detail.book_structure ? 'SUCCESS' : 'PENDING');
+    livePhase === 'a1'
+      ? 'RUNNING'
+      : steps['A1_book_structure']?.status || (detail.book_structure ? 'SUCCESS' : 'PENDING');
   const a2Status =
-    failedChapters > 0 && !isRunning
-      ? 'FAILED'
-      : totalChapters > 0 && doneChapters === totalChapters
-        ? 'SUCCESS'
-        : runningChapters > 0 || doneChapters > 0 || (a1Status === 'SUCCESS' && isRunning)
-          ? 'RUNNING'
-          : 'PENDING';
+    livePhase === 'a2'
+      ? 'RUNNING'
+      : failedChapters > 0 && !isRunning
+        ? 'FAILED'
+        : totalChapters > 0 && doneChapters === totalChapters
+          ? 'SUCCESS'
+          : runningChapters > 0 || doneChapters > 0 || (a1Status === 'SUCCESS' && isRunning)
+            ? 'RUNNING'
+            : 'PENDING';
 
   const a3Raw = steps['A3_curriculum_and_audit']?.status;
-  const a3Status = detail.curriculum_plan
-    ? 'SUCCESS'
-    : a3Raw === 'RUNNING'
+  const a3Status =
+    livePhase === 'a3'
       ? 'RUNNING'
-      : a3Raw === 'FAILED'
-        ? 'FAILED'
-        : 'PENDING';
+      : detail.curriculum_plan
+        ? 'SUCCESS'
+        : a3Raw === 'RUNNING'
+          ? 'RUNNING'
+          : a3Raw === 'FAILED'
+            ? 'FAILED'
+            : 'PENDING';
 
-  const a4Status = detail.curriculum_audit
-    ? detail.curriculum_audit.verdict === 'PASS'
-      ? 'SUCCESS'
-      : 'NEEDS_REVIEW'
-    : a3Raw === 'RUNNING' && detail.curriculum_plan
+  const a4Status =
+    livePhase === 'a4'
       ? 'RUNNING'
-      : 'PENDING';
+      : detail.curriculum_audit
+        ? detail.curriculum_audit.verdict === 'PASS'
+          ? 'SUCCESS'
+          : 'NEEDS_REVIEW'
+        : a3Raw === 'RUNNING' && detail.curriculum_plan
+          ? 'RUNNING'
+          : 'PENDING';
 
   let overallPct = 0;
   if (a0Status === 'SUCCESS') overallPct = 15;
@@ -74,10 +104,11 @@ export function computeStage1Statuses(detail: ProjectDetail, liveJob: JobRecord 
   if (totalChapters > 0) overallPct = 28 + Math.round((doneChapters / totalChapters) * 44);
   if (a3Status === 'RUNNING') overallPct = Math.max(overallPct, 80);
   if (a3Status === 'SUCCESS') overallPct = 90;
-  if (detail.curriculum_audit) overallPct = 100;
+  if (detail.curriculum_audit && a4Status !== 'RUNNING') overallPct = 100;
 
   return {
     isRunning,
+    livePhase,
     totalChapters,
     doneChapters,
     failedChapters,
@@ -203,11 +234,14 @@ export function Stage1Stepper({
       key: 'a3',
       code: 'A3',
       title: '课程大纲',
-      desc: detail.curriculum_plan
-        ? `已规划 ${detail.lesson_count} 节课`
-        : st.a3Status === 'RUNNING'
-          ? '规划大纲与依赖图中…'
-          : '待规划课程',
+      desc:
+        st.a3Status === 'RUNNING'
+          ? detail.curriculum_plan
+            ? `重新规划大纲中（当前 ${detail.lesson_count} 课）…`
+            : '规划大纲与依赖图中…'
+          : detail.curriculum_plan
+            ? `已规划 ${detail.lesson_count} 节课`
+            : '待规划课程',
       modelTag: resolveModelTag('A3_curriculum_and_audit', 'A3'),
       status: st.a3Status,
     },
@@ -215,9 +249,14 @@ export function Stage1Stepper({
       key: 'a4',
       code: 'A4',
       title: '独立审计',
-      desc: detail.curriculum_audit
-        ? `${detail.curriculum_audit.verdict} · ${(detail.curriculum_audit.issues || []).length} 条意见`
-        : '待独立教学审计',
+      desc:
+        st.a4Status === 'RUNNING'
+          ? liveJob?.stage === 'a4_revise'
+            ? '正在按建议局部修订…'
+            : '正在执行独立教学审计…'
+          : detail.curriculum_audit
+            ? `${detail.curriculum_audit.verdict} · ${(detail.curriculum_audit.issues || []).length} 条意见`
+            : '待独立教学审计',
       modelTag: resolveModelTag(null, 'A4'),
       status: st.a4Status,
     },
@@ -256,7 +295,9 @@ export function Stage1Stepper({
                       : `${liveJob.title}（${displayPct}% · 已耗时 ${elapsedSec}s）`
                     : isFailed
                       ? '任务执行中断（已完成步骤已缓存，可直接断点续跑）'
-                      : '任务已手动取消（已完成步骤已缓存）'}
+                      : liveJob.error?.includes('服务关闭中断')
+                        ? '服务关闭中断（已完成步骤已缓存，可点击右侧按钮继续）'
+                        : '任务已手动取消（已完成步骤已缓存）'}
                 </span>
                 {st.isRunning && liveOperatingModel && (
                   <Badge tone="blue">

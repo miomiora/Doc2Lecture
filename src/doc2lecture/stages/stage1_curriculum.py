@@ -889,6 +889,102 @@ def _merge_audit_reports(project_id: str, round_idx: int, reports: list[AuditRep
     return merged
 
 
+async def run_stage1_curriculum_audit(
+    *,
+    project_id: str,
+    llm: OpenAICompatClient,
+    master: KnowledgeMaster,
+    plan: CurriculumPlan,
+    coverage: CoverageReport,
+    round_idx: int,
+    kp_payload_text: str | None = None,
+    reaudit_note: str = "",
+    partition_threshold: int = 50,
+    max_lessons_per_group: int = 35,
+) -> AuditReport:
+    """Run independent A4 curriculum audit, auto-partitioning large plans by module group."""
+    all_lessons_flat = plan.iter_lessons()
+    if len(all_lessons_flat) <= partition_threshold:
+        kp_text = (
+            kp_payload_text
+            if kp_payload_text is not None
+            else (
+                _format_compact_kp_digest(master)
+                if master.total_count > 30
+                else json.dumps(master.model_dump(), ensure_ascii=False, separators=(",", ":"))
+            )
+        )
+        audit_prompt = build_curriculum_audit_prompt(
+            master=master,
+            kp_payload_text=kp_text,
+            plan=plan,
+            coverage=coverage,
+            round_idx=round_idx,
+            reaudit_note=reaudit_note,
+        )
+        audit = await llm.complete_structured(
+            role="curriculum_auditor",
+            system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+            user_prompt=audit_prompt,
+            response_model=AuditReport,
+        )
+        audit.stage = "stage1_curriculum"
+        audit.target_id = project_id
+        audit.round_index = round_idx
+        return audit
+
+    mod_groups: list[list[CurriculumModule]] = []
+    cur_grp: list[CurriculumModule] = []
+    cur_cnt = 0
+    for mod in plan.modules:
+        m_cnt = sum(len(c.lessons) for c in mod.chapters)
+        if cur_grp and cur_cnt + m_cnt > max_lessons_per_group:
+            mod_groups.append(cur_grp)
+            cur_grp = [mod]
+            cur_cnt = m_cnt
+        else:
+            cur_grp.append(mod)
+            cur_cnt += m_cnt
+    if cur_grp:
+        mod_groups.append(cur_grp)
+
+    kp_by_id = {kp.knowledge_id: kp for kp in master.knowledge_points}
+
+    async def _audit_group(grp_mods: list[CurriculumModule]) -> AuditReport:
+        sub_plan = CurriculumPlan(
+            course_id=plan.course_id,
+            course_title=plan.course_title,
+            source_book=plan.source_book,
+            modules=grp_mods,
+        )
+        sub_kp_ids = {
+            kid for _, _, les in sub_plan.iter_lessons() for kid in les.knowledge_points
+        }
+        sub_kps = [kp_by_id[kid] for kid in sorted(sub_kp_ids) if kid in kp_by_id]
+        sub_master = KnowledgeMaster(
+            project_id=project_id,
+            total_count=len(sub_kps),
+            knowledge_points=sub_kps,
+        )
+        sub_prompt = build_curriculum_audit_prompt(
+            master=sub_master,
+            kp_payload_text=_format_compact_kp_digest(sub_master),
+            plan=sub_plan,
+            coverage=coverage,
+            round_idx=round_idx,
+            reaudit_note=reaudit_note,
+        )
+        return await llm.complete_structured(
+            role="curriculum_auditor",
+            system_prompt=CURRICULUM_AUDITOR_SYSTEM,
+            user_prompt=sub_prompt,
+            response_model=AuditReport,
+        )
+
+    grp_audits = list(await asyncio.gather(*[_audit_group(g) for g in mod_groups]))
+    return _merge_audit_reports(project_id, round_idx, grp_audits)
+
+
 def _chapter_content_sig(parsed_book: ParsedBook, ch: ChapterInfo, extra_hint: str = "") -> str:
     """Stable content-addressed signature for A2 chapter knowledge caching."""
     raw_ch_text = format_pages_slice(parsed_book, ch.start_pdf_page, ch.end_pdf_page)
@@ -1929,77 +2025,23 @@ async def run_stage1_curriculum(
 
             # Independent semantic audit (A4): automatically partitions large plans (>50 lessons) by module group
             all_lessons_flat = plan.iter_lessons()
-            _emit(
-                f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(all_lessons_flat)} 节课），正在执行独立教学审计..."
-            )
-            if len(all_lessons_flat) <= 50:
-                audit_prompt = build_curriculum_audit_prompt(
-                    master=master,
-                    kp_payload_text=kp_payload_text,
-                    plan=plan,
-                    coverage=coverage,
-                    round_idx=round_idx,
+            if config.pipeline.auto_repair_after_stage1_audit:
+                _emit(
+                    f"[A4] 第 {round_idx}/{max_rounds} 轮：大纲已通过硬闸门（共 {len(all_lessons_flat)} 节课），正在执行独立教学审计..."
                 )
-                audit = await llm.complete_structured(
-                    role="curriculum_auditor",
-                    system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-                    user_prompt=audit_prompt,
-                    response_model=AuditReport,
-                )
-                audit.stage = "stage1_curriculum"
-                audit.target_id = status.project_id
-                audit.round_index = round_idx
             else:
-                # Partition modules into <= 35-lesson audit groups so A4 scales to multi-book courses
-                mod_groups: list[list[CurriculumModule]] = []
-                cur_grp: list[CurriculumModule] = []
-                cur_cnt = 0
-                for mod in plan.modules:
-                    m_cnt = sum(len(c.lessons) for c in mod.chapters)
-                    if cur_grp and cur_cnt + m_cnt > 35:
-                        mod_groups.append(cur_grp)
-                        cur_grp = [mod]
-                        cur_cnt = m_cnt
-                    else:
-                        cur_grp.append(mod)
-                        cur_cnt += m_cnt
-                if cur_grp:
-                    mod_groups.append(cur_grp)
-
-                kp_by_id = {kp.knowledge_id: kp for kp in master.knowledge_points}
-
-                async def _audit_group(grp_mods: list[CurriculumModule]) -> AuditReport:
-                    sub_plan = CurriculumPlan(
-                        course_id=plan.course_id,
-                        course_title=plan.course_title,
-                        source_book=plan.source_book,
-                        modules=grp_mods,
-                    )
-                    sub_kp_ids = {
-                        kid for _, _, les in sub_plan.iter_lessons() for kid in les.knowledge_points
-                    }
-                    sub_kps = [kp_by_id[kid] for kid in sorted(sub_kp_ids) if kid in kp_by_id]
-                    sub_master = KnowledgeMaster(
-                        project_id=status.project_id,
-                        total_count=len(sub_kps),
-                        knowledge_points=sub_kps,
-                    )
-                    sub_prompt = build_curriculum_audit_prompt(
-                        master=sub_master,
-                        kp_payload_text=_format_compact_kp_digest(sub_master),
-                        plan=sub_plan,
-                        coverage=coverage,
-                        round_idx=round_idx,
-                    )
-                    return await llm.complete_structured(
-                        role="curriculum_auditor",
-                        system_prompt=CURRICULUM_AUDITOR_SYSTEM,
-                        user_prompt=sub_prompt,
-                        response_model=AuditReport,
-                    )
-
-                grp_audits = list(await asyncio.gather(*[_audit_group(g) for g in mod_groups]))
-                audit = _merge_audit_reports(status.project_id, round_idx, grp_audits)
+                _emit(
+                    f"[A4] 大纲已通过硬闸门（共 {len(all_lessons_flat)} 节课），正在执行独立教学审计..."
+                )
+            audit = await run_stage1_curriculum_audit(
+                project_id=status.project_id,
+                llm=llm,
+                master=master,
+                plan=plan,
+                coverage=coverage,
+                round_idx=round_idx,
+                kp_payload_text=kp_payload_text,
+            )
 
             audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
             last_audit = audit
@@ -2018,12 +2060,46 @@ async def run_stage1_curriculum(
                 write_project_usage_summary(project_dir)
                 return plan, coverage, audit
 
-            # Route missing_knowledge issues back to Book Analyst if any chapter was flagged
             blocking = audit.blocking_issues
+            if not config.pipeline.auto_repair_after_stage1_audit:
+                _emit(
+                    f"[A4] 独立教学审计完成（共 {len(all_lessons_flat)} 节课，发现 {len(blocking)} 条阻断项 / {len(audit.issues)} 条建议），"
+                    "已暂停等待你审阅决定（可直接放行，或按建议手动局部修订）。"
+                )
+                unresolved = [f"{i.issue_id} ({i.severity}): {i.description}" for i in blocking]
+                mark_step_finished(
+                    rec_a3,
+                    TaskStatus.NEEDS_REVIEW,
+                    [master_path, dep_path, plan_path, outline_path, coverage_path, audit_path],
+                    error_message="",
+                    fingerprint=a3_audit.to_fingerprint(
+                        note=f"rounds={round_idx} | lessons={len(all_lessons_flat)} | needs_review"
+                    ),
+                )
+                status.unresolved_issues = unresolved
+                status.current_stage = "stage1_needs_review"
+                status.save(project_dir)
+                write_project_usage_summary(project_dir)
+                return plan, coverage, audit
+
+            if round_idx >= max_rounds:
+                break
+
+            # Route genuine A2 extraction misses back to Book Analyst (skip when referenced KPs already exist in master)
             _emit(f"[A4] 第 {round_idx} 轮审计提出 {len(blocking)} 条阻断项，正在触发定向自动修订...")
+
+            def _needs_a2_reextract(issue: AuditIssue) -> bool:
+                if issue.issue_type == "source_error":
+                    return True
+                if issue.issue_type != "missing_knowledge":
+                    return False
+                if issue.related_knowledge_ids and all(kid in seen_kp_ids for kid in issue.related_knowledge_ids):
+                    return False
+                return True
+
             flagged_chapters = {
                 tid for issue in blocking
-                if issue.issue_type in ("missing_knowledge", "source_error")
+                if _needs_a2_reextract(issue)
                 for tid in issue.target_ids if tid.startswith("CH-")
             }
             if flagged_chapters and round_idx < max_rounds:
@@ -2068,5 +2144,6 @@ async def run_stage1_curriculum(
     status.unresolved_issues = unresolved
     status.current_stage = "stage1_needs_review"
     status.save(project_dir)
+    write_project_usage_summary(project_dir)
     assert last_plan is not None and last_coverage is not None and last_audit is not None
     return last_plan, last_coverage, last_audit

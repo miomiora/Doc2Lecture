@@ -550,6 +550,8 @@ class PipelineConfig(BaseModel):
     asset_concurrency: int = 6
     stage4_llm_concurrency: int = 3
     max_stage1_repair_rounds: int = 3
+    # When False (default), Stage 1 pauses right after A4 audit so the user decides whether to approve or revise.
+    auto_repair_after_stage1_audit: bool = False
     max_stage2_repair_rounds: int = 3
     max_stage4_asset_repair_rounds: int = 3
     storyboard_mode: Literal["fast", "pro"] = "fast"
