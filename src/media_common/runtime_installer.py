@@ -101,7 +101,16 @@ WINDOWS_FFMPEG_ZIP_URLS: tuple[str, ...] = (
 )
 
 _VALID_FONT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
-WORKBUDDY_REQUIRED_PACKAGES: tuple[str, ...] = ("@babel/parser", "@babel/traverse", "npm")
+REMOTION_REQUIRED_PACKAGES: tuple[str, ...] = (
+    "remotion",
+    "@remotion/bundler",
+    "@remotion/renderer",
+    "@remotion/paths",
+    "@remotion/layout-utils",
+    "react",
+    "react-dom",
+    "esbuild",
+)
 SUPPORTED_RUNTIME_COMPONENTS: tuple[str, ...] = ("ffmpeg", "playwright", "fonts", "remotion")
 
 
@@ -119,53 +128,53 @@ def is_playwright_package_installed() -> bool:
         return False
 
 
-def get_workbuddy_scripts_dir(repo_root: Path | None = None) -> Path:
+def get_motion_render_dir(repo_root: Path | None = None) -> Path:
     root = repo_root if repo_root is not None else get_repo_root()
-    return root / "src" / "motion_render" / "workbuddy" / "scripts"
+    return root / "src" / "motion_render"
 
 
-def _missing_workbuddy_packages(scripts_dir: Path) -> list[str]:
-    dev_entry = scripts_dir / "bin" / "wb.mjs"
-    node_modules_dir = scripts_dir / "node_modules" if dev_entry.exists() else (scripts_dir / ".runtime" / "node_modules")
+def _missing_remotion_packages(motion_dir: Path) -> list[str]:
+    node_modules_dir = motion_dir / "node_modules"
     missing: list[str] = []
-    for pkg in WORKBUDDY_REQUIRED_PACKAGES:
+    for pkg in REMOTION_REQUIRED_PACKAGES:
         pkg_json = node_modules_dir.joinpath(*pkg.split("/"), "package.json")
         if not pkg_json.is_file():
             missing.append(pkg)
     return missing
 
 
-def inspect_workbuddy_remotion_deps(repo_root: Path | None = None) -> dict[str, object]:
-    """Inspect Node.js, vendored workbuddy CLI, and required npm dependencies."""
-    scripts_dir = get_workbuddy_scripts_dir(repo_root)
-    wb_script = scripts_dir / "wb.mjs"
+def inspect_remotion_deps(repo_root: Path | None = None) -> dict[str, object]:
+    """Inspect Node.js, native Remotion runner (`src/motion_render/runner.mjs`), and required npm packages."""
+    motion_dir = get_motion_render_dir(repo_root)
+    runner_script = motion_dir / "runner.mjs"
+    pkg_json = motion_dir / "package.json"
     node_bin = find_node()
     npm_bin = find_npm()
-    wb_exists = wb_script.is_file()
-    missing_pkgs = _missing_workbuddy_packages(scripts_dir) if wb_exists else []
+    runner_exists = runner_script.is_file() and pkg_json.is_file()
+    missing_pkgs = _missing_remotion_packages(motion_dir) if runner_exists else []
 
-    ok = bool(node_bin and wb_exists and not missing_pkgs)
+    ok = bool(node_bin and runner_exists and not missing_pkgs)
     if not node_bin:
         detail = "未检测到 Node.js（Pro 模式 Remotion 动效需要 Node.js 20+）"
-    elif not wb_exists:
-        detail = f"workbuddy CLI 缺失：{wb_script}"
+    elif not runner_exists:
+        detail = f"原生 Remotion 渲染器缺失：{runner_script}"
     elif missing_pkgs:
         detail = (
-            f"缺少 Remotion 引擎 Node 依赖（{', '.join(missing_pkgs)}）；"
-            f"请在 Web UI 点击「一键安装缺失组件」，或在 `{scripts_dir}` 执行 `npm install --omit=dev`"
+            f"缺少 Remotion 动效引擎 Node 依赖（{', '.join(missing_pkgs)}）；"
+            f"请在 Web UI 点击「一键安装缺失组件」，或在 `{motion_dir}` 执行 `npm install --omit=dev`"
         )
     else:
-        detail = f"node={node_bin} | wb.mjs=ok | deps=ok ({', '.join(WORKBUDDY_REQUIRED_PACKAGES)})"
+        detail = f"node={node_bin} | runner.mjs=ok | deps=ok ({len(REMOTION_REQUIRED_PACKAGES)} pkgs)"
 
     return {
         "ok": ok,
         "detail": detail,
         "node_bin": node_bin,
         "npm_bin": npm_bin,
-        "scripts_dir": str(scripts_dir),
-        "wb_script_exists": wb_exists,
+        "motion_dir": str(motion_dir),
+        "runner_exists": runner_exists,
         "missing_packages": missing_pkgs,
-        "installable": bool(node_bin and npm_bin and wb_exists and missing_pkgs),
+        "installable": bool(node_bin and npm_bin and runner_exists and missing_pkgs),
     }
 
 
@@ -191,8 +200,8 @@ def detect_missing_runtime_components(repo_root: Path | None = None) -> list[str
     if not fonts_ok:
         missing.append("fonts")
 
-    wb_info = inspect_workbuddy_remotion_deps(repo_root=repo_root)
-    if wb_info["installable"]:
+    rem_info = inspect_remotion_deps(repo_root=repo_root)
+    if rem_info["installable"]:
         missing.append("remotion")
 
     return missing
@@ -489,27 +498,27 @@ def install_open_source_fonts(
 
 def install_remotion_deps(
     *,
-    scripts_dir: Path | None = None,
+    motion_dir: Path | None = None,
     on_progress: ProgressCallback | None = None,
     base_pct: int = 80,
     span_pct: int = 18,
 ) -> dict[str, object]:
-    """Install required Node.js dependencies for vendored Remotion workbuddy CLI."""
-    target_dir = (scripts_dir or get_workbuddy_scripts_dir()).resolve()
+    """Install required Node.js dependencies for the native Doc2Lecture Remotion renderer."""
+    target_dir = (motion_dir or get_motion_render_dir()).resolve()
     pkg_json = target_dir / "package.json"
     if not pkg_json.is_file():
-        raise RuntimeError(f"未找到 Remotion 引擎依赖清单：{pkg_json}")
+        raise RuntimeError(f"未找到原生 Remotion 引擎依赖清单：{pkg_json}")
 
     node_bin = find_node()
     npm_bin = find_npm()
     if not node_bin or not npm_bin:
         raise RuntimeError("未检测到 Node.js / npm，请先安装 Node.js 20+ 后再安装 Remotion 动效引擎依赖。")
 
-    missing_before = _missing_workbuddy_packages(target_dir)
+    missing_before = _missing_remotion_packages(target_dir)
     if not missing_before:
-        _emit(on_progress, f"✓ Remotion 动效引擎 Node 依赖已就绪：{target_dir}", base_pct + span_pct)
+        _emit(on_progress, f"✓ 原生 Remotion 动效引擎 Node 依赖已就绪：{target_dir}", base_pct + span_pct)
         return {
-            "scripts_dir": str(target_dir),
+            "motion_dir": str(target_dir),
             "installed_packages": [],
             "reused": True,
             "node": node_bin,
@@ -518,36 +527,41 @@ def install_remotion_deps(
 
     _emit(
         on_progress,
-        f"正在安装 Remotion 动效引擎 Node 依赖（{', '.join(missing_before)}，约 21MB）...",
+        f"正在安装原生 Remotion 动效引擎依赖（{len(missing_before)} 个包）...",
         base_pct + 2,
     )
-    cmd = [npm_bin, "install", "--omit=dev", "--no-audit", "--no-fund"]
-    custom_registry = os.environ.get("DRAWAI_RUNTIME_REGISTRY", "").strip()
-    if custom_registry:
-        cmd.append(f"--registry={custom_registry}")
+    base_cmd = [npm_bin, "install", "--omit=dev", "--no-audit", "--no-fund"]
+    custom_registry = (os.environ.get("D2L_NPM_REGISTRY") or os.environ.get("NPM_CONFIG_REGISTRY") or "").strip()
+    registry_candidates: list[str | None] = [custom_registry] if custom_registry else [None, "https://registry.npmmirror.com", "https://registry.npmjs.org"]
 
     env = dict(os.environ)
     node_dir = str(Path(node_bin).resolve().parent)
     env["PATH"] = f"{node_dir}{os.pathsep}{env.get('PATH', '')}"
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(target_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300.0,
-    )
+    proc = None
+    for reg in registry_candidates:
+        cmd = [*base_cmd, f"--registry={reg}"] if reg else list(base_cmd)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(target_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600.0,
+        )
+        if proc.returncode == 0:
+            break
+    assert proc is not None
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-500:]
         raise RuntimeError(
             f"Remotion 引擎依赖安装失败（npm exit={proc.returncode}）：{detail}\n"
-            f"可手动进入 `{target_dir}` 运行 `npm install --omit=dev`。"
+            f"可手动进入 `{target_dir}` 运行 `npm install --omit=dev --registry=https://registry.npmmirror.com`。"
         )
 
-    missing_after = _missing_workbuddy_packages(target_dir)
+    missing_after = _missing_remotion_packages(target_dir)
     if missing_after:
         raise RuntimeError(
             f"npm install 执行完成，但仍缺少必要包：{', '.join(missing_after)}（目录：{target_dir}）。"
@@ -555,11 +569,11 @@ def install_remotion_deps(
 
     _emit(
         on_progress,
-        f"✓ Remotion 动效引擎 Node 依赖安装就绪（{', '.join(WORKBUDDY_REQUIRED_PACKAGES)}）",
+        f"✓ 原生 Remotion 动效引擎依赖安装就绪（{len(REMOTION_REQUIRED_PACKAGES)} 个包）",
         base_pct + span_pct,
     )
     return {
-        "scripts_dir": str(target_dir),
+        "motion_dir": str(target_dir),
         "installed_packages": list(missing_before),
         "reused": False,
         "node": node_bin,

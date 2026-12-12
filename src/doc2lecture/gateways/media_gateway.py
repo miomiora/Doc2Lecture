@@ -3,7 +3,7 @@
 Orchestrates:
 - Local Qwen3-TTS + Qwen3-ASR + Qwen3-ForcedAligner + FFmpeg audio pipeline (with auto GPU VRAM unload)
 - Local Playwright headless Chrome visual rendering & DOM layout collision audit
-- Direct Node CLI execution of vendored `workbuddy` (Remotion) with serial lock
+- Direct native Node runner (`src/motion_render/runner.mjs`) for Remotion interactive motion graphics with DOM layout audit
 - Direct FFmpeg zero-drift video composition & Noto Sans SC open-source ASS subtitles
 - Direct FFprobe/FFmpeg objective media QA & keyframe extraction
 """
@@ -52,7 +52,7 @@ from media_common.env import (
 )
 from media_common.ffmpeg_utils import get_binary_version
 from media_common.runtime_installer import (
-    inspect_workbuddy_remotion_deps,
+    inspect_remotion_deps,
     is_playwright_package_installed,
 )
 from media_qa.app import extract_frames_sync, validate_media_sync
@@ -81,23 +81,23 @@ class MediaEnvironmentError(RuntimeError):
 
 
 _REMOTION_ENV_ERROR_MARKERS: tuple[str, ...] = (
-    "cannot find package '@babel/",
-    "cannot find module '@babel/",
-    "cannot find package 'npm'",
-    "cannot find module 'npm'",
+    "cannot find package '@remotion/",
+    "cannot find module '@remotion/",
+    "cannot find package 'remotion'",
+    "cannot find module 'remotion'",
+    "cannot find package 'esbuild'",
+    "cannot find module 'esbuild'",
+    "missing native remotion node packages",
     "node.js not found",
-    "workbuddy cli not found",
-    "视频运行环境未就绪",
-    "视频依赖安装失败",
-    "视频二进制验证失败",
-    "技能包不完整",
-    "依赖没装上",
+    "runner.mjs not found",
+    "原生 remotion 渲染器缺失",
+    "remotion 动效引擎运行环境未就绪",
     "err_module_not_found",
 )
 
 
 def is_remotion_environment_error(exc: BaseException, *, during_create: bool = False) -> bool:
-    """Detect whether a Remotion CLI failure is caused by missing runtime/Node deps rather than TSX code."""
+    """Detect whether a Remotion runner failure is caused by missing runtime/Node deps rather than TSX code."""
     if isinstance(exc, MediaEnvironmentError):
         return True
     msg = str(exc or "").lower()
@@ -106,11 +106,11 @@ def is_remotion_environment_error(exc: BaseException, *, during_create: bool = F
     if during_create and ("cannot find package" in msg or "cannot find module" in msg):
         return True
     if any(marker in msg for marker in _REMOTION_ENV_ERROR_MARKERS):
-        # Avoid misclassifying an LLM-authored import inside `scene-0.tsx` during `wb render`
+        # Avoid misclassifying an LLM-authored import inside `scene.tsx` during webpack bundling
         if "err_module_not_found" in msg and not during_create:
-            return ("workbuddy" in msg) or ("@babel/" in msg) or ("'npm'" in msg)
+            return ("motion_render" in msg) or ("@remotion/" in msg) or ("'esbuild'" in msg)
         return True
-    if ("cannot find package" in msg or "cannot find module" in msg) and "workbuddy" in msg:
+    if ("cannot find package" in msg or "cannot find module" in msg) and "motion_render" in msg:
         return True
     return False
 
@@ -126,6 +126,14 @@ def _try_parse_json(text: str) -> Any:
     try:
         return json.loads(trimmed)
     except Exception:
+        # Runner emits final structured JSON on the last line; scan lines bottom-up first.
+        for line in reversed(trimmed.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return json.loads(s)
+                except Exception:
+                    continue
         first_b, last_b = trimmed.find("{"), trimmed.rfind("}")
         if first_b >= 0 and last_b > first_b:
             try:
@@ -303,10 +311,10 @@ class LocalMediaRuntime:
                 else f"线上 {self.asr_config.provider} 未配置 API Key（请填写 {self.asr_config.api_key_env}）",
             )
 
-        wb_info = inspect_workbuddy_remotion_deps(repo_root=get_repo_root())
-        results["remotion-workbuddy"] = (
-            bool(wb_info["ok"]),
-            str(wb_info["detail"]),
+        rem_info = inspect_remotion_deps(repo_root=get_repo_root())
+        results["remotion"] = (
+            bool(rem_info["ok"]),
+            str(rem_info["detail"]),
         )
 
         return results
@@ -349,7 +357,7 @@ class LocalMediaRuntime:
         if require_browser:
             required.append("chrome/playwright")
         if require_remotion:
-            required.append("remotion-workbuddy")
+            required.append("remotion")
 
         missing: list[tuple[str, str]] = []
         for comp_id in required:
@@ -360,9 +368,9 @@ class LocalMediaRuntime:
         if missing:
             lines = [f"- {cid}: {detail}" for cid, detail in missing]
             hints: list[str] = ["请在 Web UI 点击「一键安装缺失组件」或运行 `uv run d2l check-env --install-runtime` 补齐缺失依赖。"]
-            if any(cid == "remotion-workbuddy" for cid, _ in missing):
-                scripts_dir = get_repo_root() / "src" / "motion_render" / "workbuddy" / "scripts"
-                hints.append(f"若缺少 Remotion 依赖，也可手动在 `{scripts_dir}` 执行 `npm install --omit=dev`。")
+            if any(cid == "remotion" for cid, _ in missing):
+                motion_dir = get_repo_root() / "src" / "motion_render"
+                hints.append(f"若缺少 Remotion 依赖，也可手动在 `{motion_dir}` 执行 `npm install --omit=dev`。")
             msg = (
                 "Stage 4 渲染与合片环境体检未通过，已早停（未消耗任何视觉模型 Token）：\n"
                 + "\n".join(lines)
@@ -675,22 +683,22 @@ class LocalMediaRuntime:
         return frames_dir, f"assets/{asset_id}_frames/frame_%05d.png"
 
     # -------------------------------------------------------------------------
-    # 3. Local Remotion Motion Graphics (Direct `node wb.mjs` CLI subprocess)
+    # 3. Native Local Remotion Motion Graphics (`src/motion_render/runner.mjs`)
     # -------------------------------------------------------------------------
-    async def _run_wb_cli(self, args: list[str], timeout_s: float = 600.0) -> tuple[int, str, str]:
+    async def _run_remotion_runner(self, args: list[str], timeout_s: float = 600.0) -> tuple[int, str, str]:
         node_bin = _find_node()
         if not node_bin:
             raise MediaEnvironmentError(
                 "Node.js not found; required for Pro mode Remotion rendering.",
-                missing_components=["remotion-workbuddy"],
+                missing_components=["remotion"],
                 stage="stage4",
             )
-        wb_root = get_repo_root() / "src" / "motion_render" / "workbuddy"
-        wb_script = wb_root / "scripts" / "wb.mjs"
-        if not wb_script.exists():
+        motion_root = get_repo_root() / "src" / "motion_render"
+        runner_script = motion_root / "runner.mjs"
+        if not runner_script.exists():
             raise MediaEnvironmentError(
-                f"workbuddy CLI not found at {wb_script}",
-                missing_components=["remotion-workbuddy"],
+                f"Native Remotion runner.mjs not found at {runner_script}",
+                missing_components=["remotion"],
                 stage="stage4",
             )
 
@@ -698,18 +706,16 @@ class LocalMediaRuntime:
         chrome = find_chrome() or find_playwright_chromium()
         ffmpeg = find_ffmpeg()
         if chrome:
-            env["WORKBUDDY_CHROME_PATH"] = chrome
-            env["DRAWAI_CHROME_PATH"] = chrome
+            env["CHROME_PATH"] = chrome
         if ffmpeg and Path(ffmpeg).exists():
-            env["WORKBUDDY_FFMPEG_PATH"] = ffmpeg
-            env["DRAWAI_FFMPEG_PATH"] = ffmpeg
+            env["FFMPEG_PATH"] = ffmpeg
             env["PATH"] = f"{Path(ffmpeg).parent}{os.pathsep}{env.get('PATH', '')}"
 
         proc = await asyncio.create_subprocess_exec(
             node_bin,
-            str(wb_script),
+            str(runner_script),
             *args,
-            cwd=str(wb_root),
+            cwd=str(motion_root),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -719,7 +725,7 @@ class LocalMediaRuntime:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()
-            return 124, "", f"wb.mjs timed out after {timeout_s}s"
+            return 124, "", f"runner.mjs timed out after {timeout_s}s"
         return proc.returncode or 0, stdout_b.decode("utf-8", errors="replace"), stderr_b.decode("utf-8", errors="replace")
 
     async def render_remotion_motion(
@@ -727,31 +733,42 @@ class LocalMediaRuntime:
         lesson_id: str,
         scene_id: str,
         tsx_code: str,
-        duration_seconds: int,
+        duration_seconds: float,
         prompt: str,
         style: str | None = None,
         width: int = 1920,
         height: int = 1080,
         fps: int = 30,
         project_assets_dir: Path | None = None,
+        *,
+        probe_dir: Path | None = None,
+        skip_audit: bool = False,
     ) -> tuple[Path, str, int]:
-        """Directly invoke vendored `wb.mjs` CLI (create -> inject TSX -> render -> qa) with serial lock."""
-        if not (2 <= duration_seconds <= 60):
-            raise ValueError(f"Remotion motion duration must be 2..60s (got {duration_seconds}s).")
+        """Directly invoke native `src/motion_render/runner.mjs` (syntax check -> shared studio bundle -> DOM 6-item audit -> MP4)."""
+        del prompt, style  # native runner renders directly from self-contained TSX + d2l-kit
+        dur_f = round(float(duration_seconds), 2)
+        if not (1.0 <= dur_f <= 60.0):
+            raise ValueError(f"Remotion motion duration must be 1..60s (got {dur_f}s).")
         if project_assets_dir is None:
             raise ValueError("project_assets_dir is required for Remotion rendering.")
 
-        wb_info = inspect_workbuddy_remotion_deps(repo_root=get_repo_root())
-        if not wb_info["ok"]:
+        rem_info = inspect_remotion_deps(repo_root=get_repo_root())
+        if not rem_info["ok"]:
             raise MediaEnvironmentError(
-                f"Remotion 动效引擎运行环境未就绪：{wb_info['detail']}",
-                missing_components=["remotion-workbuddy"],
+                f"Remotion 动效引擎运行环境未就绪：{rem_info['detail']}",
+                missing_components=["remotion"],
                 stage="stage4",
             )
 
-        projects_root = self.config.resolve_path(self.config.motion_render_root) / "projects"
-        proj_dir = projects_root / f"{lesson_id}_{scene_id}"
-        proj_dir.parent.mkdir(parents=True, exist_ok=True)
+        work_root = self.config.resolve_path(self.config.motion_render_root)
+        work_root.mkdir(parents=True, exist_ok=True)
+        project_assets_dir.mkdir(parents=True, exist_ok=True)
+        archived_mp4 = project_assets_dir / f"{scene_id}.mp4"
+        tmp_tsx_dir = work_root / "_tmp_tsx"
+        tmp_tsx_dir.mkdir(parents=True, exist_ok=True)
+        tmp_tsx = tmp_tsx_dir / f"{lesson_id}_{scene_id}_{uuid.uuid4().hex[:8]}.tsx"
+        fonts_dir = find_fonts_dir()
+        chrome = find_chrome() or find_playwright_chromium()
 
         job = get_active_job()
         scope_key = getattr(job, "scope_key", "") if job is not None else ""
@@ -763,87 +780,67 @@ class LocalMediaRuntime:
                 scope_key=scope_key,
                 model="local:remotion",
             ):
-                create_args = [
-                    "create",
-                    "--dir",
-                    str(proj_dir),
-                    "--spec",
-                    f"{width}x{height}@{fps}",
-                    "--duration",
-                    str(duration_seconds),
-                    "--segments",
-                    "1",
-                    "--prompt",
-                    prompt,
-                    "--force",
-                    "--json",
-                ]
-                if style:
-                    create_args.extend(["--style", style])
-                code, out, err = await self._run_wb_cli(create_args, timeout_s=120.0)
-                if code != 0:
-                    create_msg = f"wb create failed (exit={code}): {(err or out)[-600:]}"
-                    if is_remotion_environment_error(RuntimeError(create_msg), during_create=True):
-                        raise MediaEnvironmentError(
-                            f"Remotion 动效引擎环境异常（wb create 失败）：{create_msg}",
-                            missing_components=["remotion-workbuddy"],
-                            stage="stage4",
-                        )
-                    raise RuntimeError(create_msg)
-
-                target_rel = "scene-0.tsx"
-                tl_path = proj_dir / "timeline.json"
-                if tl_path.exists():
-                    tl_info = json.loads(tl_path.read_text(encoding="utf-8"))
-                    shots = tl_info.get("shots") or []
-                    if shots and isinstance(shots[0], dict) and shots[0].get("file"):
-                        target_rel = str(shots[0]["file"])
-                target_tsx = proj_dir / target_rel
-                target_tsx.parent.mkdir(parents=True, exist_ok=True)
-                _stage_d2l_remotion_kit(proj_dir)
-                target_tsx.write_text(tsx_code, encoding="utf-8")
-
-                r_code, r_out, r_err = await self._run_wb_cli(
-                    ["render", "--dir", str(proj_dir), "--wait", "--json"],
-                    timeout_s=600.0,
-                )
-                if r_code != 0:
-                    render_msg = f"wb render failed (exit={r_code}): {(r_err or r_out)[-800:]}"
-                    if is_remotion_environment_error(RuntimeError(render_msg), during_create=False):
-                        raise MediaEnvironmentError(
-                            f"Remotion 动效引擎运行环境初始化/渲染异常：{render_msg}",
-                            missing_components=["remotion-workbuddy"],
-                            stage="stage4",
-                        )
-                    raise RuntimeError(render_msg)
-                r_parsed = _try_parse_json(r_out) or {}
-
-                q_code, q_out, q_err = await self._run_wb_cli(
-                    ["qa", "--dir", str(proj_dir), "--json"],
-                    timeout_s=300.0,
-                )
-                q_parsed = _try_parse_json(q_out)
-                if q_code != 0 and not q_parsed:
-                    raise RuntimeError(f"wb qa failed (exit={q_code}): {(q_err or q_out)[-600:]}")
-                verdict = str((q_parsed or {}).get("verdict") or (q_parsed or {}).get("status") or ("pass" if q_code == 0 else "fail")).lower()
-                if verdict == "fail":
-                    checks = (q_parsed or {}).get("checks") or []
-                    failed_checks = [
-                        f"{c.get('id')}: {c.get('message')}"
-                        for c in checks
-                        if str(c.get("level", "")).lower() == "fail"
+                try:
+                    tmp_tsx.write_text(tsx_code, encoding="utf-8")
+                    args = [
+                        "render",
+                        "--tsx",
+                        str(tmp_tsx),
+                        "--out",
+                        str(archived_mp4),
+                        "--duration",
+                        f"{dur_f:.2f}",
+                        "--width",
+                        str(width),
+                        "--height",
+                        str(height),
+                        "--fps",
+                        str(fps),
+                        "--work-dir",
+                        str(work_root),
                     ]
-                    detail = "; ".join(failed_checks) if failed_checks else str(q_parsed)[:600]
-                    raise RuntimeError(f"Remotion motion QA failed: {detail}")
+                    if fonts_dir is not None:
+                        args.extend(["--fonts-dir", str(fonts_dir)])
+                    if chrome:
+                        args.extend(["--chrome", chrome])
+                    if probe_dir is not None:
+                        args.extend(["--probe-dir", str(probe_dir)])
+                    if skip_audit:
+                        args.append("--skip-audit")
 
-                video_out = Path(r_parsed.get("output") or r_parsed.get("video") or (proj_dir / ".out" / "film.mp4"))
-                if not video_out.exists():
-                    raise RuntimeError(f"Remotion render succeeded but film.mp4 missing at {video_out}")
+                    code, out, err = await self._run_remotion_runner(args, timeout_s=600.0)
+                    parsed = _try_parse_json(out) or {}
 
-                project_assets_dir.mkdir(parents=True, exist_ok=True)
-                archived_mp4 = project_assets_dir / f"{scene_id}.mp4"
-                shutil.copy2(video_out, archived_mp4)
-                return archived_mp4, f"assets/{scene_id}.mp4", duration_seconds * 1000
+                    if parsed.get("envError"):
+                        raise MediaEnvironmentError(
+                            f"Remotion 动效引擎运行环境异常：{parsed.get('error') or err}",
+                            missing_components=["remotion"],
+                            stage="stage4",
+                        )
+                    if code != 0 or not parsed.get("ok"):
+                        phase = str(parsed.get("phase") or "render")
+                        detail = str(parsed.get("error") or (err or out)[-800:])
+                        msg = f"Remotion {phase} failed (exit={code}): {detail}"
+                        if is_remotion_environment_error(RuntimeError(msg)):
+                            raise MediaEnvironmentError(
+                                f"Remotion 动效引擎运行环境异常：{msg}",
+                                missing_components=["remotion"],
+                                stage="stage4",
+                            )
+                        raise RuntimeError(msg)
+
+                    if not archived_mp4.exists() or archived_mp4.stat().st_size <= 0:
+                        raise RuntimeError(f"Remotion render succeeded but MP4 missing/empty at {archived_mp4}")
+
+                    actual_sec = float(parsed.get("durationSeconds") or dur_f)
+                    actual_ms = max(1000, round(actual_sec * 1000))
+                    return archived_mp4, f"assets/{scene_id}.mp4", actual_ms
+                finally:
+                    try:
+                        if tmp_tsx.exists():
+                            tmp_tsx.unlink()
+                    except OSError:
+                        pass
 
     # -------------------------------------------------------------------------
     # 4. Local Video Composition (Direct in-process FFmpeg)

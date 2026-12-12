@@ -138,7 +138,7 @@ def check_env(
     )
     for comp_id, (ok, detail) in media_status.items():
         mark = "[green]READY[/green]" if ok else "[yellow]MISSING[/yellow]"
-        if comp_id == "remotion-workbuddy" and cfg.pipeline.storyboard_mode == "fast":
+        if comp_id == "remotion" and cfg.pipeline.storyboard_mode == "fast":
             detail += " （Fast 模式下可选）"
         table.add_row(comp_id, mark, detail)
 

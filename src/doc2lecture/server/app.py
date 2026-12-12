@@ -3682,9 +3682,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         lesson_id, asset_id, req.code, render_ms, cfg.video.fps, spec.width, spec.height, assets_dir
                     )
                 else:
-                    import math
-
-                    dur_s = max(2, min(60, math.ceil((spec.duration_ms + 250) / 1000.0)))
+                    dur_s = max(2.0, min(60.0, round((spec.duration_ms + 100) / 1000.0, 2)))
                     await media.render_remotion_motion(
                         lesson_id, asset_id, req.code, dur_s, spec.title, spec.remotion_style, spec.width, spec.height, cfg.video.fps, assets_dir
                     )

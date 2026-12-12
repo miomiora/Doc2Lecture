@@ -19,6 +19,7 @@ logs/
 **/node_modules/
 .pytest_cache/
 .ruff_cache/
+.cache/
 .openidea/
 .vscode/
 .idea/

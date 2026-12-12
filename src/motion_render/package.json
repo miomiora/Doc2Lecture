@@ -1,10 +1,21 @@
 {
   "name": "doc2lecture-motion-render",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
+  "description": "Lean native Remotion renderer for Doc2Lecture interactive whiteboard teaching animations.",
   "scripts": {
-    "start": "node server/server.mjs",
-    "doctor": "node workbuddy/scripts/wb.mjs doctor"
+    "doctor": "node runner.mjs doctor",
+    "render": "node runner.mjs render"
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.484",
+    "@remotion/layout-utils": "4.0.484",
+    "@remotion/paths": "4.0.484",
+    "@remotion/renderer": "4.0.484",
+    "esbuild": "^0.25.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
+    "remotion": "4.0.484"
   }
 }

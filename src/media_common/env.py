@@ -158,7 +158,7 @@ def find_node() -> str | None:
 
 def find_npm() -> str | None:
     """Locate an npm executable matching PATH or alongside `find_node()`."""
-    names = ("npm.cmd", "npm") if os.name == "nt" else ("npm",)
+    names = ("npm.cmd", "npm.exe", "npm") if os.name == "nt" else ("npm",)
     for name in names:
         found = shutil.which(name)
         if found:
