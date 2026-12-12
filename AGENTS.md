@@ -8,7 +8,7 @@
 
 **Doc2Lecture** is a deterministic DAG pipeline that converts technical books/docs (PDF, Markdown, plain text) into 1080p teaching videos (`Stage 1 → Stage 2 → Stage 3 → Stage 4`), served through a single-process FastAPI Web Studio (`d2l ui`, default `127.0.0.1:8765`) and Typer CLI (`d2l`).
 
-All local media engines (Qwen3-TTS, Qwen3-ASR/ForcedAligner, Playwright Chrome, Remotion workbuddy CLI, FFmpeg) run **in-process or via on-demand subprocesses** through `LocalMediaRuntime` — there are **no background media microservices or extra ports**.
+All local media engines (Qwen3-TTS, Qwen3-ASR/ForcedAligner, Playwright Chrome, native Remotion runner, FFmpeg) run **in-process or via on-demand subprocesses** through `LocalMediaRuntime` — there are **no background media microservices or extra ports**.
 
 ## 2. Development & Verification Commands
 
@@ -42,7 +42,7 @@ All local media engines (Qwen3-TTS, Qwen3-ASR/ForcedAligner, Playwright Chrome, 
   - `stage2_script.py` (B1 material pack → B2 script writer → B3 unified/dual audit & revision loop)
   - `stage3_audio_storyboard.py` (C1 audio-first TTS/ASR/alignment → C2 `fast`/`pro` storyboard → C3 timeline + SRT compile)
   - `stage4_production.py` (D1 per-asset SVG/HTML/Remotion generation + deterministic title/summary card templates + repair & static SVG fallback → D2 FFmpeg compose → D3 Media QA & probe frames)
-- `compilers/` — `pdf_parser.py`, `material_builder.py`, `timeline_compiler.py`, `visual_templates.py` (0-token whiteboard templates + `inject_d2l_stage_runtime`)
+- `compilers/` — `pdf_parser.py`, `material_builder.py`, `timeline_compiler.py`, `visual_templates.py` (0-token whiteboard templates + `inject_d2l_stage_runtime`), `remotion_kit/` (clean-room `d2l-kit` core + 8 interactive teaching motion cards)
 - `engine/` — `state.py` (`ProjectStatus`, `LessonStatus`, SHA256 cache, local-tz ISO timestamps), `gates.py` (hard validators), `batch_queue.py` (`BatchQueueState`, disk check, `is_cuda_oom_or_gpu_fatal_error`), `observability.py` (`llm_audit.jsonl`, `llm_usage.json`, `runtime_heartbeat.json`, `incidents.jsonl`, RMB cost estimator), `watchdog.py`, `exporter.py`
 - `prompts.py` & `schemas/stage1..4.py` — all LLM prompts and Pydantic I/O contracts
 - `server/app.py` — FastAPI routes, `/api/settings` global sync, `_run_project_lessons_auto` batch runner, auto-resume lifespan
@@ -55,7 +55,7 @@ All local media engines (Qwen3-TTS, Qwen3-ASR/ForcedAligner, Playwright Chrome, 
 - `asr_service/` (`app.py`, `online.py`) — local Qwen3-ASR + ForcedAligner (unloads VRAM after run) + online/disabled ASR
 - `audio_processing/app.py` — per-paragraph TTS caching, `-16 LUFS` loudness norm, 48kHz PCM concat, ASR verify & alignment
 - `visual_render/` — Playwright local Chrome pool, zero-external-URL interception, DOM 6-item anti-collision/overflow/contrast audit
-- `motion_render/` — vendored `workbuddy` Remotion CLI (`node workbuddy/scripts/bin/wb.mjs`)
+- `motion_render/` — lean native Remotion 4.x runner (`node src/motion_render/runner.mjs`, shared `_studio` webpack cache, direct local `services_data/fonts/` mount, pre-render DOM 6-item layout audit)
 - `video_production/` — FFmpeg image/frames/video composition, zero-drift `xfade`, theme-adaptive borderless ASS subtitles
 - `media_qa/` & `media_common/` — ffprobe QA, frame extraction, sandboxed path resolution, font/Chrome/FFmpeg discovery
 

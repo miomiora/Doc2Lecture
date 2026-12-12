@@ -170,7 +170,7 @@ def _get_global_audio_lock() -> asyncio.Lock:
 
 
 def _stage_d2l_remotion_kit(proj_dir: Path) -> None:
-    """Copy clean-room Doc2Lecture whiteboard Remotion kit (`./d2l-kit`) into a workbuddy project dir."""
+    """Copy clean-room Doc2Lecture whiteboard Remotion kit (`./d2l-kit`) into a Remotion project dir."""
     kit_src = Path(__file__).resolve().parent.parent / "compilers" / "remotion_kit"
     if not kit_src.is_dir():
         return
@@ -229,7 +229,7 @@ class LocalMediaRuntime:
                 pass
 
     async def check_all_health(self) -> dict[str, tuple[bool, str]]:
-        """Inspect local binaries, fonts, Chrome, Node/workbuddy, and active (local/online) TTS & ASR config."""
+        """Inspect local binaries, fonts, Chrome, Node/Remotion, and active (local/online) TTS & ASR config."""
         results: dict[str, tuple[bool, str]] = {}
 
         ffmpeg_bin = find_ffmpeg()

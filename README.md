@@ -104,10 +104,10 @@ Copy-Item .env.example .env
 # 3. 下载本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重到 models/（若全部使用线上 TTS/ASR 可跳过）
 uv run python scripts/download_models.py
 
-# 4. 体检并一键补齐缺失的基础运行组件（FFmpeg / 浏览器 / 开源字体 / Pro 模式 Remotion Node 依赖）
+# 4. 体检并一键补齐缺失的基础运行组件（FFmpeg / 浏览器 / 开源字体 / Pro 模式原生 Remotion 依赖）
 uv run d2l check-env --install-runtime
-# 也可手动安装 Pro 模式 Remotion 引擎依赖：
-# cd src/motion_render/workbuddy/scripts && npm install --omit=dev
+# 也可手动安装 Pro 模式原生 Remotion 引擎依赖：
+# npm --prefix src/motion_render install --omit=dev
 ```
 
 ---
@@ -155,7 +155,7 @@ uv run d2l status react_demo
 
 ## 致谢（Acknowledgements）
 
-- **动效渲染引擎与视觉动效风格**：本项目中 Pro 模式的 Remotion 动效渲染能力及核心动效视觉效果深度借鉴并集成了开源项目 **[fourzkw/dsh-drawai](https://github.com/fourzkw/dsh-drawai)**（MIT License，源码及完整第三方许可声明保留于 `src/motion_render/workbuddy/LICENSE`），特此向原作者表示诚挚感谢！
+- **原生 Remotion 交互动效引擎与历史致谢**：Pro 模式的复杂交互式教学动效现基于官方 [Remotion](https://www.remotion.dev/) SDK（`@remotion/bundler`、`@remotion/renderer`、`@remotion/paths`、`@remotion/layout-utils`，遵循 Remotion License，个人及 ≤3 人团队免费商用，≥4 人企业商用请参见 Remotion 官方授权条款）与 Doc2Lecture 自研 `d2l-kit` 八大交互教学动效组件库原生构建，内置共享打包缓存与渲染前 DOM 6 项防碰撞审计。项目早期版本的 Remotion 动效工程思路曾受开源项目 **[fourzkw/dsh-drawai](https://github.com/fourzkw/dsh-drawai)**（MIT License）启发，现已全面重构去耦并移除其 vendored 源码，仍谨向原作者表示诚挚感谢！
 - **本地语音合成与词级对齐**：基于通义千问开源模型 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)、[Qwen3-ASR 与 Qwen3-ForcedAligner](https://github.com/QwenLM/Qwen3-ASR)。
 - **开源字体**：全链路画面排版与无底框字幕采用 SIL Open Font License 1.1 开源字体 `Noto Sans SC`、`Inter` 与 `JetBrains Mono`。
 

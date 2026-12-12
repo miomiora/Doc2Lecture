@@ -29,7 +29,7 @@
 | **本地 ASR & 强制对齐 (GPU)** | `src/asr_service/` | 进程内直调（用完即卸载显存） | `Qwen3-ASR-0.6B` 转写校核 + `Qwen3-ForcedAligner-0.6B` 逐词毫秒绝对时间戳对齐 |
 | **音频流水线** | `src/audio_processing/` | 进程内直调 + `ffmpeg` | 分段 TTS → `-16 LUFS` 响度归一 → 48kHz PCM 采样级精确拼接 → 削波/静音检测 → ASR 术语核对 → 逐词对齐 |
 | **静态与帧序列渲染** | `src/visual_render/` | Playwright 本机 Chrome 复用池（任务后关闭） | SVG → 1080p PNG、HTML `window.renderAt(seconds)` → PNG 帧序列、零外链拦截、DOM 6 项防穿模检测 |
-| **Remotion 动效引擎** | `src/motion_render/` | 直接子进程 `node workbuddy/scripts/wb.mjs`（串行锁） | Pro 模式高阶动效组件 `scene.tsx` 建工程、渲染 MP4 与关键帧探测 |
+| **Remotion 动效引擎** | `src/motion_render/` | 原生 Node 渲染器 `node src/motion_render/runner.mjs`（串行锁 + 共享打包缓存） | Pro 模式复杂交互动效（时序泳道/代码追踪/管线/曲线等）esbuild 预检、DOM 6 项防碰撞预审与 BT.709 MP4 渲染 |
 | **视频合成与字幕烧录** | `src/video_production/` | 进程内直调 + `ffmpeg` | 时间轴硬校验、image/frames/video 混编、零漂移 `xfade` 转场、主题自适应无底框开源字体 ASS 字幕 |
 | **客观质检与抽帧** | `src/media_qa/` | 进程内直调 + `ffprobe` / `ffmpeg` | 流规格与解码验证、静帧/静音/削波检测、镜头首/中/尾与定间隔关键帧抽取 |
 
@@ -49,14 +49,14 @@ Doc2Lecture/
 ├── models/                              # 本地 Qwen3-TTS / Qwen3-ASR / Qwen3-ForcedAligner 权重
 ├── services_data/
 │   ├── fonts/                           # 离线开源字体（Noto Sans SC / Subtitle Medium / Inter / JetBrains Mono）
-│   └── motion-render/                   # Remotion workbuddy 临时工程缓存
+│   └── motion-render/                   # 原生 Remotion 共享打包缓存 (_studio/)
 ├── src/
 │   ├── doc2lecture/                     # 核心编排、CLI (`d2l`)、Stage 1~4、编译器、Web 后端 (`server/`)
 │   ├── tts_service/                     # 本地 GPU TTS 引擎
 │   ├── asr_service/                     # 本地 GPU ASR & ForcedAligner 引擎
 │   ├── audio_processing/                # 音频流水线与核验
 │   ├── visual_render/                   # Playwright 渲染与 DOM 防穿模审计
-│   ├── motion_render/                   # Remotion workbuddy 封装
+│   ├── motion_render/                   # 原生 Remotion 4.x 渲染器与 DOM 防碰撞预审
 │   ├── video_production/                # FFmpeg 合成与主题自适应 ASS 字幕
 │   ├── media_qa/                        # 客观质检与关键帧抽取
 │   └── media_common/                    # 路径沙箱、FFmpeg/Chrome/字体发现与主题色读取
@@ -137,5 +137,5 @@ Doc2Lecture/
   - 结合真实音频时长与词级时间戳，按句子边界切分镜头，产出全静态 SVG 规格（`asset_type="svg"`）。
   - 逐资产生成 1920×1080 护眼白板 SVG → 静态语法与开源字体校验 → Playwright 离线渲染 PNG + DOM 6 项防穿模检测 → 失败自动带报错信息局部自修复。
 - **`pro` 动效模式（已完整实现）**：
-  - 在同一节课内按镜头教学语义混编 `svg`、`html_anim`（确定性 `window.renderAt(seconds)` 30fps PNG 帧序列）与 `remotion_motion`（直接调用本地 `workbuddy` Remotion CLI 渲染动态 MP4）。
+  - 在同一节课内按镜头教学语义混编 `svg`、`html_anim`（确定性 `window.renderAt(seconds)` 30fps PNG 帧序列）与 `remotion_motion`（直接调用原生 `src/motion_render/runner.mjs` 与 `d2l-kit` 渲染复杂交互动效 MP4）。
   - 所有动态镜头均绑定强制对齐的口播关键时间锚点（秒级节奏节拍），确保画面元素出现时机与老师口播内容精确同步，并在 Stage 4 支持单镜头查看源码、手动编辑重渲或 AI 定向重绘。

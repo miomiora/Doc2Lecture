@@ -1117,7 +1117,7 @@ export function SettingsView({ env, onRefreshEnv, onTrackJob }: SettingsViewProp
                   />
                   <div className="card-sub">
                     将自动安装便携版 FFmpeg 到 <span className="mono">services_data/bin/</span>、补齐 Playwright Chromium 与开源字体到{' '}
-                    <span className="mono">services_data/fonts/</span>，并按需为 <span className="mono">workbuddy/scripts</span> 安装 Remotion Node 依赖，无需管理员权限或修改系统 PATH。
+                    <span className="mono">services_data/fonts/</span>，并按需为 <span className="mono">src/motion_render</span> 安装原生 Remotion 依赖，无需管理员权限或修改系统 PATH。
                   </div>
                 </Card>
               )}

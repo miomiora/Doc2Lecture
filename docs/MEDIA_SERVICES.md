@@ -19,7 +19,7 @@
 | `asr` / `align` | `src/asr_service` | Python + CUDA | ModelScope `Qwen/Qwen3-ASR-0.6B` 转写校核 + `Qwen/Qwen3-ForcedAligner-0.6B` 逐词毫秒绝对时间对齐 |
 | `audio` | `src/audio_processing` | `tts` + `asr` + `ffmpeg` | `run_local_audio_pipeline`：分段 TTS → `-16 LUFS` 响度归一 → 48kHz PCM 采样级精确拼接 → 削波/静音检测 → ASR 术语校核 → 词级强制对齐 |
 | `render` | `src/visual_render` | Playwright + 本机 Chrome | `render_svg_to_png` / `render_html_to_frames`：复用无头 Chrome、拦截全部外网请求、执行 DOM 6 项防穿模布局审计、`window.renderAt(seconds)` 确定性抽帧 |
-| `motion` | `src/motion_render` | Node.js + Remotion (`workbuddy`) | Pro 模式动效渲染，通过全局串行锁直接调用 `node src/motion_render/workbuddy/scripts/wb.mjs` 完成建工程、渲染 MP4 与关键帧探测 |
+| `motion` | `src/motion_render` | Node.js + 原生 Remotion 4.x (`runner.mjs`) | Pro 模式复杂交互动效渲染，通过全局串行锁调用 `node src/motion_render/runner.mjs`，支持 esbuild 预检、共享 `_studio` 缓存、本地字体挂载、渲染前 DOM 6 项碰撞与字幕安全区预审 |
 | `video` | `src/video_production` | `ffmpeg` + `libass` | `compose_video_sync`：时间轴硬校验、image/frames/video 混编、零漂移 `xfade` 转场、开源字体主题自适应无底框 ASS 字幕烧录或软字幕封装 |
 | `qa` | `src/media_qa` | `ffprobe` + `ffmpeg` | `validate_media_sync` / `extract_frames_sync`：分辨率/帧率/编码验收、全量解码检查、静帧/静音/削波检测、镜头首中尾与定间隔抽帧 |
 
@@ -37,7 +37,7 @@
   - `NotoSansSC-VF.ttf`（画面排版主字体）
   - `NotoSansSC-Subtitle-Medium.ttf`（专供 Windows `libass` 的静态 Medium 500 字重字体，家族名 `Noto Sans SC Subtitle`，避免 Variable Font 在 `libass` 中退化为 Thin 100 细体）
   - `Inter` / `JetBrains Mono`（英文字体与代码等宽字体）
-- **本地动效临时缓存**：`services_data/motion-render/`
+- **原生 Remotion 共享打包缓存**：`services_data/motion-render/_studio/`
 
 ---
 
