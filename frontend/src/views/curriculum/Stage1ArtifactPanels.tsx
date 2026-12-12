@@ -916,7 +916,7 @@ export function A4AuditPanel({
                             icon={<Sparkles size={13} />}
                             onClick={() => openReviseModal(iss)}
                           >
-                            选择知识点并局部修订
+                            {primaryTargetLesson ? '选择知识点并局部修订' : '修订模块/章节标题'}
                           </Button>
                           {iss.issue_id && (
                             <Button

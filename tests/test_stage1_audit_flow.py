@@ -29,13 +29,22 @@ from doc2lecture.schemas.stage1 import (
     LessonPlanItem,
 )
 from doc2lecture.server.app import (
+    _ChapterMetaUpdate,
+    _ModuleMetaUpdate,
+    _StructureMetaPatch,
+    _apply_structure_meta_patch_to_plan,
     _group_audit_issues_by_lessons,
+    _group_meta_issues_by_modules,
     _replace_lessons_in_plan,
     _stage1_progress_from_message,
     _sync_audit_verdict_from_issues,
 )
 from doc2lecture.server.jobs import JobManager, JobRecord
-from doc2lecture.stages.stage1_curriculum import run_stage1_curriculum, run_stage1_curriculum_audit
+from doc2lecture.stages.stage1_curriculum import (
+    _deduplicate_plan_chapter_metadata,
+    run_stage1_curriculum,
+    run_stage1_curriculum_audit,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -559,3 +568,99 @@ def test_group_audit_issues_merges_overlapping_lessons_and_syncs_verdict(tmp_pat
     assert report.verdict == AuditVerdict.PASS
     assert report.is_passed is True
     assert ProjectStatus.load(pdir).current_stage == "stage1_completed_awaiting_approval"
+
+
+def test_deduplicate_plan_chapter_metadata_and_meta_issue_patching() -> None:
+    plan = CurriculumPlan(
+        course_id="C10",
+        course_title="T",
+        source_book="B",
+        modules=[
+            CurriculumModule(
+                module_id="M18",
+                module_title="协作基础",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CH-010",
+                        chapter_title="第10章 多 Agent 协作 (Part 1)：分类维度",
+                        lessons=[LessonPlanItem(lesson_id="L161", lesson_title="A", knowledge_points=["KP-CH010-001"])],
+                    )
+                ],
+            ),
+            CurriculumModule(
+                module_id="M19",
+                module_title="协作工程",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CH-010",
+                        chapter_title="第10章 多 Agent 协作 (Part 1)：协作模式工程",
+                        lessons=[LessonPlanItem(lesson_id="L167", lesson_title="B", knowledge_points=["KP-CH010-012"])],
+                    )
+                ],
+            ),
+            CurriculumModule(
+                module_id="M20",
+                module_title="失败治理",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CH-010",
+                        chapter_title="第10章 多 Agent 协作（Part 2）：失败治理",
+                        lessons=[LessonPlanItem(lesson_id="L174", lesson_title="C", knowledge_points=["KP-CH010-027"])],
+                    )
+                ],
+            ),
+        ],
+    )
+
+    # 1. Module/chapter-level audit issue like AUD-R2-006 matches M18/M19/M20 instead of skipping
+    iss_meta = AuditIssue(
+        issue_id="AUD-R2-006",
+        severity=Severity.MINOR,
+        issue_type="curriculum_structure_error",
+        description="M18/M19 重复使用 Part 1",
+        target_ids=["M18", "M19", "M20"],
+        recommended_action="更新为 Part 1/2/3",
+    )
+    iss_orphan = AuditIssue(
+        issue_id="AUD-R2-999",
+        severity=Severity.SUGGESTION,
+        issue_type="curriculum_structure_error",
+        description="未知目标",
+        target_ids=["M99"],
+    )
+    meta_groups, truly_unmatched = _group_meta_issues_by_modules([iss_meta, iss_orphan], plan)
+    assert len(meta_groups) == 1
+    assert [i.issue_id for i in meta_groups[0][0]] == ["AUD-R2-006"]
+    assert meta_groups[0][1] == ["M18", "M19", "M20"]
+    assert [i.issue_id for i in truly_unmatched] == ["AUD-R2-999"]
+
+    # 2. Structural meta patch updates only allowed modules/chapters and leaves lessons untouched
+    patch = _StructureMetaPatch(
+        module_updates=[
+            _ModuleMetaUpdate(
+                module_id="M19",
+                chapters=[_ChapterMetaUpdate(chapter_index=0, chapter_id="CH-010-P2", chapter_title="第10章 多 Agent 协作 (Part 2)：协作模式工程")],
+            ),
+            _ModuleMetaUpdate(
+                module_id="M20",
+                chapters=[_ChapterMetaUpdate(chapter_index=0, chapter_id="CH-010-P3", chapter_title="第10章 多 Agent 协作 (Part 3)：失败治理")],
+            ),
+        ],
+        change_summary="修正 M19/M20 章节 Part 编号",
+    )
+    touched = _apply_structure_meta_patch_to_plan(plan, {"M18", "M19", "M20"}, patch)
+    assert touched == ["M19", "M20"]
+    assert plan.modules[1].chapters[0].chapter_title == "第10章 多 Agent 协作 (Part 2)：协作模式工程"
+    assert plan.modules[2].chapters[0].chapter_id == "CH-010-P3"
+    assert [l.lesson_id for l in plan.modules[1].chapters[0].lessons] == ["L167"]
+
+    # 3. Deterministic A3 deduplicator fixes repeated CH-010 and duplicate (Part 1) tags upfront
+    plan.modules[1].chapters[0].chapter_id = "CH-010"
+    plan.modules[1].chapters[0].chapter_title = "第10章 多 Agent 协作 (Part 1)：协作模式工程"
+    plan.modules[2].chapters[0].chapter_id = "CH-010"
+    plan.modules[2].chapters[0].chapter_title = "第10章 多 Agent 协作（Part 2）：失败治理"
+    _deduplicate_plan_chapter_metadata(plan)
+    assert [m.chapters[0].chapter_id for m in plan.modules] == ["CH-010-P1", "CH-010-P2", "CH-010-P3"]
+    assert "(Part 1/3)" in plan.modules[0].chapters[0].chapter_title
+    assert "(Part 2/3)" in plan.modules[1].chapters[0].chapter_title
+    assert "(Part 3/3)" in plan.modules[2].chapters[0].chapter_title

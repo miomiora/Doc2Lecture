@@ -648,6 +648,27 @@ def _renumber_modules_and_lessons(
     return out_mods, lid_map
 
 
+_PART_TAG_RE = re.compile(r"[（(]\s*Part\s*\d+(?:\s*/\s*\d+)?\s*[）)]", re.IGNORECASE)
+
+
+def _deduplicate_plan_chapter_metadata(plan: CurriculumPlan) -> None:
+    """Ensure split chapters across modules have unique chapter_ids and consistent Part numbering."""
+    groups: dict[str, list[CurriculumChapter]] = {}
+    for mod in plan.modules:
+        for ch in mod.chapters:
+            cid = (ch.chapter_id or "").strip()
+            if cid:
+                groups.setdefault(cid, []).append(ch)
+    for cid, chs in groups.items():
+        if len(chs) <= 1:
+            continue
+        total = len(chs)
+        for idx, ch in enumerate(chs, start=1):
+            ch.chapter_id = f"{cid}-P{idx}"
+            if ch.chapter_title and _PART_TAG_RE.search(ch.chapter_title):
+                ch.chapter_title = _PART_TAG_RE.sub(f"(Part {idx}/{total})", ch.chapter_title, count=1)
+
+
 def _merge_dependency_graphs(
     graphs: list[KnowledgeDependencyGraph],
     valid_kp_ids: set[str],
@@ -2037,6 +2058,7 @@ async def run_stage1_curriculum(
                 )
                 dep_graph = _merge_dependency_graphs(all_graphs, seen_kp_ids)
 
+            _deduplicate_plan_chapter_metadata(plan)
             _backfill_plan_source_mapping(plan, master)
             _normalize_plan_prerequisites(plan, master)
             coverage, gate_errors = compute_and_validate_curriculum(master, dep_graph, plan)

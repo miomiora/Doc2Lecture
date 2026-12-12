@@ -409,6 +409,84 @@ def _group_audit_issues_by_lessons(
     return ordered_groups, unmatched
 
 
+def _resolve_target_module_ids(raw_targets: set[str], plan: CurriculumPlan) -> list[str]:
+    """Return module_ids in plan order matching any module_id or chapter_id in raw_targets."""
+    if not raw_targets:
+        return []
+    matched: list[str] = []
+    for mod in plan.modules:
+        if mod.module_id in raw_targets or any(ch.chapter_id in raw_targets for ch in mod.chapters):
+            matched.append(mod.module_id)
+    return matched
+
+
+def _group_meta_issues_by_modules(
+    issues: list[AuditIssue],
+    plan: CurriculumPlan,
+) -> tuple[list[tuple[list[AuditIssue], list[str]]], list[AuditIssue]]:
+    """Cluster module/chapter-level metadata issues that touch overlapping modules."""
+    mod_rank = {m.module_id: idx for idx, m in enumerate(plan.modules)}
+    groups: list[tuple[list[AuditIssue], set[str]]] = []
+    truly_unmatched: list[AuditIssue] = []
+
+    for iss in issues:
+        mids = _resolve_target_module_ids(set(iss.target_ids), plan)
+        if not mids:
+            truly_unmatched.append(iss)
+            continue
+        mid_set = set(mids)
+        overlapping = [idx for idx, (_, g_mids) in enumerate(groups) if g_mids & mid_set]
+        if not overlapping:
+            groups.append(([iss], mid_set))
+        else:
+            primary = overlapping[0]
+            merged_issues: list[AuditIssue] = []
+            merged_mids = set(mid_set)
+            for idx in overlapping:
+                merged_issues.extend(groups[idx][0])
+                merged_mids |= groups[idx][1]
+            merged_issues.append(iss)
+            groups[primary] = (merged_issues, merged_mids)
+            for idx in reversed(overlapping[1:]):
+                groups.pop(idx)
+
+    ordered = [
+        (g_iss, sorted(g_mids, key=lambda mid: mod_rank.get(mid, 10**9)))
+        for g_iss, g_mids in groups
+    ]
+    return ordered, truly_unmatched
+
+
+def _apply_structure_meta_patch_to_plan(
+    plan: CurriculumPlan,
+    allowed_module_ids: set[str],
+    patch: _StructureMetaPatch,
+) -> list[str]:
+    """Safely update module_title / chapter_id / chapter_title on matched modules without touching lessons."""
+    mod_by_id = {m.module_id: m for m in plan.modules}
+    touched: list[str] = []
+    for upd in patch.module_updates:
+        if upd.module_id not in allowed_module_ids or upd.module_id not in mod_by_id:
+            continue
+        mod = mod_by_id[upd.module_id]
+        changed = False
+        if upd.module_title and upd.module_title.strip():
+            mod.module_title = upd.module_title.strip()
+            changed = True
+        for ch_upd in upd.chapters:
+            if 0 <= ch_upd.chapter_index < len(mod.chapters):
+                ch = mod.chapters[ch_upd.chapter_index]
+                if ch_upd.chapter_id and ch_upd.chapter_id.strip():
+                    ch.chapter_id = ch_upd.chapter_id.strip()
+                    changed = True
+                if ch_upd.chapter_title and ch_upd.chapter_title.strip():
+                    ch.chapter_title = ch_upd.chapter_title.strip()
+                    changed = True
+        if changed:
+            touched.append(mod.module_id)
+    return touched
+
+
 def _sync_audit_verdict_from_issues(audit: AuditReport, pdir: Path | None = None) -> None:
     """Keep verdict & project_status aligned when blocking issues are resolved or reopened."""
     blocking = audit.blocking_issues
@@ -470,6 +548,23 @@ class UpdateAuditIssueStatusRequest(BaseModel):
 
 class _SurgicalLessonPatch(BaseModel):
     replacement_lessons: list[LessonPlanItem] = Field(min_length=1)
+    change_summary: str = ""
+
+
+class _ChapterMetaUpdate(BaseModel):
+    chapter_index: int = Field(ge=0)
+    chapter_id: str | None = None
+    chapter_title: str | None = None
+
+
+class _ModuleMetaUpdate(BaseModel):
+    module_id: str
+    module_title: str | None = None
+    chapters: list[_ChapterMetaUpdate] = Field(default_factory=list)
+
+
+class _StructureMetaPatch(BaseModel):
+    module_updates: list[_ModuleMetaUpdate] = Field(default_factory=list)
     change_summary: str = ""
 
 
@@ -2688,7 +2783,78 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 les.lesson_id for _, _, les in all_lessons if sel_set.intersection(les.knowledge_points)
             ]
         if not target_lids:
-            raise RuntimeError(f"未能为建议 {issue_id} 定位到目标课时。")
+            raw_targets = set(target_lesson_ids) | (set(issue_obj.target_ids) if issue_obj else set())
+            matched_mod_ids = _resolve_target_module_ids(raw_targets, plan)
+            if not matched_mod_ids:
+                raise RuntimeError(f"未能为建议 {issue_id} 定位到目标课时或模块/章节。")
+
+            mod_snapshots = []
+            for mod in plan.modules:
+                if mod.module_id not in matched_mod_ids:
+                    continue
+                mod_snapshots.append(
+                    {
+                        "module_id": mod.module_id,
+                        "module_title": mod.module_title,
+                        "chapters": [
+                            {
+                                "chapter_index": c_idx,
+                                "chapter_id": ch.chapter_id,
+                                "chapter_title": ch.chapter_title,
+                                "lesson_ids": [l.lesson_id for l in ch.lessons],
+                            }
+                            for c_idx, ch in enumerate(mod.chapters)
+                        ],
+                    }
+                )
+
+            job.log(
+                f"{step_prefix}正在调用大模型修订模块/章节标题与标识 {issue_id}（目标 {', '.join(matched_mod_ids)}）...",
+                stage="a4_revise",
+                progress=min(98, base_progress + int(span_progress * 0.25)),
+            )
+            meta_system = (
+                "你是技术课程大纲结构编辑助手。根据审计建议，仅修订指定模块的 module_title 或其下章节的 "
+                "chapter_id / chapter_title（通过 chapter_index 定位），不得删改任何课时或编造不存在的 module_id。"
+            )
+            meta_prompt = (
+                f"审计意见编号：{issue_id}\n"
+                f"原始审计描述：{issue_obj.description if issue_obj else '用户发起模块/章节结构修订'}\n"
+                f"修改指令：\n{instruction}\n\n"
+                f"待修订模块与章节元数据：\n{json.dumps(mod_snapshots, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            with audit_context(project_dir=pdir, stage="stage1_revise", step_id="A4_structure_meta_revise"):
+                meta_patch = await llm.complete_structured(
+                    role="curriculum_architect",
+                    system_prompt=meta_system,
+                    user_prompt=meta_prompt,
+                    response_model=_StructureMetaPatch,
+                )
+
+            touched_mods = _apply_structure_meta_patch_to_plan(plan, set(matched_mod_ids), meta_patch)
+            cov, errs = compute_and_validate_curriculum(master, dep, plan)
+            plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+            (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
+            (s1_dir / "curriculum_outline.md").write_text(render_curriculum_outline_md(plan, cov), encoding="utf-8")
+
+            if audit:
+                resolve_ids = set(extra_resolved_issue_ids or [])
+                if issue_obj:
+                    resolve_ids.add(issue_obj.issue_id)
+                if resolve_ids:
+                    for iss_item in audit.issues:
+                        if iss_item.issue_id in resolve_ids:
+                            iss_item.status = "resolved"
+                    _sync_audit_verdict_from_issues(audit, pdir)
+                    audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+
+            summary = meta_patch.change_summary or f"已更新模块/章节元数据：{', '.join(touched_mods or matched_mod_ids)}"
+            job.log(
+                f"{step_prefix}✓ {issue_id} 模块/章节元数据修订落盘：{summary}",
+                stage="a4_revise",
+                progress=min(98, base_progress + span_progress),
+            )
+            return touched_mods or matched_mod_ids, summary, errs
 
         primary_lid = target_lids[0]
         target_set = set(target_lids)
@@ -2999,24 +3165,26 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 else [i for i in audit.issues if i.status == "open"]
             )
 
-            grouped, unmatched = _group_audit_issues_by_lessons(targets, plan)
+            lesson_groups, non_lesson = _group_audit_issues_by_lessons(targets, plan)
+            meta_groups, unmatched = _group_meta_issues_by_modules(non_lesson, plan)
             for um in unmatched:
-                job.log(f"跳过 {um.issue_id}（章节/模块级建议，未定位到具体课时）", stage="a4_revise")
+                job.log(f"跳过 {um.issue_id}（未定位到具体课时或模块/章节）", stage="a4_revise")
 
-            total_steps = len(grouped) + (1 if req.re_audit_after else 0)
+            all_groups = [*lesson_groups, *meta_groups]
+            total_steps = len(all_groups) + (1 if req.re_audit_after else 0)
             revise_budget = 75 if req.re_audit_after else 90
             revised_issue_ids: list[str] = []
 
-            if len(grouped) < len(targets) - len(unmatched):
+            if len(all_groups) < len(targets) - len(unmatched):
                 job.log(
-                    f"已将 {len(targets) - len(unmatched)} 条待修订建议按目标课时合并为 {len(grouped)} 组，避免同课反复改写冲突。",
+                    f"已将 {len(targets) - len(unmatched)} 条待修订建议按目标范围合并为 {len(all_groups)} 组，避免重复改写冲突。",
                     stage="a4_revise",
                     progress=5,
                 )
 
-            for idx, (grp_issues, grp_lids) in enumerate(grouped, start=1):
-                base_p = 5 + round((idx - 1) * revise_budget / max(1, len(grouped)))
-                span_p = max(1, round(revise_budget / max(1, len(grouped))))
+            for idx, (grp_issues, grp_targets) in enumerate(all_groups, start=1):
+                base_p = 5 + round((idx - 1) * revise_budget / max(1, len(all_groups)))
+                span_p = max(1, round(revise_budget / max(1, len(all_groups))))
                 grp_issue_ids = [i.issue_id for i in grp_issues]
                 grp_label = "+".join(grp_issue_ids)
                 merged_kps = list(dict.fromkeys(kid for i in grp_issues for kid in i.related_knowledge_ids))
@@ -3024,7 +3192,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                     instr = grp_issues[0].recommended_action.strip() or grp_issues[0].description.strip()
                 else:
                     lines = [
-                        "以下多条审计意见涉及相同或关联课时，请统筹一次性修订，避免重复拆课或互相冲突："
+                        "以下多条审计意见涉及相同或关联目标，请统筹一次性修订，避免重复拆课或互相冲突："
                     ]
                     for gi in grp_issues:
                         act = gi.recommended_action.strip() or gi.description.strip()
@@ -3042,7 +3210,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                         issue_id=grp_label,
                         selected_knowledge_ids=merged_kps,
                         instruction=instr,
-                        target_lesson_ids=grp_lids,
+                        target_lesson_ids=grp_targets,
                         job=job,
                         step_prefix=f"[{idx}/{total_steps}] ",
                         base_progress=base_p,
@@ -3071,7 +3239,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 new_issue_cnt = len(new_audit.issues)
 
             scope_label = "阻断项" if req.only_blocking else "建议"
-            msg = f"已完成修订 {len(revised_issue_ids)}/{len(targets)} 条{scope_label}（合并为 {len(grouped)} 次调用）"
+            msg = f"已完成修订 {len(revised_issue_ids)}/{len(targets)} 条{scope_label}（合并为 {len(all_groups)} 次调用）"
             if re_audit_verdict:
                 msg += f"，A4 复审结论：{re_audit_verdict}（{new_issue_cnt} 条意见）"
             elif not audit.blocking_issues:
@@ -3079,7 +3247,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             job.log(f"✓ {msg}", stage="a4_reaudit" if req.re_audit_after else "a4_revise", progress=100)
             return {
                 "revised_count": len(revised_issue_ids),
-                "group_count": len(grouped),
+                "group_count": len(all_groups),
                 "re_audit_verdict": re_audit_verdict,
                 "message": msg,
             }
