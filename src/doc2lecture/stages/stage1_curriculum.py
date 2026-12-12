@@ -245,13 +245,16 @@ def build_curriculum_audit_prompt(
     round_idx: int,
     *,
     reaudit_note: str = "",
+    global_outline_note: str = "",
 ) -> str:
     """Build Stage 1 A4 audit prompt with static KP table FIRST so multi-round audits hit KV prefix cache."""
     cov_compact = json.dumps(coverage.model_dump(), ensure_ascii=False, separators=(",", ":"))
     plan_compact = format_curriculum_plan_for_audit(plan)
+    extra_ctx = f"{global_outline_note}\n\n" if global_outline_note else ""
     return (
         f"知识点主表（共 {master.total_count} 项）：\n{kp_payload_text}\n\n"
         f"当前轮次：第 {round_idx} 轮{reaudit_note}\n"
+        f"{extra_ctx}"
         f"程序实算覆盖率报告：\n{cov_compact}\n\n"
         f"待审课程规划：\n{plan_compact}"
     )
@@ -949,8 +952,41 @@ async def run_stage1_curriculum_audit(
         mod_groups.append(cur_grp)
 
     kp_by_id = {kp.knowledge_id: kp for kp in master.knowledge_points}
+    all_plan_cids = {
+        ch.chapter_id for mod in plan.modules for ch in mod.chapters if ch.chapter_id
+    } | {
+        kp_by_id[kid].chapter_id
+        for _, _, les in all_lessons_flat
+        for kid in les.knowledge_points
+        if kid in kp_by_id
+    }
 
-    async def _audit_group(grp_mods: list[CurriculumModule]) -> AuditReport:
+    global_mod_lines: list[str] = []
+    for mod in plan.modules:
+        mod_lids = [les.lesson_id for ch in mod.chapters for les in ch.lessons]
+        mod_cids = list(dict.fromkeys(ch.chapter_id for ch in mod.chapters if ch.chapter_id))
+        span = f"{mod_lids[0]}~{mod_lids[-1]}" if mod_lids else "空"
+        global_mod_lines.append(f"- {mod.module_id}《{mod.module_title}》({','.join(mod_cids)} | {span}, {len(mod_lids)}课)")
+    global_outline_header = (
+        "全书完整模块目录总览（仅供参考，避免跨分片误判缺失；本次仅需审查下方待审分片内的模块）：\n"
+        + "\n".join(global_mod_lines)
+    )
+
+    def _scope_coverage_for_group(g_idx: int, g_cids: set[str]) -> CoverageReport:
+        scoped = coverage.model_copy(deep=True)
+
+        def _keep(kid: str) -> bool:
+            kp = kp_by_id.get(kid)
+            cid = kp.chapter_id if kp else ""
+            if cid in g_cids:
+                return True
+            return g_idx == 0 and (not cid or cid not in all_plan_cids)
+
+        for tier in (scoped.core, scoped.important, scoped.supplementary, scoped.overall):
+            tier.unmapped_ids = [kid for kid in tier.unmapped_ids if _keep(kid)]
+        return scoped
+
+    async def _audit_group(g_idx: int, grp_mods: list[CurriculumModule]) -> AuditReport:
         sub_plan = CurriculumPlan(
             course_id=plan.course_id,
             course_title=plan.course_title,
@@ -961,18 +997,26 @@ async def run_stage1_curriculum_audit(
             kid for _, _, les in sub_plan.iter_lessons() for kid in les.knowledge_points
         }
         sub_kps = [kp_by_id[kid] for kid in sorted(sub_kp_ids) if kid in kp_by_id]
+        g_cids = {ch.chapter_id for m in grp_mods for ch in m.chapters if ch.chapter_id} | {
+            kp.chapter_id for kp in sub_kps
+        }
         sub_master = KnowledgeMaster(
             project_id=project_id,
             total_count=len(sub_kps),
             knowledge_points=sub_kps,
         )
+        grp_mod_ids = ", ".join(m.module_id for m in grp_mods)
         sub_prompt = build_curriculum_audit_prompt(
             master=sub_master,
             kp_payload_text=_format_compact_kp_digest(sub_master),
             plan=sub_plan,
-            coverage=coverage,
+            coverage=_scope_coverage_for_group(g_idx, g_cids),
             round_idx=round_idx,
             reaudit_note=reaudit_note,
+            global_outline_note=(
+                f"{global_outline_header}\n"
+                f"当前分片范围：第 {g_idx + 1}/{len(mod_groups)} 组（仅审 {grp_mod_ids}）"
+            ),
         )
         return await llm.complete_structured(
             role="curriculum_auditor",
@@ -981,7 +1025,7 @@ async def run_stage1_curriculum_audit(
             response_model=AuditReport,
         )
 
-    grp_audits = list(await asyncio.gather(*[_audit_group(g) for g in mod_groups]))
+    grp_audits = list(await asyncio.gather(*[_audit_group(idx, g) for idx, g in enumerate(mod_groups)]))
     return _merge_audit_reports(project_id, round_idx, grp_audits)
 
 

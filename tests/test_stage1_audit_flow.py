@@ -28,7 +28,12 @@ from doc2lecture.schemas.stage1 import (
     KnowledgeSource,
     LessonPlanItem,
 )
-from doc2lecture.server.app import _replace_lessons_in_plan, _stage1_progress_from_message
+from doc2lecture.server.app import (
+    _group_audit_issues_by_lessons,
+    _replace_lessons_in_plan,
+    _stage1_progress_from_message,
+    _sync_audit_verdict_from_issues,
+)
 from doc2lecture.server.jobs import JobManager, JobRecord
 from doc2lecture.stages.stage1_curriculum import run_stage1_curriculum, run_stage1_curriculum_audit
 
@@ -414,9 +419,11 @@ async def test_run_stage1_curriculum_audit_partitions_large_plans() -> None:
     class _PartitionSpyLLM:
         def __init__(self) -> None:
             self.calls = 0
+            self.prompts: list[str] = []
 
-        async def complete_structured(self, *, response_model: type[TModel], **kwargs: Any) -> TModel:
+        async def complete_structured(self, *, response_model: type[TModel], user_prompt: str = "", **kwargs: Any) -> TModel:
             self.calls += 1
+            self.prompts.append(user_prompt)
             return AuditReport(
                 stage="stage1_curriculum",
                 target_id="big_proj",
@@ -435,6 +442,9 @@ async def test_run_stage1_curriculum_audit_partitions_large_plans() -> None:
                 ],
             )  # type: ignore[return-value]
 
+    cov.important.unmapped_ids = ["KP-CH003-020"]
+    cov.overall.unmapped_ids = ["KP-CH003-020"]
+
     spy = _PartitionSpyLLM()
     merged = await run_stage1_curriculum_audit(
         project_id="big_proj",
@@ -448,3 +458,104 @@ async def test_run_stage1_curriculum_audit_partitions_large_plans() -> None:
     assert spy.calls == 3
     assert merged.round_index == 2
     assert [i.issue_id for i in merged.issues] == ["AUDIT-2-1", "AUDIT-2-2", "AUDIT-2-3"]
+    # Every partition sees the global module overview so it won't falsely claim sibling modules are missing
+    assert all("全书完整模块目录总览" in p and "M01" in p and "M03" in p for p in spy.prompts)
+    # Only the CH-003 partition sees KP-CH003-020 in its unmapped_ids (no cross-partition duplicates)
+    unmapped_hits = [p for p in spy.prompts if '"unmapped_ids":["KP-CH003-020"]' in p]
+    assert len(unmapped_hits) == 1
+
+
+def test_group_audit_issues_merges_overlapping_lessons_and_syncs_verdict(tmp_path: Path) -> None:
+    pdir = _setup_minimal_project(tmp_path, "merge_verdict_proj")
+    plan = CurriculumPlan(
+        course_id="C1",
+        course_title="T",
+        source_book="B",
+        modules=[
+            CurriculumModule(
+                module_id="M01",
+                module_title="模块一",
+                chapters=[
+                    CurriculumChapter(
+                        chapter_id="CH-001",
+                        chapter_title="CH1",
+                        lessons=[
+                            LessonPlanItem(lesson_id="L117", lesson_title="A", knowledge_points=["KP-CH007-008"]),
+                            LessonPlanItem(lesson_id="L118", lesson_title="B", knowledge_points=["KP-CH007-009"]),
+                            LessonPlanItem(lesson_id="L155", lesson_title="C", knowledge_points=["KP-CH009-010"]),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    issues = [
+        AuditIssue(
+            issue_id="AUDIT-1-19",
+            severity=Severity.CRITICAL,
+            issue_type="missing_knowledge",
+            description="L117/L118 映射问题",
+            target_ids=["L117", "L118"],
+            related_knowledge_ids=["KP-CH007-008"],
+        ),
+        AuditIssue(
+            issue_id="AUDIT-1-20",
+            severity=Severity.CRITICAL,
+            issue_type="curriculum_structure_error",
+            description="L117 误挂跨章 KP",
+            target_ids=["L117"],
+            related_knowledge_ids=["KP-CH008-008"],
+        ),
+        AuditIssue(
+            issue_id="AUDIT-1-21",
+            severity=Severity.MAJOR,
+            issue_type="dependency_error",
+            description="L117 依赖顺序问题",
+            target_ids=["L117"],
+        ),
+        AuditIssue(
+            issue_id="AUDIT-1-26",
+            severity=Severity.MAJOR,
+            issue_type="dependency_error",
+            description="L155 独立问题",
+            target_ids=["L155"],
+        ),
+        AuditIssue(
+            issue_id="AUDIT-1-33",
+            severity=Severity.MAJOR,
+            issue_type="curriculum_structure_error",
+            description="章节命名问题",
+            target_ids=["CH-010", "M18"],
+        ),
+        AuditIssue(
+            issue_id="AUDIT-1-99",
+            severity=Severity.SUGGESTION,
+            issue_type="insufficient_explanation",
+            description="可选润色建议",
+            target_ids=["L155"],
+        ),
+    ]
+
+    groups, unmatched = _group_audit_issues_by_lessons(issues[:5], plan)
+    assert len(groups) == 2
+    assert [i.issue_id for i in groups[0][0]] == ["AUDIT-1-19", "AUDIT-1-20", "AUDIT-1-21"]
+    assert groups[0][1] == ["L117", "L118"]
+    assert [i.issue_id for i in groups[1][0]] == ["AUDIT-1-26"]
+    assert groups[1][1] == ["L155"]
+    assert [i.issue_id for i in unmatched] == ["AUDIT-1-33"]
+
+    # When all blocking issues are resolved/accepted, verdict turns PASS even if suggestion remains open
+    report = AuditReport(
+        stage="stage1_curriculum",
+        target_id="merge_verdict_proj",
+        round_index=1,
+        verdict=AuditVerdict.NEEDS_REVISION,
+        issues=issues,
+    )
+    for iss in report.issues:
+        if iss.severity in (Severity.CRITICAL, Severity.MAJOR):
+            iss.status = "resolved"
+    _sync_audit_verdict_from_issues(report, pdir)
+    assert report.verdict == AuditVerdict.PASS
+    assert report.is_passed is True
+    assert ProjectStatus.load(pdir).current_stage == "stage1_completed_awaiting_approval"

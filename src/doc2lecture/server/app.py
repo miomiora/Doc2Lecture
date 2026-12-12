@@ -94,7 +94,7 @@ from doc2lecture.prompts import (
     CURRICULUM_SURGICAL_REVISER_SYSTEM,
     SCRIPT_REVISER_SYSTEM,
 )
-from doc2lecture.schemas.common import AuditReport
+from doc2lecture.schemas.common import AuditIssue, AuditReport, AuditVerdict
 from doc2lecture.schemas.stage1 import (
     CurriculumChapter,
     CurriculumPlan,
@@ -354,6 +354,76 @@ def _replace_lessons_in_plan(
             plan.modules[0].chapters[0].lessons.append(extra)
 
 
+def _group_audit_issues_by_lessons(
+    issues: list[AuditIssue],
+    plan: CurriculumPlan,
+    *,
+    max_group_lessons: int = 12,
+) -> tuple[list[tuple[list[AuditIssue], list[str]]], list[AuditIssue]]:
+    """Cluster open audit issues whose target lessons overlap so one lesson isn't patched multiple times."""
+    all_lessons = plan.iter_lessons()
+    lesson_order = [les.lesson_id for _, _, les in all_lessons]
+    order_rank = {lid: idx for idx, lid in enumerate(lesson_order)}
+    valid_lids = set(lesson_order)
+
+    resolved: list[tuple[AuditIssue, list[str]]] = []
+    unmatched: list[AuditIssue] = []
+    for iss in issues:
+        lids = [tid for tid in iss.target_ids if tid in valid_lids]
+        if not lids and iss.related_knowledge_ids:
+            rel = set(iss.related_knowledge_ids)
+            lids = [les.lesson_id for _, _, les in all_lessons if rel.intersection(les.knowledge_points)]
+        dedup_lids = sorted(set(lids), key=lambda x: order_rank.get(x, 10**9))
+        if not dedup_lids:
+            unmatched.append(iss)
+        else:
+            resolved.append((iss, dedup_lids))
+
+    groups: list[tuple[list[AuditIssue], set[str]]] = []
+    for iss, lids in resolved:
+        lid_set = set(lids)
+        overlapping = [idx for idx, (_, g_lids) in enumerate(groups) if g_lids & lid_set]
+        if not overlapping:
+            groups.append(([iss], lid_set))
+            continue
+
+        merged_lids = set(lid_set)
+        for idx in overlapping:
+            merged_lids |= groups[idx][1]
+        if len(merged_lids) <= max_group_lessons:
+            primary_idx = overlapping[0]
+            merged_issues: list[AuditIssue] = []
+            for idx in overlapping:
+                merged_issues.extend(groups[idx][0])
+            merged_issues.append(iss)
+            groups[primary_idx] = (merged_issues, merged_lids)
+            for idx in reversed(overlapping[1:]):
+                groups.pop(idx)
+        else:
+            groups.append(([iss], lid_set))
+
+    ordered_groups = [
+        (g_issues, sorted(g_lids, key=lambda x: order_rank.get(x, 10**9)))
+        for g_issues, g_lids in groups
+    ]
+    return ordered_groups, unmatched
+
+
+def _sync_audit_verdict_from_issues(audit: AuditReport, pdir: Path | None = None) -> None:
+    """Keep verdict & project_status aligned when blocking issues are resolved or reopened."""
+    blocking = audit.blocking_issues
+    audit.verdict = AuditVerdict.NEEDS_REVISION if blocking else AuditVerdict.PASS
+    if pdir is not None:
+        try:
+            st = ProjectStatus.load(pdir)
+            if not st.curriculum_approved:
+                st.current_stage = "stage1_needs_review" if blocking else "stage1_completed_awaiting_approval"
+            st.unresolved_issues = [f"{i.issue_id} ({i.severity}): {i.description}" for i in blocking]
+            st.save(pdir)
+        except Exception:
+            pass
+
+
 class RunStage1Request(BaseModel):
     force: bool = False
     chapters: list[str] | None = None
@@ -390,7 +460,8 @@ class ApplyAuditIssueRequest(BaseModel):
 
 
 class ApplyAllAuditIssuesRequest(BaseModel):
-    re_audit_after: bool = True
+    only_blocking: bool = True
+    re_audit_after: bool = False
 
 
 class UpdateAuditIssueStatusRequest(BaseModel):
@@ -2578,6 +2649,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 break
         if not matched:
             raise HTTPException(status_code=404, detail=f"未找到审计意见：{issue_id}")
+        _sync_audit_verdict_from_issues(audit, pdir)
         audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
         return {"status": "ok", "issue_id": issue_id, "new_status": req.status, "curriculum_audit": audit.model_dump()}
 
@@ -2597,6 +2669,7 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         step_prefix: str = "",
         base_progress: int = 15,
         span_progress: int = 75,
+        extra_resolved_issue_ids: list[str] | None = None,
     ) -> tuple[list[str], str, list[str]]:
         s1_dir = pdir / "stage1_curriculum"
         plan_path = s1_dir / "curriculum_plan.json"
@@ -2728,16 +2801,23 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
         (s1_dir / "coverage_report.json").write_text(cov.model_dump_json(indent=2), encoding="utf-8")
         (s1_dir / "curriculum_outline.md").write_text(render_curriculum_outline_md(plan, cov), encoding="utf-8")
 
-        if audit and issue_obj:
-            issue_obj.status = "resolved"
-            audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+        if audit:
+            resolve_ids = set(extra_resolved_issue_ids or [])
+            if issue_obj:
+                resolve_ids.add(issue_obj.issue_id)
+            if resolve_ids:
+                for iss_item in audit.issues:
+                    if iss_item.issue_id in resolve_ids:
+                        iss_item.status = "resolved"
+                _sync_audit_verdict_from_issues(audit, pdir)
+                audit_path.write_text(audit.model_dump_json(indent=2), encoding="utf-8")
 
         updated_ids = [r.lesson_id for r in patch.replacement_lessons]
         summary = patch.change_summary or f"已修订 {', '.join(updated_ids)}"
         job.log(
             f"{step_prefix}✓ {issue_id} 修订落盘（Core {cov.core.coverage_rate * 100:.0f}%）：{summary}",
             stage="a4_revise",
-            progress=base_progress + span_progress,
+            progress=min(98, base_progress + span_progress),
         )
         return updated_ids, summary, errs
 
@@ -2888,9 +2968,18 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="尚未生成大纲或 A4 审计报告。")
 
         cur_audit = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
-        open_issues = [i for i in cur_audit.issues if i.status == "open"]
-        if not open_issues:
-            raise HTTPException(status_code=400, detail="当前没有待处理的审计建议。")
+        selected_issues = (
+            list(cur_audit.blocking_issues)
+            if req.only_blocking
+            else [i for i in cur_audit.issues if i.status == "open"]
+        )
+        if not selected_issues:
+            detail_msg = (
+                "当前没有待处理的阻断项（可直接放行生产，或按需点选单条优化建议修订）。"
+                if req.only_blocking
+                else "当前没有待处理的审计建议。"
+            )
+            raise HTTPException(status_code=400, detail=detail_msg)
 
         async def _worker(job: JobRecord) -> dict[str, Any]:
             cfg = load_app_config(project_dir=pdir)
@@ -2904,36 +2993,65 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 else KnowledgeDependencyGraph()
             )
             audit = AuditReport.model_validate_json(audit_path.read_text(encoding="utf-8"))
-            targets = [i for i in audit.issues if i.status == "open"]
+            targets = (
+                list(audit.blocking_issues)
+                if req.only_blocking
+                else [i for i in audit.issues if i.status == "open"]
+            )
 
-            total_steps = len(targets) + (1 if req.re_audit_after else 0)
-            revise_budget = 75 if req.re_audit_after else 92
-            per_span = max(8, revise_budget // max(1, len(targets)))
-            revised_summaries: list[str] = []
+            grouped, unmatched = _group_audit_issues_by_lessons(targets, plan)
+            for um in unmatched:
+                job.log(f"跳过 {um.issue_id}（章节/模块级建议，未定位到具体课时）", stage="a4_revise")
 
-            for idx, iss in enumerate(targets, start=1):
-                base_p = 5 + (idx - 1) * per_span
-                instr = iss.recommended_action.strip() or iss.description.strip()
+            total_steps = len(grouped) + (1 if req.re_audit_after else 0)
+            revise_budget = 75 if req.re_audit_after else 90
+            revised_issue_ids: list[str] = []
+
+            if len(grouped) < len(targets) - len(unmatched):
+                job.log(
+                    f"已将 {len(targets) - len(unmatched)} 条待修订建议按目标课时合并为 {len(grouped)} 组，避免同课反复改写冲突。",
+                    stage="a4_revise",
+                    progress=5,
+                )
+
+            for idx, (grp_issues, grp_lids) in enumerate(grouped, start=1):
+                base_p = 5 + round((idx - 1) * revise_budget / max(1, len(grouped)))
+                span_p = max(1, round(revise_budget / max(1, len(grouped))))
+                grp_issue_ids = [i.issue_id for i in grp_issues]
+                grp_label = "+".join(grp_issue_ids)
+                merged_kps = list(dict.fromkeys(kid for i in grp_issues for kid in i.related_knowledge_ids))
+                if len(grp_issues) == 1:
+                    instr = grp_issues[0].recommended_action.strip() or grp_issues[0].description.strip()
+                else:
+                    lines = [
+                        "以下多条审计意见涉及相同或关联课时，请统筹一次性修订，避免重复拆课或互相冲突："
+                    ]
+                    for gi in grp_issues:
+                        act = gi.recommended_action.strip() or gi.description.strip()
+                        lines.append(f"- [{gi.issue_id} ({gi.severity})] {gi.description.strip()} -> 建议：{act}")
+                    instr = "\n".join(lines)
+
                 try:
-                    _, sm, _ = await _apply_one_issue_in_place(
+                    await _apply_one_issue_in_place(
                         pdir=pdir,
                         llm=llm,
                         plan=plan,
                         master=master,
                         dep=dep,
                         audit=audit,
-                        issue_id=iss.issue_id,
-                        selected_knowledge_ids=list(iss.related_knowledge_ids),
+                        issue_id=grp_label,
+                        selected_knowledge_ids=merged_kps,
                         instruction=instr,
-                        target_lesson_ids=list(iss.target_ids),
+                        target_lesson_ids=grp_lids,
                         job=job,
                         step_prefix=f"[{idx}/{total_steps}] ",
                         base_progress=base_p,
-                        span_progress=per_span,
+                        span_progress=span_p,
+                        extra_resolved_issue_ids=grp_issue_ids,
                     )
-                    revised_summaries.append(f"{iss.issue_id}: {sm}")
+                    revised_issue_ids.extend(grp_issue_ids)
                 except Exception as exc:
-                    job.log(f"[{idx}/{total_steps}] 跳过 {iss.issue_id}（{exc}）", stage="a4_revise")
+                    job.log(f"[{idx}/{total_steps}] 跳过 {grp_label}（{exc}）", stage="a4_revise")
 
             re_audit_verdict: str | None = None
             new_issue_cnt: int | None = None
@@ -2952,20 +3070,26 @@ def create_web_app(projects_root: Path | None = None) -> FastAPI:
                 re_audit_verdict = str(new_audit.verdict)
                 new_issue_cnt = len(new_audit.issues)
 
-            msg = f"已批量局部修订 {len(revised_summaries)}/{len(targets)} 条建议"
+            scope_label = "阻断项" if req.only_blocking else "建议"
+            msg = f"已完成修订 {len(revised_issue_ids)}/{len(targets)} 条{scope_label}（合并为 {len(grouped)} 次调用）"
             if re_audit_verdict:
                 msg += f"，A4 复审结论：{re_audit_verdict}（{new_issue_cnt} 条意见）"
+            elif not audit.blocking_issues:
+                msg += "，当前已无阻断项，可直接放行生产"
             job.log(f"✓ {msg}", stage="a4_reaudit" if req.re_audit_after else "a4_revise", progress=100)
             return {
-                "revised_count": len(revised_summaries),
+                "revised_count": len(revised_issue_ids),
+                "group_count": len(grouped),
                 "re_audit_verdict": re_audit_verdict,
                 "message": msg,
             }
 
+        title_scope = f"一键修阻断项 ({len(selected_issues)} 条)" if req.only_blocking else f"一键全部修订 ({len(selected_issues)} 条)"
+        title_suffix = " + A4 复审" if req.re_audit_after else ""
         try:
             rec = jobs.submit(
                 f"project:{project_id}",
-                f"{project_id} · 一键全部修订 ({len(open_issues)} 条) + A4 复审",
+                f"{project_id} · {title_scope}{title_suffix}",
                 _worker,
                 kind="stage1",
             )

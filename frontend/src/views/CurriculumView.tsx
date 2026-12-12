@@ -414,8 +414,12 @@ export function CurriculumView({
   const hasPartialProgress = Boolean(
     detail && computeStage1Statuses(detail, projectLiveJob).doneChapters > 0 && !plan,
   );
-  const openAuditCount = (detail?.curriculum_audit?.issues || []).filter(
+  const openAuditIssues = (detail?.curriculum_audit?.issues || []).filter(
     (i) => i.status !== 'resolved' && i.status !== 'accepted',
+  );
+  const openAuditCount = openAuditIssues.length;
+  const blockingAuditCount = openAuditIssues.filter(
+    (i) => i.severity === 'critical' || i.severity === 'major',
   ).length;
 
   return (
@@ -600,7 +604,13 @@ export function CurriculumView({
                     ? '⚡ 全自动直出模式 · 随时可一键全自动批量出片，或切回「半自动步进」逐节精修'
                     : '⏸ 半自动审核闸门 · 确认大纲无误后点击放行，即可解锁单课视频生产'
                 }
-                description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${openAuditCount > 0 ? ` · A4 有 ${openAuditCount} 条可选优化建议（可直接点「一键全部修订 + 复审」或跳过直接继续）` : ' · 审计已通过'}。`}
+                description={`当前已勾选 ${checkedIds.size} / ${flatLessons.length} 节课${
+                  blockingAuditCount > 0
+                    ? ` · A4 发现 ${blockingAuditCount} 条阻断项（建议先在 A4 点「一键修阻断项」后再放行，或跳过直接继续）`
+                    : openAuditCount > 0
+                      ? ` · 已无阻断项（另有 ${openAuditCount} 条可选优化建议，可直接放行）`
+                      : ' · 审计已通过'
+                }。`}
                 actions={
                   <>
                     {openAuditCount > 0 && activeTab !== 'a4' && (

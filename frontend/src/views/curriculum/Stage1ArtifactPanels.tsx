@@ -663,15 +663,21 @@ export function A4AuditPanel({
     }
   }
 
-  async function triggerApplyAllAndReAudit() {
-    if (isRunning || openCount === 0) return;
+  async function triggerBatchRevise(onlyBlocking: boolean) {
+    const count = onlyBlocking ? blockingCount : openCount;
+    if (isRunning || count === 0) return;
     setApplyingAll(true);
     try {
       const job = await apiRequest<JobRecord>(
         `/api/projects/${encodeURIComponent(detail.project_id)}/curriculum/apply-all-audit-issues`,
-        { method: 'POST', body: JSON.stringify({ re_audit_after: true }) },
+        { method: 'POST', body: JSON.stringify({ only_blocking: onlyBlocking, re_audit_after: false }) },
       );
-      toast(`已启动一键全部修订（${openCount} 条）+ A4 独立复审，下方可查看实时步骤进度`, 'info');
+      toast(
+        onlyBlocking
+          ? `已启动一键修阻断项（${count} 条，自动合并同课时建议；修完可直接放行）`
+          : `已启动修订全部待处理建议（${count} 条，自动合并同课时建议）`,
+        'info',
+      );
       onTrackJob(job, () => void onReload());
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -716,16 +722,28 @@ export function A4AuditPanel({
           right={
             <>
               <Badge tone={audit.verdict === 'PASS' ? 'green' : 'amber'}>{audit.verdict}</Badge>
-              {openCount > 0 && (
+              {blockingCount > 0 && (
                 <Button
                   size="sm"
                   variant="primary"
                   loading={applyingAll}
                   disabled={isRunning}
                   icon={<Sparkles size={14} />}
-                  onClick={() => void triggerApplyAllAndReAudit()}
+                  onClick={() => void triggerBatchRevise(true)}
                 >
-                  一键全部修订 + 复审 ({openCount})
+                  一键修阻断项 ({blockingCount})
+                </Button>
+              )}
+              {openCount > blockingCount && (
+                <Button
+                  size="sm"
+                  loading={applyingAll}
+                  disabled={isRunning}
+                  icon={<Sparkles size={14} />}
+                  onClick={() => void triggerBatchRevise(false)}
+                  title="仅在确实需要精修全部 minor/suggestion 建议时使用；一般清零阻断项即可直接放行"
+                >
+                  按需全修 ({openCount})
                 </Button>
               )}
               <Button
@@ -795,6 +813,30 @@ export function A4AuditPanel({
           <div className="para-card" style={{ marginBottom: 16, lineHeight: 1.65 }}>
             <div className="field-label">审计综述</div>
             <div>{audit.summary}</div>
+          </div>
+        )}
+
+        {blockingCount === 0 && openCount > 0 && (
+          <div
+            className="para-card"
+            style={{
+              marginBottom: 16,
+              borderColor: '#A7F3D0',
+              background: '#ECFDF5',
+              color: '#065F46',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>
+              ✓ 当前已无阻断性问题，可以直接返回 A3 放行生产；下方仅剩 {openCount} 条可选优化建议（minor / suggestion），无需反复修订到清零。
+            </span>
+            <Button size="sm" variant="success" onClick={() => onJumpToA3()}>
+              返回 A3 放行 →
+            </Button>
           </div>
         )}
 
