@@ -7,15 +7,17 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
+import { evolvePath, getLength, getPointAtLength } from '@remotion/paths';
 
 /**
  * Clean-room Doc2Lecture Whiteboard Remotion Core (`./d2l-kit/core`).
  *
  * Design discipline:
- * - FIXED rhythm constants (spring physics, camera damping, safe margins, ambient life)
- * - OPEN declarative props (titles, cards, edges, beat timestamps in seconds)
+ * - 100% deterministic, zero-jitter whiteboard framing (settled elements clear transform to 'none')
+ * - Smooth RGB color interpolation (`mixColor`) for focus transitions (zero 1-frame snap)
+ * - True pixel-accurate SVG path growth & constant-speed px/s dashes via `@remotion/paths`
  * - 100% offline open-source fonts (`Noto Sans SC`, `Inter`, `JetBrains Mono`)
- * - 100% eye-care light whiteboard palette (`#FAF8F5`) with guaranteed subtitle safe zone (y >= 930)
+ * - Strict 3-zone layout with guaranteed subtitle safe zone (`y >= 930` completely clear)
  */
 
 export const PALETTE = {
@@ -79,6 +81,43 @@ export function toneTint(tone?: AccentTone): string {
   }
 }
 
+export function toneSoftBg(tone?: AccentTone): string {
+  switch (tone) {
+    case 'indigo':
+      return '#EEF2FF';
+    case 'green':
+      return '#ECFDF5';
+    case 'amber':
+      return '#FFFBEB';
+    case 'red':
+      return '#FEF2F2';
+    case 'slate':
+      return '#F1F5F9';
+    case 'blue':
+    default:
+      return PALETTE.highlight;
+  }
+}
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const s = (hex || '#2563EB').replace('#', '').trim();
+  const full = s.length === 3 ? s[0] + s[0] + s[1] + s[1] + s[2] + s[2] : s;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return [Number.isFinite(r) ? r : 37, Number.isFinite(g) ? g : 99, Number.isFinite(b) ? b : 235];
+}
+
+/** Smooth deterministic RGB interpolation between two hex colors for w in [0, 1]. */
+export function mixColor(hexA: string, hexB: string, w: number): string {
+  const k = Math.max(0, Math.min(1, w));
+  if (k <= 0.001) return hexA;
+  if (k >= 0.999) return hexB;
+  const [ar, ag, ab] = parseHexRgb(hexA);
+  const [br, bg, bb] = parseHexRgb(hexB);
+  return `rgb(${Math.round(ar + (br - ar) * k)}, ${Math.round(ag + (bg - ag) * k)}, ${Math.round(ab + (bb - ab) * k)})`;
+}
+
 export const CLAMP = {
   extrapolateLeft: 'clamp',
   extrapolateRight: 'clamp',
@@ -89,6 +128,12 @@ export const FIXED_SPRING = {
   damping: 17,
   stiffness: 105,
   mass: 0.85,
+} as const;
+
+export const SNAPPY_SPRING = {
+  damping: 19,
+  stiffness: 150,
+  mass: 0.75,
 } as const;
 
 export const secToFrame = (sec: number, fps: number): number => Math.round(sec * fps);
@@ -107,6 +152,20 @@ export function progSec(
   });
 }
 
+export function easeInOutSec(
+  frame: number,
+  fps: number,
+  startSec: number,
+  durSec = 0.55
+): number {
+  const a = startSec * fps;
+  const b = a + Math.max(0.05, durSec) * fps;
+  return interpolate(frame, [a, b], [0, 1], {
+    ...CLAMP,
+    easing: Easing.inOut(Easing.cubic),
+  });
+}
+
 export function springAt(
   frame: number,
   fps: number,
@@ -115,7 +174,7 @@ export function springAt(
 ): number {
   const local = frame - startSec * fps;
   if (local <= 0) return 0;
-  return spring({
+  const val = spring({
     frame: local,
     fps,
     config: {
@@ -124,6 +183,7 @@ export function springAt(
       mass: config.mass ?? FIXED_SPRING.mass,
     },
   });
+  return local > fps * 1.4 && Math.abs(1 - val) < 0.002 ? 1 : val;
 }
 
 /** Smooth trapezoidal spotlight weight in [0, 1] over [startSec, endSec]. */
@@ -134,12 +194,17 @@ export function winWeight(
   endSec: number,
   rampSec = 0.35
 ): number {
+  if (endSec <= startSec) return 0;
   const t = frame / fps;
-  const r = Math.max(0.05, rampSec);
-  const enter = interpolate(t, [startSec, startSec + r], [0, 1], {
-    ...CLAMP,
-    easing: Easing.out(Easing.cubic),
-  });
+  const span = endSec - startSec;
+  const r = Math.min(Math.max(0.05, rampSec), span * 0.45);
+  const enter =
+    startSec <= 0.02
+      ? 1
+      : interpolate(t, [startSec, startSec + r], [0, 1], {
+          ...CLAMP,
+          easing: Easing.out(Easing.cubic),
+        });
   const exit = interpolate(t, [endSec - r, endSec], [1, 0], {
     ...CLAMP,
     easing: Easing.in(Easing.cubic),
@@ -147,18 +212,171 @@ export function winWeight(
   return Math.min(enter, exit);
 }
 
-/** Disabled globally: sinusoidal micro-motion on text cards causes 1x subpixel jitter. */
-export function breathe(
-  _t: number,
-  _amp = 1,
-  _periodSec = 4.6,
-  _phase = 0
+/** Deterministic count-up interpolation between `fromVal` and `toVal`. */
+export function countUpVal(
+  frame: number,
+  fps: number,
+  startSec: number,
+  durSec: number,
+  fromVal: number,
+  toVal: number
 ): number {
-  return 0;
+  const p = progSec(frame, fps, startSec, durSec);
+  return fromVal + (toVal - fromVal) * p;
+}
+
+/** Clear transform once settled so Chromium renders 1:1 pixel-crisp text without compositor blur. */
+export function settledTransform(settled: boolean, activeTransform: string): string {
+  return settled ? 'none' : activeTransform;
+}
+
+/** Deterministic visual-unit text width estimator (CJK = 1.0em, ASCII = 0.56em). */
+export function textVisualUnits(text: string): number {
+  let units = 0;
+  for (const ch of text || '') {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x7f) {
+      units += ch === ' ' ? 0.32 : 0.56;
+    } else {
+      units += 1.0;
+    }
+  }
+  return units;
+}
+
+/** Adaptive single-line font size that guarantees text fits inside `maxWidthPx`. */
+export function fitFontSize(
+  text: string,
+  maxWidthPx: number,
+  maxPx: number,
+  minPx: number,
+  isMono = false
+): number {
+  const units = Math.max(1, textVisualUnits(text) * (isMono ? 1.08 : 1.0));
+  const raw = maxWidthPx / units;
+  return Math.max(minPx, Math.min(maxPx, Math.floor(raw)));
 }
 
 /* ============================================================================
-   Schematic Icons (clean-room parametric line-art SVG set)
+   True Pixel-Accurate SVG Connector via `@remotion/paths`
+   ============================================================================ */
+
+export interface AnimatedConnectorProps {
+  d: string;
+  color: string;
+  strokeWidth?: number;
+  startSec: number;
+  drawDurSec?: number;
+  markerEndId?: string;
+  flowDash?: boolean;
+  /** Constant flow speed in real SVG pixels per second (default 34px/s). */
+  dashSpeedPx?: number;
+  pulse?: {
+    startSec?: number;
+    periodSec?: number;
+    color?: string;
+    radius?: number;
+    phase?: number;
+  };
+  opacity?: number;
+}
+
+export const AnimatedConnector: React.FC<AnimatedConnectorProps> = ({
+  d,
+  color,
+  strokeWidth = 3,
+  startSec,
+  drawDurSec = 0.65,
+  markerEndId,
+  flowDash = true,
+  dashSpeedPx = 34,
+  pulse,
+  opacity = 1,
+}) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const t = frame / fps;
+
+  const p = easeInOutSec(frame, fps, startSec, drawDurSec);
+  if (p <= 0.002) return null;
+
+  let len = 100;
+  let evolved = { strokeDasharray: '100 100', strokeDashoffset: (1 - p) * 100 };
+  try {
+    len = Math.max(1, getLength(d));
+    evolved = evolvePath(p, d);
+  } catch {
+    len = 100;
+  }
+
+  const flowFade = flowDash ? progSec(frame, fps, startSec + drawDurSec * 0.92, 0.35) : 0;
+  const dashOffset = -(t * dashSpeedPx);
+
+  const pulseStart = pulse?.startSec ?? startSec + drawDurSec;
+  const pulseActive = Boolean(pulse && t >= pulseStart);
+  let dotPos: { x: number; y: number } | null = null;
+  let dotOp = 0;
+  if (pulseActive && pulse) {
+    const per = Math.max(0.6, pulse.periodSec ?? 2.4);
+    const ph = pulse.phase ?? 0;
+    const u = ((((t - pulseStart) / per + ph) % 1) + 1) % 1;
+    try {
+      dotPos = getPointAtLength(d, u * len);
+    } catch {
+      dotPos = null;
+    }
+    const edgeFade = Math.min(1, Math.min(u / 0.12, (1 - u) / 0.12));
+    const enterFade = progSec(frame, fps, pulseStart, 0.35);
+    dotOp = edgeFade * enterFade * opacity;
+  }
+
+  return (
+    <g opacity={opacity}>
+      {/* Base smooth-growing vector path (zero pop when growth completes) */}
+      <path
+        d={d}
+        fill="none"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeDasharray={evolved.strokeDasharray}
+        strokeDashoffset={evolved.strokeDashoffset}
+        markerEnd={markerEndId && p >= 0.85 ? `url(#${markerEndId})` : undefined}
+        opacity={Math.min(1, p * 6) * (flowFade > 0 ? 1 - flowFade * 0.55 : 1)}
+      />
+      {/* Gentle constant-px/s flowing dash overlay once drawn */}
+      {flowDash && flowFade > 0.01 ? (
+        <path
+          d={d}
+          fill="none"
+          stroke={color}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeDasharray="10 10"
+          strokeDashoffset={dashOffset}
+          opacity={flowFade * 0.85}
+        />
+      ) : null}
+      {/* Optional traveling data packet dot */}
+      {dotPos && dotOp > 0.01 ? (
+        <circle
+          cx={dotPos.x}
+          cy={dotPos.y}
+          r={pulse?.radius ?? 5.5}
+          fill={pulse?.color ?? color}
+          stroke="#FFFFFF"
+          strokeWidth={2}
+          opacity={dotOp}
+        />
+      ) : null}
+    </g>
+  );
+};
+
+/* ============================================================================
+   Schematic Icons (clean-room 22-icon parametric line-art SVG set)
    ============================================================================ */
 
 export type IconName =
@@ -177,7 +395,13 @@ export type IconName =
   | 'layers'
   | 'branch'
   | 'doc'
-  | 'spark';
+  | 'spark'
+  | 'user'
+  | 'server'
+  | 'message'
+  | 'shield'
+  | 'chart'
+  | 'terminal';
 
 export const SchematicIcon: React.FC<{
   name: IconName;
@@ -282,14 +506,26 @@ export const SchematicIcon: React.FC<{
     case 'code':
       return (
         <svg {...common}>
-          <path d="M9 8L4 13l5 5M17 8l5 5-5 5M14.5 6l-3 14" stroke={color} strokeWidth={2.1} strokeLinecap="round" strokeLinejoin="round" />
+          <path
+            d="M9 8L4 13l5 5M17 8l5 5-5 5M14.5 6l-3 14"
+            stroke={color}
+            strokeWidth={2.1}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       );
     case 'check':
       return (
         <svg {...common}>
           <circle cx={13} cy={13} r={9} stroke={color} strokeWidth={2} />
-          <path d="M8.8 13.3l2.9 2.9 5.8-6.1" stroke={color} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" />
+          <path
+            d="M8.8 13.3l2.9 2.9 5.8-6.1"
+            stroke={color}
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       );
     case 'alert':
@@ -304,14 +540,26 @@ export const SchematicIcon: React.FC<{
         <svg {...common}>
           <path d="M19.5 10.5A7 7 0 0 0 7.2 8.2" stroke={color} strokeWidth={2.2} strokeLinecap="round" />
           <path d="M6.5 15.5a7 7 0 0 0 12.3 2.3" stroke={color} strokeWidth={2.2} strokeLinecap="round" />
-          <path d="M19.5 6v4.8H14.8M6.5 20v-4.8h4.7" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+          <path
+            d="M19.5 6v4.8H14.8M6.5 20v-4.8h4.7"
+            stroke={color}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       );
     case 'layers':
       return (
         <svg {...common}>
           <path d="M13 4.5L22 9l-9 4.5L4 9l9-4.5Z" stroke={color} strokeWidth={2} strokeLinejoin="round" />
-          <path d="M4 13.5L13 18l9-4.5M4 17.8L13 22l9-4.2" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+          <path
+            d="M4 13.5L13 18l9-4.5M4 17.8L13 22l9-4.2"
+            stroke={color}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       );
     case 'branch':
@@ -330,6 +578,72 @@ export const SchematicIcon: React.FC<{
           <path d="M10 12h6M10 16h6" stroke={color} strokeWidth={2} strokeLinecap="round" />
         </svg>
       );
+    case 'user':
+      return (
+        <svg {...common}>
+          <circle cx={13} cy={8.5} r={4} stroke={color} strokeWidth={2.1} />
+          <path d="M5.5 21.5c0-3.8 3.4-6.2 7.5-6.2s7.5 2.4 7.5 6.2" stroke={color} strokeWidth={2.1} strokeLinecap="round" />
+        </svg>
+      );
+    case 'server':
+      return (
+        <svg {...common}>
+          <rect x={4.5} y={4.5} width={17} height={7} rx={2} stroke={color} strokeWidth={2} />
+          <rect x={4.5} y={14.5} width={17} height={7} rx={2} stroke={color} strokeWidth={2} />
+          <circle cx={8.5} cy={8} r={1.2} fill={color} />
+          <circle cx={8.5} cy={18} r={1.2} fill={color} />
+        </svg>
+      );
+    case 'message':
+      return (
+        <svg {...common}>
+          <path
+            d="M4.5 6.5h17v11h-9l-4.5 3.5v-3.5h-3.5v-11Z"
+            stroke={color}
+            strokeWidth={2}
+            strokeLinejoin="round"
+          />
+          <path d="M8.5 10.5h9M8.5 14h6" stroke={color} strokeWidth={1.9} strokeLinecap="round" />
+        </svg>
+      );
+    case 'shield':
+      return (
+        <svg {...common}>
+          <path
+            d="M13 3.5L20.5 6.5v5.8c0 4.8-3.2 8.4-7.5 10.2-4.3-1.8-7.5-5.4-7.5-10.2V6.5L13 3.5Z"
+            stroke={color}
+            strokeWidth={2}
+            strokeLinejoin="round"
+          />
+          <path d="M9.8 13l2.2 2.2 4.4-4.6" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'chart':
+      return (
+        <svg {...common}>
+          <path d="M4.5 20.5h17M4.5 5.5v15" stroke={color} strokeWidth={2} strokeLinecap="round" />
+          <path
+            d="M7.5 16l4-4.5 3.5 2.5 5-6"
+            stroke={color}
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'terminal':
+      return (
+        <svg {...common}>
+          <rect x={3.5} y={5} width={19} height={16} rx={2.5} stroke={color} strokeWidth={2} />
+          <path
+            d="M8 10.5l3.2 2.7L8 16M13.5 16h4.5"
+            stroke={color}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
     case 'spark':
     default:
       return (
@@ -346,7 +660,7 @@ export const SchematicIcon: React.FC<{
 };
 
 /* ============================================================================
-   Anti-Slideshow WhiteboardStage + CameraRig
+   WhiteboardStage — Crisp 3-Zone Light Whiteboard Frame
    ============================================================================ */
 
 export interface WhiteboardStageProps {
@@ -366,9 +680,14 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
   const { fps, durationInFrames } = useVideoConfig();
   const progress = frame / Math.max(1, durationInFrames - 1);
 
-  const headSp = springAt(frame, fps, 0);
-  const headY = (1 - headSp) * 14;
-  const headOp = interpolate(frame, [0, 8], [0.45, 1], CLAMP);
+  const headSp = springAt(frame, fps, 0, SNAPPY_SPRING);
+  const headSettled = headSp >= 0.998;
+  const headY = (1 - headSp) * 12;
+  const headOp = interpolate(frame, [0, 6], [0.55, 1], CLAMP);
+
+  const maxTitleWidth = kpBadge ? 1460 : 1720;
+  const titleFontSize = fitFontSize(title, maxTitleWidth, 46, 34);
+  const subFontSize = subtitle ? fitFontSize(subtitle, maxTitleWidth, 23, 18) : 23;
 
   return (
     <AbsoluteFill
@@ -379,43 +698,24 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
         overflow: 'hidden',
       }}
     >
-      {/* Crisp static whiteboard dot matrix (zero subpixel background crawling) */}
+      {/* Crisp static whiteboard dot matrix (zero subpixel crawling, zero heavy SVG filter) */}
       <div
         style={{
           position: 'absolute',
           inset: 0,
           backgroundImage: `radial-gradient(${PALETTE.border} 1.3px, transparent 1.3px)`,
           backgroundSize: '32px 32px',
-          opacity: 0.58,
+          opacity: 0.56,
           pointerEvents: 'none',
         }}
       />
 
-      {/* Deterministic subtle paper grain to break 8-bit quantization banding */}
-      <svg
-        style={{
-          position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          opacity: 0.028,
-          mixBlendMode: 'multiply',
-          pointerEvents: 'none',
-        }}
-      >
-        <filter id="d2lPaperGrain">
-          <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves={2} seed={7} />
-          <feColorMatrix type="saturate" values="0" />
-        </filter>
-        <rect width="100%" height="100%" filter="url(#d2lPaperGrain)" />
-      </svg>
-
-      {/* Top progress track positioned below wb qa 3.5% margin band (y=40 > 38px) */}
+      {/* Top progress track */}
       <div
         style={{
           position: 'absolute',
           left: 88,
-          top: 40,
+          top: 28,
           width: 1744,
           height: 4,
           borderRadius: 999,
@@ -434,36 +734,50 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
         />
       </div>
 
-      {/* Top Header Zone: y = 56 ~ 162 */}
+      {/* Top Header Zone: y = 44 ~ 160 */}
       <div
         style={{
           position: 'absolute',
           left: 88,
-          top: 56,
+          top: 44,
           width: 1744,
-          height: 106,
+          height: 116,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
+          gap: 24,
           opacity: headOp,
-          transform: Math.abs(headY) < 0.05 ? 'none' : `translateY(${headY.toFixed(2)}px)`,
+          transform: settledTransform(headSettled, `translateY(${headY.toFixed(2)}px)`),
           zIndex: 8,
         }}
       >
-        <div style={{ minWidth: 0 }}>
+        <div style={{ minWidth: 0, flex: 1 }}>
           <div
             style={{
-              fontSize: 48,
+              fontSize: titleFontSize,
               fontWeight: 700,
               color: PALETTE.text,
               lineHeight: 1.18,
-              letterSpacing: 0.4,
+              letterSpacing: 0.3,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
             }}
           >
             {title}
           </div>
           {subtitle ? (
-            <div style={{ marginTop: 6, fontSize: 23, color: PALETTE.muted, lineHeight: 1.3 }}>
+            <div
+              style={{
+                marginTop: 6,
+                fontSize: subFontSize,
+                color: PALETTE.muted,
+                lineHeight: 1.3,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
               {subtitle}
             </div>
           ) : null}
@@ -477,12 +791,12 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
               display: 'flex',
               alignItems: 'center',
               backgroundColor: PALETTE.highlight,
-              border: `1.5px solid #BFDBFE`,
+              border: '1.5px solid #BFDBFE',
               fontFamily: FONTS.mono,
               fontSize: 18,
               fontWeight: 600,
               color: PALETTE.blue,
-              letterSpacing: 0.8,
+              letterSpacing: 0.7,
               whiteSpace: 'nowrap',
               flexShrink: 0,
             }}
@@ -492,14 +806,14 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
         ) : null}
       </div>
 
-      {/* Main Content Zone: y = 172 ~ 924 (strictly above y=930 subtitle safe zone) */}
+      {/* Main Content Zone: y = 172 ~ 920 (strictly above y=930 subtitle safe zone) */}
       <div
         style={{
           position: 'absolute',
           left: 68,
           top: 172,
           width: 1784,
-          height: 752,
+          height: 748,
           overflow: 'hidden',
           zIndex: 2,
         }}
@@ -510,41 +824,8 @@ export const WhiteboardStage: React.FC<WhiteboardStageProps> = ({
   );
 };
 
-export interface CameraKeyframe {
-  t: number;
-  /** Target offset in stage-main pixels (0 = centered). */
-  x?: number;
-  y?: number;
-  /** Gentle zoom scale (clamped to [0.96, 1.07] for readability + safe-zone protection). */
-  scale?: number;
-  /** Optional hold duration in seconds before gliding to the next keyframe. */
-  hold?: number;
-}
-
-export const CameraRig: React.FC<{
-  keyframes?: CameraKeyframe[];
-  ambientPush?: number;
-  ambientDriftX?: number;
-  ambientDriftY?: number;
-  children: React.ReactNode;
-}> = ({ children }) => {
-  // Locked whiteboard stage container: never pan/zoom/drift so text stays 1:1 pixel-sharp and jitter-free.
-  return (
-    <div
-      style={{
-        position: 'relative',
-        width: '100%',
-        height: '100%',
-        transform: 'none',
-      }}
-    >
-      {children}
-    </div>
-  );
-};
-
 /* ============================================================================
-   Shared Living Primitives: TakeawayStrip & AnimatedEdge
+   Shared Living Primitive: TakeawayStrip (zero flash, zero overlap, auto-fit)
    ============================================================================ */
 
 export interface TimedStrip {
@@ -558,69 +839,95 @@ export const TakeawayStrip: React.FC<{
   strips: TimedStrip[];
   top?: number;
   width?: number;
-}> = ({ strips, top = 20, width = 1120 }) => {
+  inline?: boolean;
+}> = ({ strips, top = 12, width = 1200, inline = false }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
-  const totalSec = durationInFrames / fps;
-  const enter = springAt(frame, fps, 0.08);
+  const { fps } = useVideoConfig();
+  const t = frame / fps;
+  const enter = springAt(frame, fps, 0.05, SNAPPY_SPRING);
+  const enterSettled = enter >= 0.998;
 
-  return (
-    <div
-      style={{
+  if (!strips || !strips.length) return null;
+
+  // Deterministic winner selection: prevents two strips from ever overlapping text
+  const sorted = [...strips].sort((a, b) => a.startSec - b.startSec);
+  let activeIdx = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    if (t >= sorted[i].startSec) activeIdx = i;
+  }
+  const active = sorted[activeIdx];
+  const localT = Math.max(0, t - active.startSec);
+  const swapSp = activeIdx === 0 && active.startSec <= 0.05 ? 1 : springAt(frame, fps, active.startSec, SNAPPY_SPRING);
+  const swapSettled = swapSp >= 0.998 || localT > 1.2;
+  const dotColor = toneColor(active.tone ?? 'blue');
+  const fontSize = fitFontSize(active.text, width - 84, 22, 17);
+
+  const containerStyle: React.CSSProperties = inline
+    ? {
+        position: 'relative',
+        width,
+        maxWidth: '100%',
+        height: 54,
+        borderRadius: 14,
+        backgroundColor: PALETTE.card,
+        border: `1.5px solid ${PALETTE.border}`,
+        boxShadow: '0 6px 18px rgba(15, 23, 42, 0.05)',
+        overflow: 'hidden',
+        opacity: interpolate(enter, [0, 1], [0.25, 1], CLAMP),
+        transform: settledTransform(enterSettled, `translateY(${((1 - enter) * 10).toFixed(2)}px)`),
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0 24px',
+        flexShrink: 0,
+      }
+    : {
         position: 'absolute',
         left: (1784 - width) / 2,
         top,
         width,
-        height: 58,
-        borderRadius: 15,
+        height: 54,
+        borderRadius: 14,
         backgroundColor: PALETTE.card,
         border: `1.5px solid ${PALETTE.border}`,
-        boxShadow: '0 8px 22px rgba(15, 23, 42, 0.05)',
+        boxShadow: '0 6px 18px rgba(15, 23, 42, 0.05)',
         overflow: 'hidden',
-        opacity: interpolate(enter, [0, 1], [0.2, 1], CLAMP),
-        transform: Math.abs(1 - enter) < 0.002 ? 'none' : `translateY(${((1 - enter) * 12).toFixed(2)}px)`,
+        opacity: interpolate(enter, [0, 1], [0.25, 1], CLAMP),
+        transform: settledTransform(enterSettled, `translateY(${((1 - enter) * 10).toFixed(2)}px)`),
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0 24px',
         zIndex: 5,
-      }}
-    >
-      {strips.map((s, idx) => {
-        const end = s.endSec ?? (strips[idx + 1]?.startSec ?? totalSec + 2);
-        const op =
-          idx === 0 && s.startSec <= 0.05
-            ? interpolate(frame / fps, [end - 0.35, end], [1, 0], CLAMP)
-            : winWeight(frame, fps, s.startSec, end, 0.38);
-        const yOff = (1 - op) * 8;
-        const dotColor = toneColor(s.tone ?? 'blue');
-        return (
-          <div
-            key={idx}
-            style={{
-              position: 'absolute',
-              inset: 0,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 12,
-              fontSize: 23,
-              fontWeight: 600,
-              color: PALETTE.text2,
-              whiteSpace: 'nowrap',
-              opacity: op,
-              transform: Math.abs(yOff) < 0.05 ? 'none' : `translateY(${yOff.toFixed(2)}px)`,
-            }}
-          >
-            <span
-              style={{
-                width: 9,
-                height: 9,
-                borderRadius: 999,
-                backgroundColor: dotColor,
-                flexShrink: 0,
-              }}
-            />
-            <span>{s.text}</span>
-          </div>
-        );
-      })}
+      };
+
+  return (
+    <div style={containerStyle}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 12,
+          fontSize,
+          fontWeight: 600,
+          color: PALETTE.text2,
+          whiteSpace: 'nowrap',
+          opacity: interpolate(swapSp, [0, 1], [0.35, 1], CLAMP),
+          transform: settledTransform(swapSettled, `translateY(${((1 - swapSp) * 8).toFixed(2)}px)`),
+        }}
+      >
+        <span
+          style={{
+            width: 9,
+            height: 9,
+            borderRadius: 999,
+            backgroundColor: dotColor,
+            flexShrink: 0,
+          }}
+        />
+        <span>{active.text}</span>
+      </div>
     </div>
   );
 };
