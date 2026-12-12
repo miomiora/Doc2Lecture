@@ -398,8 +398,19 @@ def validate_html_anim_code(html_text: str) -> list[str]:
     return errors
 
 
+_REMOTION_ALLOWED_IMPORTS = frozenset(
+    {"react", "remotion", "@remotion/paths", "@remotion/layout-utils", "./d2l-kit"}
+)
+_TSX_IMPORT_FROM_RE = re.compile(r"""(?:from\s+|import\s*\(\s*)['"]([^'"]+)['"]""")
+_TSX_CSS_TRANSITION_RE = re.compile(r"""\b(?:transition|transitionProperty|animation)\s*:\s*['"`]""", re.IGNORECASE)
+_TSX_BREATHE_JITTER_RE = re.compile(
+    r"""(?:scale\s*\([^)]*Math\.(?:sin|cos)|translate[XY3d]*\s*\([^)]*Math\.(?:sin|cos)|breathe\w*\s*=\s*[^;\n]*Math\.(?:sin|cos))""",
+    re.IGNORECASE,
+)
+
+
 def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
-    """Static validation before staging a Remotion scene-0.tsx to local motion_render engine."""
+    """Static validation before staging a Remotion scene.tsx to the native motion_render engine."""
     errors: list[str] = []
     cleaned = tsx_text.strip()
     if not cleaned:
@@ -414,6 +425,18 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
     if "export default" not in cleaned:
         errors.append("Remotion scene must contain `export default function Scene...`.")
 
+    disallowed_imports: list[str] = []
+    for mod in _TSX_IMPORT_FROM_RE.findall(cleaned):
+        if mod in _REMOTION_ALLOWED_IMPORTS or mod.startswith("./d2l-kit/"):
+            continue
+        disallowed_imports.append(mod)
+    if disallowed_imports:
+        uniq = sorted(set(disallowed_imports))
+        errors.append(
+            f"Remotion TSX imports disallowed module(s): {', '.join(uniq)}. "
+            "Only 'react', 'remotion', '@remotion/paths', '@remotion/layout-utils', and './d2l-kit' are permitted."
+        )
+
     uses_d2l_kit = bool(re.search(r"""from\s+['"]\.\/d2l-kit(?:\/[^'"]+)?['"]""", cleaned))
     if not uses_d2l_kit:
         if "from 'remotion'" not in cleaned and 'from "remotion"' not in cleaned:
@@ -424,6 +447,18 @@ def validate_remotion_tsx_code(tsx_text: str) -> list[str]:
 
     if "Math.random(" in cleaned:
         errors.append("Remotion scene must not call Math.random() (parallel frame rendering must be deterministic).")
+
+    if _TSX_CSS_TRANSITION_RE.search(cleaned) or "@keyframes" in cleaned.lower():
+        errors.append(
+            "Remotion scene must not use CSS `transition`, `animation`, or `@keyframes` "
+            "(causes non-deterministic frame flicker under multi-tab rendering); drive all motion from `useCurrentFrame()`."
+        )
+
+    if _TSX_BREATHE_JITTER_RE.search(cleaned):
+        errors.append(
+            "Remotion scene applies Math.sin/Math.cos breathing/floating jitter to scale/translate; "
+            "remove sinusoidal card motion so text remains 1:1 pixel-sharp."
+        )
 
     return errors
 
@@ -439,8 +474,9 @@ _HTML_TIME_TRIGGER_PATTERNS = (
 )
 _TSX_TIME_TRIGGER_PATTERNS = (
     re.compile(r"\bt\s*>=?\s*(\d+(?:\.\d+)?)"),
-    re.compile(r"\b(?:startSec|enterSec|loopHighlightSec|shiftSec)\s*:\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"\b(?:startSec|enterSec|loopHighlightSec|shiftSec|pulseStartSec)\s*:\s*(\d+(?:\.\d+)?)"),
     re.compile(r"\bhighlight\s*:\s*\[\s*(\d+(?:\.\d+)?)"),
+    re.compile(r"\b(\d+(?:\.\d+)?)\s*\*\s*fps\b"),
 )
 _ARRAY_TIMES_RE = re.compile(
     r"\b(?:HIGHLIGHT_TIMES|BEAT_TIMES|STARTS)\s*=\s*\[([0-9.,\s]+)\]"

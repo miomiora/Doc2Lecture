@@ -143,11 +143,10 @@ def test_detect_missing_runtime_components_and_web_api(tmp_path: Path, monkeypat
 
 def test_inspect_and_detect_missing_remotion_deps(tmp_path: Path, monkeypatch) -> None:
     fake_repo = tmp_path / "repo"
-    scripts_dir = fake_repo / "src" / "motion_render" / "workbuddy" / "scripts"
-    (scripts_dir / "bin").mkdir(parents=True)
-    (scripts_dir / "wb.mjs").write_text("// wb", encoding="utf-8")
-    (scripts_dir / "bin" / "wb.mjs").write_text("// dev wb", encoding="utf-8")
-    (scripts_dir / "package.json").write_text('{"name":"workbuddy"}', encoding="utf-8")
+    motion_dir = fake_repo / "src" / "motion_render"
+    motion_dir.mkdir(parents=True)
+    (motion_dir / "runner.mjs").write_text("// native runner", encoding="utf-8")
+    (motion_dir / "package.json").write_text('{"name":"doc2lecture-motion-render"}', encoding="utf-8")
 
     monkeypatch.setattr(ri_mod, "find_node", lambda: "C:/nodejs/node.exe")
     monkeypatch.setattr(ri_mod, "find_npm", lambda: "C:/nodejs/npm.cmd")
@@ -160,19 +159,19 @@ def test_inspect_and_detect_missing_remotion_deps(tmp_path: Path, monkeypatch) -
         (fonts_dir / fname).write_bytes(b"font")
     monkeypatch.setattr(ri_mod, "find_fonts_dir", lambda: fonts_dir)
 
-    info = ri_mod.inspect_workbuddy_remotion_deps(repo_root=fake_repo)
+    info = ri_mod.inspect_remotion_deps(repo_root=fake_repo)
     assert info["ok"] is False
-    assert info["missing_packages"] == ["@babel/parser", "@babel/traverse", "npm"]
+    assert info["missing_packages"] == list(ri_mod.REMOTION_REQUIRED_PACKAGES)
     assert info["installable"] is True
     assert ri_mod.detect_missing_runtime_components(repo_root=fake_repo) == ["remotion"]
 
-    # After installing the 3 packages, both inspect and detect should report ready
-    for pkg in ("@babel/parser", "@babel/traverse", "npm"):
-        pkg_json = scripts_dir / "node_modules" / Path(*pkg.split("/")) / "package.json"
+    # After installing required Remotion packages, both inspect and detect should report ready
+    for pkg in ri_mod.REMOTION_REQUIRED_PACKAGES:
+        pkg_json = motion_dir / "node_modules" / Path(*pkg.split("/")) / "package.json"
         pkg_json.parent.mkdir(parents=True, exist_ok=True)
         pkg_json.write_text('{"name": "' + pkg + '"}', encoding="utf-8")
 
-    info2 = ri_mod.inspect_workbuddy_remotion_deps(repo_root=fake_repo)
+    info2 = ri_mod.inspect_remotion_deps(repo_root=fake_repo)
     assert info2["ok"] is True
     assert info2["missing_packages"] == []
     assert info2["installable"] is False
@@ -180,11 +179,10 @@ def test_inspect_and_detect_missing_remotion_deps(tmp_path: Path, monkeypatch) -
 
 
 def test_install_remotion_deps_runs_npm_and_validates(tmp_path: Path, monkeypatch) -> None:
-    scripts_dir = tmp_path / "scripts"
-    (scripts_dir / "bin").mkdir(parents=True)
-    (scripts_dir / "wb.mjs").write_text("// wb", encoding="utf-8")
-    (scripts_dir / "bin" / "wb.mjs").write_text("// dev wb", encoding="utf-8")
-    (scripts_dir / "package.json").write_text('{"name":"workbuddy"}', encoding="utf-8")
+    motion_dir = tmp_path / "motion_render"
+    motion_dir.mkdir(parents=True)
+    (motion_dir / "runner.mjs").write_text("// native runner", encoding="utf-8")
+    (motion_dir / "package.json").write_text('{"name":"doc2lecture-motion-render"}', encoding="utf-8")
 
     monkeypatch.setattr(ri_mod, "find_node", lambda: str(tmp_path / "node.exe"))
     monkeypatch.setattr(ri_mod, "find_npm", lambda: str(tmp_path / "npm.cmd"))
@@ -199,7 +197,7 @@ def test_install_remotion_deps_runs_npm_and_validates(tmp_path: Path, monkeypatc
     def _fake_run(cmd, **kwargs):
         calls.append(list(cmd))
         cwd = Path(kwargs["cwd"])
-        for pkg in ("@babel/parser", "@babel/traverse", "npm"):
+        for pkg in ri_mod.REMOTION_REQUIRED_PACKAGES:
             pj = cwd / "node_modules" / Path(*pkg.split("/")) / "package.json"
             pj.parent.mkdir(parents=True, exist_ok=True)
             pj.write_text('{"name":"' + pkg + '"}', encoding="utf-8")
@@ -207,14 +205,14 @@ def test_install_remotion_deps_runs_npm_and_validates(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(ri_mod.subprocess, "run", _fake_run)
 
-    res = ri_mod.install_remotion_deps(scripts_dir=scripts_dir)
+    res = ri_mod.install_remotion_deps(motion_dir=motion_dir)
     assert res["reused"] is False
-    assert set(res["installed_packages"]) == {"@babel/parser", "@babel/traverse", "npm"}
+    assert set(res["installed_packages"]) == set(ri_mod.REMOTION_REQUIRED_PACKAGES)
     assert len(calls) == 1
     assert calls[0][1:5] == ["install", "--omit=dev", "--no-audit", "--no-fund"]
 
     # Second run reuses installed packages without invoking npm again
-    res2 = ri_mod.install_remotion_deps(scripts_dir=scripts_dir)
+    res2 = ri_mod.install_remotion_deps(motion_dir=motion_dir)
     assert res2["reused"] is True
     assert len(calls) == 1
 
@@ -350,7 +348,7 @@ async def test_stage4_preflight_fails_fast_before_any_llm_call_when_remotion_mis
             "open-source-fonts": (True, "Noto Sans SC"),
             "tts": (True, "ok"),
             "asr": (True, "ok"),
-            "remotion-workbuddy": (False, "缺少 Remotion 引擎 Node 依赖（@babel/parser, @babel/traverse, npm）"),
+            "remotion": (False, "缺少 Remotion 动效引擎 Node 依赖（remotion, @remotion/bundler）"),
         }
 
     monkeypatch.setattr(runtime, "check_all_health", _fake_health)
@@ -359,11 +357,11 @@ async def test_stage4_preflight_fails_fast_before_any_llm_call_when_remotion_mis
     with pytest.raises(MediaEnvironmentError) as exc_info:
         await run_stage4_production(pdir, "L001", AppConfig(), llm, runtime)  # type: ignore[arg-type]
 
-    assert "remotion-workbuddy" in exc_info.value.missing_components
+    assert "remotion" in exc_info.value.missing_components
     assert exc_info.value.stage == "stage4"
     assert llm.calls == 0
 
-    # Fast mode (require_remotion=False) must NOT be blocked when only remotion-workbuddy is missing
+    # Fast mode (require_remotion=False) must NOT be blocked when only remotion is missing
     health_ok = await runtime.ensure_stage4_environment(require_remotion=False)
     assert health_ok["ffmpeg"][0] is True
     await runtime.close()
@@ -375,10 +373,10 @@ async def test_stage4_remotion_env_error_aborts_without_llm_repair_loop(tmp_path
     from doc2lecture.schemas.stage3 import AssetSpec
     from doc2lecture.stages.stage4_production import _produce_single_asset
 
-    # Normal TSX module import error during `wb render` must NOT be misclassified as an env error
+    # Normal TSX module import error during bundling must NOT be misclassified as an env error
     assert (
         is_remotion_environment_error(
-            RuntimeError("wb render failed (exit=1): Module not found: Error: Can't resolve 'nonexistent-lib' in scene-0.tsx"),
+            RuntimeError("Remotion bundle failed (exit=1): Module not found: Error: Can't resolve 'nonexistent-lib' in scene.tsx"),
             during_create=False,
         )
         is False
@@ -386,9 +384,9 @@ async def test_stage4_remotion_env_error_aborts_without_llm_repair_loop(tmp_path
     assert (
         is_remotion_environment_error(
             RuntimeError(
-                'wb create failed (exit=1): {"ok": false, "error": "Cannot find package \'@babel/parser\' imported from ..."}'
+                'Remotion preflight failed (exit=2): Missing native Remotion Node packages (@remotion/bundler, esbuild)'
             ),
-            during_create=True,
+            during_create=False,
         )
         is True
     )
@@ -417,10 +415,10 @@ export default Scene;
             self.calls += 1
             return valid_tsx
 
-    class _MissingBabelMedia:
+    class _MissingRemotionDepsMedia:
         async def render_remotion_motion(self, **kwargs):
             raise RuntimeError(
-                'wb create failed (exit=1): {"ok": false, "error": "Cannot find package \'@babel/parser\' imported from C:\\\\Code\\\\Doc2Lecture\\\\src"}'
+                "Remotion preflight failed (exit=2): Missing native Remotion Node packages (remotion, @remotion/bundler)"
             )
 
         async def render_svg(self, **kwargs):
@@ -453,7 +451,7 @@ export default Scene;
             max_repair_rounds=3,
             fps=30,
             llm=llm,  # type: ignore[arg-type]
-            media=_MissingBabelMedia(),  # type: ignore[arg-type]
+            media=_MissingRemotionDepsMedia(),  # type: ignore[arg-type]
             force=True,
             enable_deterministic_card_templates=False,
             skip_env_preflight=True,
@@ -503,7 +501,7 @@ async def test_stage3_preflight_fails_fast_when_tts_or_ffmpeg_missing(tmp_path: 
             "open-source-fonts": (True, "fonts"),
             "tts": (False, "本地 Qwen3-TTS weights missing"),
             "asr": (True, "disabled"),
-            "remotion-workbuddy": (True, "ok"),
+            "remotion": (True, "ok"),
         }
 
     async def _fail_if_called(**kwargs):
@@ -583,8 +581,8 @@ def test_batch_queue_halts_immediately_on_media_environment_error(tmp_path: Path
     async def fake_stage4(project_dir, lesson_id, cfg, llm, media, **kwargs):
         seen_lessons.append(("stage4", lesson_id))
         raise MediaEnvironmentError(
-            "Stage 4 缺少 Remotion 引擎依赖（@babel/parser）",
-            missing_components=["remotion-workbuddy"],
+            "Stage 4 缺少 Remotion 动效引擎依赖（@remotion/bundler）",
+            missing_components=["remotion"],
             stage="stage4",
         )
 
@@ -624,4 +622,4 @@ def test_batch_queue_halts_immediately_on_media_environment_error(tmp_path: Path
     assert bq.auto_resume is False
     assert bq.current_lesson_id == "L001"
     assert "L001" not in bq.failed_lessons
-    assert "remotion-workbuddy" in bq.halt_reason
+    assert "remotion" in bq.halt_reason

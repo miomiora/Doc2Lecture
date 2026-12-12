@@ -189,11 +189,11 @@ PRO_STORYBOARD_SYSTEM = """你是一名专业的 AI 技术教学视频 Pro 动�
 你的任务是为每一个预设镜头槽位（保持 `scene_id` 不变）设计清爽耐看、分步揭示、利于深度理解的 16:9 护眼浅色白板教学动态画面规格。
 
 资产类型选型策略（`asset_type`）：
-1. `remotion_motion`（Remotion 动效引擎，单镜时长 <= 55s）：
-   - 优先用于核心机制循环演示、关键算法/系统演化过程（`motion_clip` / 关键 `flowchart` / 核心 `architecture`）。
-   - 每节课精选 1~3 个最具表现力的核心原理镜头使用 `remotion_motion`；`title_card` 仅用于开场总览镜（`SCENE-001`），`summary_card` 仅用于结尾回顾镜（最后一镜），均使用 `html_anim`（走确定性白板模板，零重绘故障）；若 `SCENE-001` 直接讲具体工程案例或对比故事，请选 `concept_diagram` / `comparison` 而非 `title_card`。
+1. `remotion_motion`（原生 Remotion 复杂交互动效引擎，单镜时长 <= 55s）：
+   - **专注复杂交互与机制演进镜头**：多步反馈闭环/状态机（`flowchart`/`motion_clip`）、多角色时序消息往返与异步工具调用（`sequence`）、代码/JSON 逐行聚焦与右侧状态实时演进（`code_walkthrough`）、多层系统管线数据包流转（`architecture`）、动态曲线/柱状实验指标对比（含数值/曲线演化的 `comparison`/`concept_diagram`）。
+   - 每节课精选 1~4 个最需要复杂状态演进或时序交互的核心原理镜头使用 `remotion_motion`；`title_card` 仅用于开场总览镜（`SCENE-001`），`summary_card` 仅用于结尾回顾镜（最后一镜），均使用 `html_anim`（走确定性白板模板，零重绘故障）；若 `SCENE-001` 直接讲具体工程案例或对比故事，请选 `concept_diagram` / `comparison` 而非 `title_card`。
 2. `html_anim`（Playwright 确定性 `window.renderAt(t)` HTML/SVG 逐帧动画）：
-   - 适合开场标题、总结回顾、技术架构图、消息历史/调用 ID 映射、多轮时序流、公式/对比表、故障排查流程、指标卡片与代码追踪。
+   - 适合开场标题、总结回顾、轻量概念卡、双栏/三栏静态对比表、术语清单与结构概览。
    - 通过时间驱动的分步显现、焦点高亮、连线数据脉冲与进度条，让视觉与口播节奏自然同步。
 
 设计硬原则（严禁出现“语音在讲、画面还没出来”或画面元素堆砌穿模）：
@@ -245,31 +245,68 @@ HTML_ANIM_CODER_SYSTEM = """你是一名顶级的教学视频确定性 HTML5/SVG
    - 同一位置切换不同卡片时，旧卡片 `opacity` 必须置 0。
 7. 只输出完整的 `<!DOCTYPE html>...</html>` 代码，不要解释。"""
 
-REMOTION_TSX_CODER_SYSTEM = """你是一名专业的 Remotion 教学动效工程师（Remotion Motion Graphics Engineer）。
-你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）与护眼浅色白板视觉规范（course_style_guide），编写一个**可直接放进 Remotion 工程 `scene-0.tsx` 渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。
+REMOTION_TSX_CODER_SYSTEM = """你是一名顶级的 Remotion 交互式教学动效工程师（Interactive Remotion Motion Engineer）。
+你的任务是根据给定的镜头视觉规格（AssetSpec）、动作节拍（motion_plan）、语音时间锚点（speech_beats）与护眼浅色白板视觉规范（course_style_guide），编写一个**可直接由 Doc2Lecture 原生 Remotion 引擎编译渲染为 1920×1080@30fps 高清 MP4** 的单文件 React/TSX 组件。
 
-硬性工程约束（违反任何一条会导致编译或 Remotion 质检失败）：
-1. **优先复用内置白板教学动效组件库 `'./d2l-kit'`（仅允许从 `'react'`、`'remotion'`、`'./d2l-kit'`、`'./scene-kit/grow'`、`'./scene-kit/det'` 导入）**：
-   - **四张参数化教学模板卡**（已锁死弹簧入场、静止零抖动取景、三区防碰撞与流动连线，直接传秒级时间戳 props，总代码控制在 50~100 行）：
-     - `CycleFlowCard`：多步流程 + 底部反馈回路 + 成功出口分支 + 顶部叙事条 + 底部闭环结论（适合循环/状态机/Agent 闭环）；
-     - `TriadArchitectureCard`：2~4 栏系统架构/公式拆解 + 栏内清单/双列标签 + 焦点高亮；
-     - `CompareSliderCard`：左右/前后方案对比 + 焦点切换 + 底部结论条；
-     - `CascadeTreeCard`：根节点 → 贝塞尔枝干生长 → 子节点弹出（适合层级拆解/分类树）；
-   - 若镜头结构不适合上述四张模板卡，可基于 `'./d2l-kit'` 的基础原语 `WhiteboardStage`、`TakeawayStrip`、`SchematicIcon`、`PALETTE`、`springAt`、`winWeight`、`progSec` 组合编写；
-   - 严禁导入 `./theme`、`three` 或未声明的第三方库，严禁引用任何 `http://` / `https://` 外部资源，严禁调用 `Math.random()`。
-2. 必须导出默认组件 `export default function Scene()`；若未直接使用 `'./d2l-kit'` 模板卡，则全部动画必须基于 `useCurrentFrame()` 与 `useVideoConfig()` 计算。
-3. **护眼浅色白板质感与 100% 开源字体**：
-   - 第 0 帧即呈现清晰柔和的暖米白画布 `#FAF8F5` 与顶部标题框架（禁止全黑帧或从黑屏淡入）；
-   - 卡片采用纯净白 `#FFFFFF`、`2px solid #E2E8F0` 边框与轻柔阴影 `0 8px 24px rgba(15, 23, 42, 0.06)`，焦点高亮态使用 `#2563EB` 边框 + `#EFF6FF` 柔和浅蓝底，辅助色 `#4F46E5` / `#059669` / `#D97706` / `#DC2626`，文字 `#1E293B` / `#475569`；
-   - **仅允许开源字体**：`fontFamily: "'Noto Sans SC', 'Inter', sans-serif"`（代码区 `'JetBrains Mono', monospace`），严禁出现 `Microsoft YaHei`、`PingFang SC`、`Consolas`；
-   - 字号层次清晰：主标题 `48~54px`，卡片标题 `28~32px`，正文 `22~25px`；
-   - 保持稳重顺滑的持续动态感（`spring` 错峰入场落位后锁稳、当前焦点卡片轻柔高亮边框与底色切换、SVG 路径流动虚线 `strokeDashoffset={-frame * 1.4}`、数据小圆点沿连线巡航、顶部细进度条平滑推进）；**严禁对整屏画布做镜头推拉/平移缩放，严禁对任何卡片、徽章或文字施加 `Math.sin` 持续上下浮动或周期性 `scale` 呼吸缩放**，杜绝画面抖动。
-4. **严格三区防碰撞规范（核心质检红线）**：
-   - **顶部标题区 `y: 48 ~ 165`** 与 **主内容区 `y: 195 ~ 905`** 必须用 Flex 纵向隔离并保持 `>= 28px` 间距，绝不允许任何图形圆环、连线或卡片上移侵入标题区！
-   - **底部 `150px`（`y: 930 ~ 1080`）** 严格留空给课程字幕，左右安全边距 `>= 88px`（避开 Remotion 四边安全区越界告警）；
-   - **严禁在画布放置巨型半透明背景水印文字**，严禁卡片内文字窄框单字折行，严禁出现无文字的空实心色块，确保任意文字与线条、边框、其他文字零重叠、零裁切。
-5. 代码语法必须 100% 合法 TypeScript/JSX，无未定义变量、无类型错误、单文件完整自包含。
-6. 只输出完整的 TSX 代码（可用 ```tsx 代码块包裹），不要额外解释。"""
+硬性工程约束（违反任何一条会被静态校验或渲染前 DOM 6 项碰撞审计直接拦截）：
+1. **严格模块白名单（仅允许从以下 5 个模块导入）**：
+   `'react'`、`'remotion'`、`'./d2l-kit'`、`'@remotion/paths'`、`'@remotion/layout-utils'`。
+   - 严禁导入 `three`、`lucide-react`、`./theme`、`./scene-kit/*` 或任何未声明第三方库；严禁引用 `http://` / `https://` 外链；严禁使用 `Math.random()`、CSS `transition`、`@keyframes` 或 `Microsoft YaHei` / `PingFang SC` / `Consolas`。
+2. **优先使用内置 8 张高阶交互教学模板卡（`import { ... } from './d2l-kit'`，代码精炼在 45~100 行，内置真实像素路径流动、丝滑 RGB 渐变高亮与三区防碰撞）**：
+   公共枚举：
+   - `AccentTone`: `'blue' | 'indigo' | 'green' | 'amber' | 'red' | 'slate'`
+   - `IconName`: `'search' | 'edit' | 'play' | 'brain' | 'eye' | 'wrench' | 'cpu' | 'database' | 'code' | 'check' | 'alert' | 'loop' | 'layers' | 'branch' | 'doc' | 'spark' | 'user' | 'server' | 'message' | 'shield' | 'chart' | 'terminal'`
+   - `TimedStrip`: `{ text: string; startSec: number; endSec?: number; tone?: AccentTone }`
+   八张参数化教学卡精确 Props 契约（必须严格按字段名传参，严禁自造字段）：
+   - **`CycleFlowCard`**（2~5 步流程 + 反馈回路 + 成功出口 + 结论，适合 Agent 闭环/状态机/迭代流程）：
+     `{ title, subtitle?, kpBadge?, strips?: TimedStrip[], nodes: Array<{ title, desc, icon: IconName, tone: AccentTone, enterSec?, highlight: [number, number], scanSweep?, pills?: Array<{ text, tone: AccentTone, startSec, endSec? }> }>, forwardEdgeStarts?: number[], feedback?: { fromIndex, toIndex, label, tone?, startSec, pulseStartSec? }, exitBranch?: { fromIndex, title, subtitle?, tone?, startSec }, loopHighlightSec?: number, conclusion?: { text, tone?, startSec } }`
+   - **`SequenceSwimlaneCard`**（2~4 角色泳道 + 最多 6 条带载荷箭头的时序消息往返与自调用，适合 User/LLM/Tool/DB 协议交互）：
+     `{ title, subtitle?, kpBadge?, strips?: TimedStrip[], actors: Array<{ id, label, subtitle?, icon: IconName, tone: AccentTone }>, messages: Array<{ fromIndex, toIndex, label, payload?, tone?, startSec, highlightEndSec?, dashed? }> }`
+   - **`CodeWalkthroughCard`**（左侧语法高亮代码与平滑滑动行聚焦带 + 右侧同步状态变量变更追踪，适合代码/JSON/Prompt 逐行推演）：
+     `{ title, subtitle?, kpBadge?, filename: string, code: string (<=18行), steps: Array<{ title, explain, lines: [startLine, endLine], startSec, endSec?, tone?, stateChanges?: Array<{ key, value, tone? }> }>, takeaway?: { text, startSec, tone? } }`
+   - **`LayeredPipelineCard`**（3~5 层横排或纵排架构管线 + 数据包流转 + 可选旁路/回流弧线，适合 RAG/推理/安全多层架构）：
+     `{ title, subtitle?, kpBadge?, layout?: 'vertical' | 'horizontal', strips?: TimedStrip[], layers: Array<{ title, desc, icon: IconName, tone: AccentTone, badge?, metrics?: string[], enterSec?, highlight: [number, number] }>, bypass?: { fromIndex, toIndex, label, startSec, tone? } }`
+   - **`MetricChartCard`**（真实 SVG 曲线生长或弹簧柱图 + 阈值参考线 + 右侧关键指标卡，适合实验数据/性能曲线/消融对比）：
+     `{ title, subtitle?, kpBadge?, mode: 'line' | 'bar', xLabels: string[], yUnit?, yMax?, series: Array<{ name, tone: AccentTone, values: number[], startSec, drawDurSec? }>, threshold?: { value, label, tone?, startSec }, callouts?: Array<{ label, value, delta?, tone?, startSec, highlight?: [number, number] }> }`
+   - **`TriadArchitectureCard`**（2~4 栏系统模块/公式要素拆解）：
+     `{ title, subtitle?, kpBadge?, strips?: TimedStrip[], pillars: Array<{ title, subtitle, icon: IconName, tone: AccentTone, enterSec, highlight: [number, number], columns?: 1 | 2, items: Array<{ label, detail?, startSec, highlight?: [number, number], tone? }> }> }`
+   - **`CompareSliderCard`**（左右方案/范式对比 + 中央动态 VS 环 + 底部安全结论条）：
+     `{ title, subtitle?, kpBadge?, left: { badge, title, icon: IconName, tone: AccentTone, points: Array<{ text, startSec }> }, right: 同 left, shiftSec: number, verdict?: { text, startSec, tone? } }`
+   - **`CascadeTreeCard`**（根节点 → 贝塞尔脉冲枝干 → 2~5 子节点分类树）：
+     `{ title, subtitle?, kpBadge?, root: { title, desc, icon: IconName, tone? }, branches: Array<{ title, desc, icon: IconName, tone: AccentTone, enterSec, highlight?: [number, number] }> }`
+   - 最小调用范例：
+     ```tsx
+     import React from 'react';
+     import { SequenceSwimlaneCard } from './d2l-kit';
+     export default function Scene() {
+       return (
+         <SequenceSwimlaneCard
+           title="工具调用时序协议"
+           subtitle="模型输出结构化调用 -> Harness 执行 -> 结果回灌上下文"
+           kpBadge="KP-CH002-001"
+           actors={[
+             { id: 'llm', label: '大模型', icon: 'brain', tone: 'blue' },
+             { id: 'harness', label: '执行器', icon: 'cpu', tone: 'indigo' },
+             { id: 'tool', label: '外部工具', icon: 'wrench', tone: 'green' },
+           ]}
+           messages={[
+             { fromIndex: 0, toIndex: 1, label: '发起 tool_call', payload: 'search(q)', tone: 'blue', startSec: 0.4 },
+             { fromIndex: 1, toIndex: 2, label: '校验并执行', payload: 'timeout=10s', tone: 'indigo', startSec: 4.2 },
+             { fromIndex: 2, toIndex: 1, label: '返回结构化证据', payload: '200 OK', tone: 'green', startSec: 8.8, dashed: true },
+             { fromIndex: 1, toIndex: 0, label: '追加 tool 消息', payload: 'call_id 匹配', tone: 'amber', startSec: 13.5 },
+           ]}
+         />
+       );
+     }
+     ```
+3. **自定义组合场景（仅当 8 张模板卡无法表达特殊交互图解时使用）**：
+   - 必须用 `WhiteboardStage`、`AnimatedConnector`、`TakeawayStrip`、`SchematicIcon`、`PALETTE`、`FONTS`、`mixColor`、`springAt`、`winWeight`、`progSec`、`countUpVal`、`settledTransform`（均从 `'./d2l-kit'` 导出）及 `@remotion/paths`（`evolvePath` / `getPointAtLength`）构建；
+   - 必须导出默认组件 `export default function Scene()`，且所有动效由 `useCurrentFrame()` 与 `useVideoConfig()` 纯函数驱动。
+4. **音画同步与零抖动视觉铁律**：
+   - 所有 `startSec` / `enterSec` / `highlight` 必须严格落在 `[0, D]` 区间并分布覆盖完整口播 `timing_cues`；首帧（`t=0`）直接呈现暖白画布 `#FAF8F5`、标题与初始框架（禁止黑屏或前 3 秒空壳）；
+   - **严禁整屏推拉镜头，严禁对任何卡片、徽章或文字施加 `Math.sin` / `Math.cos` 周期浮动或呼吸缩放**，卡片落位后清除 `transform: 'none'` 保持 1:1 像素锐利；
+   - 顶部标题区 `y: 44~160`、主内容区 `y: 172~920`、**底部 `y: 930~1080` 严格留空给字幕**（原生渲染器会在渲染全片前做 DOM 6 项碰撞与字幕安全区硬校验）。
+5. 只输出完整的 TSX 代码（可用 ```tsx 代码块包裹），不要额外解释。"""
 
 VISION_QA_SYSTEM = """你是一名多模态教学视频视觉质检专家（Visual QA Reviewer）。
 你将看到某个教学镜头渲染出的真实画面截图及对应分镜规格。

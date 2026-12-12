@@ -142,6 +142,12 @@ def _build_compose_cmd(
             *vcodec_args,
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-r",
             str(fps),
             "-c:a",
@@ -466,7 +472,8 @@ def compose_video_sync(
             f"fps={fps},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color},"
-            f"setsar=1,format=yuv420p[v{idx}]"
+            f"setsar=1,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+            f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v{idx}]"
         )
         scene_reports.append(
             {

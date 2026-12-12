@@ -546,12 +546,14 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
                 )
             )
 
-        # Ensure at least one flagship non-card scene uses Remotion (motion_render) if duration permits
+        # Ensure at least one complex interactive mechanism scene uses Remotion if a suitable candidate exists
+        _interactive_visual_types = {"motion_clip", "flowchart", "sequence", "code_walkthrough", "architecture"}
         if remotion_count == 0 and assets:
             preferred = [
                 a
                 for a in assets
-                if a.duration_ms <= 58_000
+                if 6_000 <= a.duration_ms <= 58_000
+                and a.visual_type in _interactive_visual_types
                 and not (
                     config.pipeline.enable_deterministic_card_templates
                     and a.visual_type in ("title_card", "summary_card")
@@ -559,8 +561,6 @@ class ProDynamicStoryboardStrategy(StoryboardStrategy):
             ]
             if preferred:
                 preferred[0].asset_type = "remotion_motion"
-            elif assets[0].duration_ms <= 58_000 and not config.pipeline.enable_deterministic_card_templates:
-                assets[0].asset_type = "remotion_motion"
 
         total_ms = slots[-1].audio_end_ms if slots else audio_manifest.total_duration_ms
         storyboard = Storyboard(

@@ -798,31 +798,68 @@ def test_d2l_v2_runtime_and_remotion_kit_gates_and_staging(tmp_path: Path) -> No
     assert validate_remotion_tsx_code(kit_tsx) == []
     assert validate_animation_timing_sync(kit_tsx, lang="tsx", duration_s=24.0, timing_cues=cues) == []
 
-    # Still blocks forbidden URLs, Math.random(), and proprietary fonts even with ./d2l-kit
+    # Still blocks forbidden URLs, Math.random(), proprietary fonts, CSS transition, disallowed imports, and Math.sin jitter
     bad_kit_tsx = kit_tsx.replace("闭环", "https://evil.example/x.png") + "\n// Microsoft YaHei Math.random()"
     bad_errs = validate_remotion_tsx_code(bad_kit_tsx)
     assert any("external URL" in e for e in bad_errs)
     assert any("proprietary font" in e.lower() for e in bad_errs)
     assert any("Math.random" in e for e in bad_errs)
 
-    # 3. _stage_d2l_remotion_kit copies clean offline Remotion kit into workbuddy project dir
+    bad_motion_tsx = (
+        "import React from 'react';\n"
+        "import { Box } from 'lucide-react';\n"
+        "import { useCurrentFrame } from 'remotion';\n"
+        "export default function Scene() {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const breatheS = 1 + 0.05 * Math.sin(frame / 16);\n"
+        "  return <div style={{ transition: 'all 0.3s', transform: `scale(${breatheS})` }} />;\n"
+        "}\n"
+    )
+    bad_motion_errs = validate_remotion_tsx_code(bad_motion_tsx)
+    assert any("disallowed module" in e.lower() for e in bad_motion_errs)
+    assert any("transition" in e.lower() for e in bad_motion_errs)
+    assert any("math.sin" in e.lower() for e in bad_motion_errs)
+
+    # Interactive d2l-kit cards + frame * fps timing cues pass both static and timing sync gates
+    seq_tsx = (
+        "import React from 'react';\n"
+        "import { SequenceSwimlaneCard } from './d2l-kit';\n"
+        "export default function Scene() {\n"
+        "  return <SequenceSwimlaneCard title='协议' actors={[\n"
+        "    { id: 'a', label: 'LLM', icon: 'brain', tone: 'blue' },\n"
+        "    { id: 'b', label: 'Tool', icon: 'wrench', tone: 'green' },\n"
+        "  ]} messages={[\n"
+        "    { fromIndex: 0, toIndex: 1, label: '调用', startSec: 0.4 },\n"
+        "    { fromIndex: 1, toIndex: 0, label: '返回', startSec: 15.2, dashed: true },\n"
+        "  ]} />;\n"
+        "}\n"
+    )
+    assert validate_remotion_tsx_code(seq_tsx) == []
+    assert validate_animation_timing_sync(seq_tsx, lang="tsx", duration_s=24.0, timing_cues=cues) == []
+
+    # 3. _stage_d2l_remotion_kit copies clean offline Remotion kit (core + cards + interactive_cards)
     _stage_d2l_remotion_kit(tmp_path)
     kit_dir = tmp_path / "d2l-kit"
     assert (kit_dir / "index.ts").is_file()
     assert (kit_dir / "core.tsx").is_file()
     assert (kit_dir / "cards.tsx").is_file()
-    for f in (kit_dir / "core.tsx", kit_dir / "cards.tsx"):
+    assert (kit_dir / "interactive_cards.tsx").is_file()
+    for f in (kit_dir / "core.tsx", kit_dir / "cards.tsx", kit_dir / "interactive_cards.tsx"):
         txt = f.read_text(encoding="utf-8")
         assert "Math.random(" not in txt
+        assert "Math.sin(" not in txt
+        assert "feTurbulence" not in txt
         assert "http://" not in txt and "https://" not in txt
         assert "Microsoft YaHei" not in txt and "PingFang SC" not in txt
     cards_txt = (kit_dir / "cards.tsx").read_text(encoding="utf-8")
     assert "breathe(" not in cards_txt
-    assert "Math.sin(" not in cards_txt
     assert "autoCam" not in cards_txt
     core_txt = (kit_dir / "core.tsx").read_text(encoding="utf-8")
     assert "backgroundPosition:" not in core_txt
-    assert "ambientPush * Math.sin" not in core_txt
+    assert "CameraRig" not in core_txt
+    inter_txt = (kit_dir / "interactive_cards.tsx").read_text(encoding="utf-8")
+    for card_name in ("SequenceSwimlaneCard", "CodeWalkthroughCard", "LayeredPipelineCard", "MetricChartCard"):
+        assert f"export const {card_name}" in inter_txt
 
     # 4. Outdated inlined stage runtime is detected and hot-upgraded in-place idempotently
     from visual_render.stage_runtime import is_stage_runtime_outdated

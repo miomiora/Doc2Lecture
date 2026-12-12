@@ -1391,12 +1391,13 @@ async def _produce_single_asset(
         )
 
     # -------------------------------------------------------------------------
-    # Branch C: Remotion Motion Graphics -> motion_render (WorkBuddy/Remotion) -> QA -> MP4
+    # Branch C: Native Remotion Interactive Motion -> runner.mjs (DOM Audit + MP4)
     # -------------------------------------------------------------------------
     if asset.asset_type == "remotion_motion":
         tsx_file = project_assets_dir / f"{asset.asset_id}.tsx"
         mp4_file = project_assets_dir / f"{asset.asset_id}.mp4"
-        duration_seconds = max(2, min(60, math.ceil((asset.duration_ms + 250) / 1000.0)))
+        duration_seconds = max(2.0, min(60.0, round((asset.duration_ms + 100) / 1000.0, 2)))
+        duration_frames = max(2, round(duration_seconds * fps))
 
         if (
             not force
@@ -1416,7 +1417,7 @@ async def _produce_single_asset(
                 staged_timeline_rel_path=f"assets/{asset.asset_id}.mp4",
                 width=asset.width,
                 height=asset.height,
-                duration_ms=duration_seconds * 1000,
+                duration_ms=round(duration_seconds * 1000),
                 render_status="SUCCESS",
             )
         if not force and spec_cache_fresh and allow_svg_fallback:
@@ -1437,7 +1438,7 @@ async def _produce_single_asset(
             escalated_reasoning = _escalation(attempt, 2)
             base_prompt = (
                 f"{shared_prefix}\n\n"
-                f"当前待制作 Remotion scene-0.tsx 规格（总时长 {duration_seconds}s = {duration_seconds * fps} 帧，{asset.width}x{asset.height}@{fps}fps）：\n"
+                f"当前待制作 Remotion scene.tsx 规格（总时长 {duration_seconds:.2f}s = {duration_frames} 帧，{asset.width}x{asset.height}@{fps}fps）：\n"
                 f"{asset_compact}\n\n"
                 f"{speech_block}"
             )
@@ -1489,22 +1490,38 @@ async def _produce_single_asset(
                 continue
 
             tsx_file.write_text(tsx_code, encoding="utf-8")
-            _say(f"[D1] {asset.asset_id} (remotion): TSX 就绪，正在 Remotion 编译渲染 {duration_seconds}s 视频...")
+            _say(f"[D1] {asset.asset_id} (remotion): TSX 就绪，正在 Remotion DOM 预检与渲染 {duration_seconds:.1f}s 视频...")
             try:
-                archived_mp4, video_rel, actual_dur_ms = await media.render_remotion_motion(
-                    lesson_id=lesson_id,
-                    scene_id=asset.asset_id,
-                    tsx_code=tsx_code,
-                    duration_seconds=duration_seconds,
-                    prompt=f"{asset.title} - {asset.description[:120]}",
-                    style=asset.remotion_style,
-                    width=asset.width,
-                    height=asset.height,
-                    fps=fps,
-                    project_assets_dir=project_assets_dir,
-                )
+                vqa_probe_dir = (project_assets_dir / f"{asset.asset_id}_vqa") if enable_vision_qa else None
+                render_kwargs: dict[str, Any] = {
+                    "lesson_id": lesson_id,
+                    "scene_id": asset.asset_id,
+                    "tsx_code": tsx_code,
+                    "duration_seconds": duration_seconds,
+                    "prompt": f"{asset.title} - {asset.description[:120]}",
+                    "style": asset.remotion_style,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "fps": fps,
+                    "project_assets_dir": project_assets_dir,
+                }
+                if vqa_probe_dir is not None:
+                    try:
+                        _rm_params = inspect.signature(media.render_remotion_motion).parameters
+                        if "probe_dir" in _rm_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _rm_params.values()
+                        ):
+                            render_kwargs["probe_dir"] = vqa_probe_dir
+                    except (TypeError, ValueError):
+                        pass
+                archived_mp4, video_rel, actual_dur_ms = await media.render_remotion_motion(**render_kwargs)
                 if enable_vision_qa and attempt < max_repair_rounds:
-                    probe_imgs = await asyncio.to_thread(
+                    pre_probes = (
+                        sorted(vqa_probe_dir.glob("probe_*.png"))
+                        if (vqa_probe_dir is not None and vqa_probe_dir.is_dir())
+                        else []
+                    )
+                    probe_imgs = pre_probes or await asyncio.to_thread(
                         _extract_mp4_probe_frames,
                         archived_mp4,
                         project_assets_dir / f"{asset.asset_id}_vqa",
@@ -1543,7 +1560,7 @@ async def _produce_single_asset(
                     )
                     raise MediaEnvironmentError(
                         f"Remotion 动效引擎运行环境异常（已早停，不再消耗视觉模型 Token 修复）：{exc}",
-                        missing_components=["remotion-workbuddy"],
+                        missing_components=["remotion"],
                         stage="stage4",
                     ) from exc
                 code_error_feedback = f"Remotion 动效引擎渲染或质检失败：{exc}"
@@ -1565,7 +1582,7 @@ async def _produce_single_asset(
             source_code_path=str(tsx_file) if tsx_file.exists() else "",
             width=asset.width,
             height=asset.height,
-            duration_ms=duration_seconds * 1000,
+            duration_ms=round(duration_seconds * 1000),
             render_status="FAILED",
             repair_attempts=max_repair_rounds,
             error_message=last_error or code_error_feedback,
