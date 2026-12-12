@@ -95,6 +95,13 @@ def detect_dag_cycles(dep_graph: KnowledgeDependencyGraph) -> list[str]:
     return sorted([n for n in nodes if in_deg[n] > 0])
 
 
+def max_curriculum_lessons_for_kps(total_kps: int) -> int:
+    """Maximum allowed lesson count before the anti-fragmentation hard gate triggers."""
+    if total_kps <= 0:
+        return 0
+    return max(3, math.ceil(total_kps / 1.8))
+
+
 def compute_and_validate_curriculum(
     master: KnowledgeMaster,
     dep_graph: KnowledgeDependencyGraph,
@@ -162,7 +169,7 @@ def compute_and_validate_curriculum(
 
     total_kps = len(master.knowledge_points)
     if len(lessons) >= 5 and total_kps > 0:
-        max_reasonable_lessons = max(3, math.ceil(total_kps / 1.8))
+        max_reasonable_lessons = max_curriculum_lessons_for_kps(total_kps)
         if len(lessons) > max_reasonable_lessons:
             errors.append(
                 f"Curriculum over-fragmented: planned {len(lessons)} lessons for {total_kps} knowledge points "

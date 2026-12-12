@@ -25,6 +25,7 @@ from doc2lecture.config import AppConfig
 from doc2lecture.engine.gates import (
     GateError,
     compute_and_validate_curriculum,
+    max_curriculum_lessons_for_kps,
     validate_book_structure,
     validate_chapter_knowledge,
 )
@@ -86,6 +87,39 @@ _HEADING_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _LESSON_NUM_RE = re.compile(r"(\d+)$")
+_SECTION_TRAILING_PAREN_RE = re.compile(r"\s*[\(（]([^()（）]+)[\)）]\s*$")
+_SECTION_ANNOTATION_BODY_RE = re.compile(
+    r"(?:"
+    r"(?:图|表|实验|代码|清单|案例|框)\s*\d"
+    r"|(?<![A-Za-z])(?:fig(?:ure)?|table|exp(?:eriment)?|listing)\.?\s*\d"
+    r"|含实验|章首|导言|接口补充|工具参考|★"
+    r"|^续\s*[:：]"
+    r"|(?<!\d)\d+\.\d+(?:\.\d+)+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _normalize_source_section(raw: str | None) -> str:
+    """Strip noisy trailing figure/experiment/meta parenthetical suffixes from `source_section`.
+
+    Preserves legitimate short acronym/translation parentheses like `8.5 SFT（监督微调）` or `3.1 检索 (RAG)`.
+    """
+    text = " ".join((raw or "").split()).strip()
+    if not text:
+        return ""
+    while True:
+        m = _SECTION_TRAILING_PAREN_RE.search(text)
+        if not m:
+            break
+        body = m.group(1).strip()
+        if not _SECTION_ANNOTATION_BODY_RE.search(body):
+            break
+        candidate = text[: m.start()].strip()
+        if not candidate:
+            break
+        text = candidate
+    return text
 
 
 def _normalize_chapter_knowledge(ck: ChapterKnowledge, ch: ChapterInfo) -> tuple[int, int]:
@@ -136,12 +170,15 @@ def _normalize_chapter_knowledge(ck: ChapterKnowledge, ch: ChapterInfo) -> tuple
             clamped = sorted({max(ch.start_pdf_page, min(ch.end_pdf_page, int(p))) for p in kp.source.pdf_pages})
             kp.source.pdf_pages = clamped or [ch.start_pdf_page]
 
-        # Backfill missing source_section from chapter section page spans when available
-        if not (kp.source.source_section or "").strip() and ch.sections:
+        # Normalize noisy figure/experiment suffixes & backfill missing source_section from chapter spans
+        cleaned_sec = _normalize_source_section(kp.source.source_section)
+        if cleaned_sec:
+            kp.source.source_section = cleaned_sec
+        elif ch.sections:
             first_p = kp.source.pdf_pages[0]
             for sec in ch.sections:
                 if sec.start_pdf_page <= first_p <= sec.end_pdf_page:
-                    kp.source.source_section = f"{sec.section_id} {sec.title}".strip()
+                    kp.source.source_section = _normalize_source_section(f"{sec.section_id} {sec.title}")
                     break
 
     return dropped_dups, renamed_count
@@ -156,7 +193,7 @@ def _format_compact_kp_digest(master: KnowledgeMaster) -> str:
         dur = kp.teaching_requirements.recommended_duration
         pre = ",".join(kp.prerequisites) if kp.prerequisites else "-"
         pages = ",".join(str(p) for p in kp.source.pdf_pages[:4]) if kp.source.pdf_pages else "-"
-        sec = " ".join((kp.source.source_section or "-").split())[:36] or "-"
+        sec = _normalize_source_section(kp.source.source_section)[:36] or "-"
         desc = " ".join(kp.description.split())[:130]
         must_cnt = len(kp.teaching_requirements.must_explain)
         lines.append(
@@ -174,7 +211,7 @@ def _format_rich_batch_kps(kps: list[KnowledgePoint]) -> str:
         entry: dict[str, object] = {
             "id": kp.knowledge_id,
             "ch": kp.chapter_id,
-            "sec": " ".join((kp.source.source_section or "").split())[:48],
+            "sec": _normalize_source_section(kp.source.source_section)[:48],
             "name": kp.name,
             "imp": imp,
             "diff": diff,
@@ -257,6 +294,28 @@ def _normalize_plan_prerequisites(plan: CurriculumPlan, master: KnowledgeMaster)
             if target_lid and target_lid != lesson.lesson_id and target_lid not in cleaned:
                 cleaned.append(target_lid)
         lesson.prerequisites = cleaned
+
+
+def _validate_slice_bundle(
+    project_id: str,
+    slice_kps: list[KnowledgePoint],
+    bundle: _ArchitectBundle,
+) -> list[str]:
+    """Normalize prerequisites inside a planning slice and run the local curriculum hard gate."""
+    slice_master = KnowledgeMaster(
+        project_id=project_id,
+        total_count=len(slice_kps),
+        knowledge_points=slice_kps,
+    )
+    _normalize_plan_prerequisites(bundle.curriculum_plan, slice_master)
+    slice_kp_ids = {k.knowledge_id for k in slice_kps}
+    slice_baseline = _build_baseline_kp_dependency_graph(slice_kps, slice_kp_ids)
+    _, errs = compute_and_validate_curriculum(
+        slice_master,
+        _merge_dependency_graphs([slice_baseline, bundle.dependency_graph], slice_kp_ids),
+        bundle.curriculum_plan,
+    )
+    return errs
 
 
 class _ArchitectBundle(BaseModel):
@@ -1595,6 +1654,21 @@ async def run_stage1_curriculum(
 
                 prior_ctx = "\n".join(prior_kps[-160:]) if prior_kps else "（无前序知识点）"
                 prior_les_ctx = "\n".join(prior_lessons[-60:]) if prior_lessons else "（无前序课程）"
+                lesson_budget_hint = ""
+                if len(slice_kps) >= 5:
+                    max_slice_lessons = max_curriculum_lessons_for_kps(len(slice_kps))
+                    rec_min_lessons = max(2, math.ceil(len(slice_kps) / 3.0))
+                    rec_max_lessons = max(rec_min_lessons, min(max_slice_lessons, len(slice_kps) // 2))
+                    rec_range = (
+                        f"{rec_min_lessons}"
+                        if rec_min_lessons == rec_max_lessons
+                        else f"{rec_min_lessons}~{rec_max_lessons}"
+                    )
+                    lesson_budget_hint = (
+                        f"本批总课时数**严格不得超过 {max_slice_lessons} 节**（建议 {rec_range} 节，平均 ≥ 2 个 KP/课；"
+                        "若存在多个细分小节或相邻短小节，必须按上位小节/连续逻辑主线合并为 2~3 KP/课，严禁逐条小节一比一拆成单 KP 碎课）；"
+                    )
+
                 s_prompt = (
                     f"书籍/资料总名称：{book_structure.book_title}\n"
                     f"全书核心主线：{book_structure.core_thread}\n"
@@ -1605,7 +1679,7 @@ async def run_stage1_curriculum(
                     f"本批待排课知识点详情（共 {len(slice_kps)} 项，必须 100% 覆盖全部 core 知识点，原则上覆盖全部 important）：\n"
                     f"{_format_rich_batch_kps(slice_kps)}\n\n"
                     "排课硬要求：\n"
-                    "1. 严格沿 `sec` 小节与核心主题边界聚合，一课聚焦 1 个清晰主题（通常 2~3 个紧密关联 KP；硬核机制/实验可 1~2 个 KP；严禁跨无关小节硬拼 5 个 KP 的拼盘课）；\n"
+                    f"1. {lesson_budget_hint}优先沿 `sec` 上位小节与核心主题边界聚合，一课聚焦 1 个清晰主题（常规 2~3 个紧密关联 KP，仅极少数硬核机制/实验可单设 1~2 个 KP；严禁跨无关主题硬拼 ≥ 5 个 KP 的拼盘课）；\n"
                     "2. `duration_minutes` 按难度与展开深度实事求是设定（6~16 分钟，严禁全部硬写 10 分钟）；\n"
                     "3. `lesson_title` 必须与本课实际 `knowledge_points` 严格一致；`source_mapping` 留空 `[]`；每课各列表字段保持 2~3 条精炼要点；\n"
                     "4. 系统已自动合并 A2 提取的 `pre` 基础依赖边，`dependency_graph.edges` 仅需补充重要的跨章/关键依赖边即可。"
@@ -1628,36 +1702,55 @@ async def run_stage1_curriculum(
                         )
                     raise
 
-                # Local per-slice gate check (1 quick local retry if batch dropped core KPs)
-                slice_master = KnowledgeMaster(
-                    project_id=status.project_id,
-                    total_count=len(slice_kps),
-                    knowledge_points=slice_kps,
-                )
-                _normalize_plan_prerequisites(bundle.curriculum_plan, slice_master)
-                slice_kp_ids = {k.knowledge_id for k in slice_kps}
-                slice_baseline = _build_baseline_kp_dependency_graph(slice_kps, slice_kp_ids)
-                _, b_errs = compute_and_validate_curriculum(
-                    slice_master,
-                    _merge_dependency_graphs([slice_baseline, bundle.dependency_graph], slice_kp_ids),
-                    bundle.curriculum_plan,
-                )
+                # Local per-slice gate check with verified local retries (up to 2)
+                b_errs = _validate_slice_bundle(status.project_id, slice_kps, bundle)
                 if b_errs:
-                    _emit(f"[A3] 批次「{slice_label}」局部闸门未通过（{b_errs[0][:80]}），局部重试 1 次...")
-                    try:
-                        bundle = await llm.complete_structured(
-                            role="curriculum_architect",
-                            system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
-                            user_prompt=s_prompt + "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(b_errs),
-                            response_model=_ArchitectBundle,
+                    best_bundle = bundle
+                    best_errs = b_errs
+                    max_local_retries = 2
+                    for retry_no in range(1, max_local_retries + 1):
+                        _emit(
+                            f"[A3] 批次「{slice_label}」局部闸门未通过（{best_errs[0][:100]}），"
+                            f"局部重试 {retry_no}/{max_local_retries}..."
                         )
-                    except Exception as exc:
-                        if _is_splittable_a3_error(exc) and len(slice_kps) >= 6 and depth < 3:
-                            return await _run_bisected(
-                                f"批次「{slice_label}」（{len(slice_kps)} KP）局部重试触发输出截断/JSON或上下文异常，",
-                                tighten_ceiling=_is_output_capacity_bisect_error(exc),
+                        retry_tail = "\n\n【本批次局部闸门错误，请立即修复】\n- " + "\n- ".join(best_errs)
+                        if retry_no >= 2:
+                            retry_tail += (
+                                "\n（这是本批最后一次局部修复，请严格按上述硬上限合并相邻/同主题知识点为 2~3 KP/课，"
+                                "并确保 100% 覆盖全部 core 知识点。）"
                             )
-                        raise
+                        try:
+                            cand = await llm.complete_structured(
+                                role="curriculum_architect",
+                                system_prompt=CURRICULUM_ARCHITECT_SYSTEM,
+                                user_prompt=s_prompt + retry_tail,
+                                response_model=_ArchitectBundle,
+                            )
+                        except Exception as exc:
+                            if _is_splittable_a3_error(exc) and len(slice_kps) >= 6 and depth < 3:
+                                return await _run_bisected(
+                                    f"批次「{slice_label}」（{len(slice_kps)} KP）局部重试触发输出截断/JSON或上下文异常，",
+                                    tighten_ceiling=_is_output_capacity_bisect_error(exc),
+                                )
+                            raise
+                        cand_errs = _validate_slice_bundle(status.project_id, slice_kps, cand)
+                        if not cand_errs:
+                            best_bundle = cand
+                            best_errs = []
+                            _emit(
+                                f"[A3] 批次「{slice_label}」局部重试 {retry_no}/{max_local_retries} 已通过局部闸门"
+                                f"（共 {len(cand.curriculum_plan.iter_lessons())} 节课）"
+                            )
+                            break
+                        if len(cand_errs) <= len(best_errs):
+                            best_bundle = cand
+                            best_errs = cand_errs
+                    if best_errs:
+                        _emit(
+                            f"[A3] 批次「{slice_label}」经 {max_local_retries} 次局部重试仍未通过局部闸门"
+                            f"（{best_errs[0][:100]}），将交由全局闸门统一复核..."
+                        )
+                    bundle = best_bundle
                 return bundle
 
             use_hierarchical = (
@@ -1717,8 +1810,12 @@ async def run_stage1_curriculum(
                         loaded_from_disk: _ArchitectBundle | None = None
                         if not force and not repair_feedback and cache_file.exists():
                             try:
-                                loaded_from_disk = _ArchitectBundle.model_validate_json(cache_file.read_text(encoding="utf-8"))
-                                _emit(f"[A3] 复用批次 {b_idx + 1}/{len(batches)} 断点缓存：{b_label}（{len(b_kps)} KP）")
+                                cand_cached = _ArchitectBundle.model_validate_json(cache_file.read_text(encoding="utf-8"))
+                                if not _validate_slice_bundle(status.project_id, b_kps, cand_cached):
+                                    loaded_from_disk = cand_cached
+                                    _emit(f"[A3] 复用批次 {b_idx + 1}/{len(batches)} 断点缓存：{b_label}（{len(b_kps)} KP）")
+                                else:
+                                    _emit(f"[A3] 批次 {b_idx + 1}/{len(batches)} 断点缓存未通过局部闸门，重新规划：{b_label}")
                             except Exception:
                                 loaded_from_disk = None
 
@@ -1737,11 +1834,12 @@ async def run_stage1_curriculum(
                                 batch_hint=f"（第 {b_idx + 1}/{len(batches)} 批）",
                             )
                             batch_bundles[b_idx] = b_bundle
-                            try:
-                                a3_batch_cache_dir.mkdir(parents=True, exist_ok=True)
-                                cache_file.write_text(b_bundle.model_dump_json(indent=2), encoding="utf-8")
-                            except OSError:
-                                pass
+                            if not _validate_slice_bundle(status.project_id, b_kps, b_bundle):
+                                try:
+                                    a3_batch_cache_dir.mkdir(parents=True, exist_ok=True)
+                                    cache_file.write_text(b_bundle.model_dump_json(indent=2), encoding="utf-8")
+                                except OSError:
+                                    pass
 
                     cur_bundle = batch_bundles[b_idx]
                     preview_mods, preview_lids = _renumber_modules_and_lessons(

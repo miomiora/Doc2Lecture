@@ -907,3 +907,195 @@ async def test_stage1_a3_local_gate_retry_failure_also_bisects(tmp_path: Path) -
     assert cov.core.coverage_rate == 1.0
     assert len(plan.iter_lessons()) == 3
     assert any("局部重试触发输出截断/JSON" in ev for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_stage1_a3_prompt_budget_verified_local_retries_and_poisoned_cache_guard(tmp_path: Path) -> None:
+    pdir = tmp_path / "proj_gate_verified_retry"
+    (pdir / "source").mkdir(parents=True)
+    s1_dir = pdir / "stage1_curriculum"
+    ch_dir = s1_dir / "chapters"
+    ch_dir.mkdir(parents=True)
+
+    demo_src = pdir / "source" / "demo.pdf"
+    demo_src.write_bytes(b"%PDF-1.4\n%fake\n")
+    pages = [ParsedPage(pdf_page=i, char_count=200, text=f"Page {i} content") for i in range(1, 7)]
+    parsed = ParsedBook(source_filename="demo.pdf", total_pages=6, pages=pages)
+    (pdir / "source" / "parsed_pages.json").write_text(parsed.model_dump_json(), encoding="utf-8")
+
+    ch1 = ChapterInfo(chapter_id="CH-001", title="核心基础", start_pdf_page=1, end_pdf_page=6)
+    book_struct = BookStructure(book_title="Agent 工程指南", core_thread="从原理到实战", total_pages=6, chapters=[ch1])
+    (s1_dir / "book_structure.json").write_text(book_struct.model_dump_json(), encoding="utf-8")
+
+    ch1_kps = [
+        _make_kp("CH-001", 1, "1.1 导论（图1-1）"),
+        _make_kp("CH-001", 2, "1.1 导论（实验1-1 ★）", prereqs=["KP-CH001-001"]),
+        _make_kp("CH-001", 3, "1.2 记忆（1.2.1 短期记忆）", prereqs=["KP-CH001-002"]),
+        _make_kp("CH-001", 4, "1.2 记忆（1.2.2 长期记忆）", prereqs=["KP-CH001-003"]),
+        _make_kp("CH-001", 5, "1.3 工具（图1-3）", prereqs=["KP-CH001-004"]),
+        _make_kp("CH-001", 6, "1.3 工具（实验1-2）", prereqs=["KP-CH001-005"]),
+    ]
+    ck1 = ChapterKnowledge(
+        chapter_id="CH-001",
+        chapter_title=ch1.title,
+        start_pdf_page=1,
+        end_pdf_page=6,
+        knowledge_points=ch1_kps,
+    )
+    (ch_dir / "CH-001_knowledge.json").write_text(ck1.model_dump_json(), encoding="utf-8")
+
+    from doc2lecture.engine.state import compute_inputs_hash
+    from doc2lecture.stages.stage1_curriculum import _a3_batch_cache_sig, _chapter_content_sig
+
+    parsed_path = pdir / "source" / "parsed_pages.json"
+    status = ProjectStatus(
+        project_id="proj_gate_verified_retry",
+        source_pdf="source/demo.pdf",
+        steps={
+            "A0_parse_pdf": StepRecord(
+                task_id="A0_parse_pdf",
+                status=TaskStatus.SUCCESS,
+                input_hash=compute_inputs_hash([demo_src]),
+                output_files=[str(parsed_path)],
+            ),
+            "A1_book_structure": StepRecord(
+                task_id="A1_book_structure",
+                status=TaskStatus.SUCCESS,
+                input_hash=compute_inputs_hash([parsed_path]),
+                output_files=[str(s1_dir / "book_structure.json")],
+            ),
+            "A2_extract_CH-001": StepRecord(
+                task_id="A2_extract_CH-001",
+                status=TaskStatus.SUCCESS,
+                input_hash=_chapter_content_sig(parsed, ch1),
+                output_files=[str(ch_dir / "CH-001_knowledge.json")],
+            ),
+        },
+    )
+    status.save(pdir)
+
+    # Seed a poisoned over-fragmented disk cache file (6 lessons for 6 KPs > max allowed 4)
+    cache_dir = s1_dir / "a3_batch_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    b_sig = _a3_batch_cache_sig(ch1_kps, prior_lessons_tail=[], repair_feedback="")
+    poisoned_bundle = _ArchitectBundle(
+        dependency_graph=KnowledgeDependencyGraph(edges=[]),
+        curriculum_plan=CurriculumPlan(
+            course_id="COURSE-POISON",
+            course_title="Agent 工程指南",
+            source_book="demo.pdf",
+            modules=[
+                CurriculumModule(
+                    module_id="M01",
+                    module_title="模块 CH-001",
+                    chapters=[
+                        CurriculumChapter(
+                            chapter_id="CH-001",
+                            chapter_title="章",
+                            lessons=[
+                                LessonPlanItem(
+                                    lesson_id=f"L{idx:03d}",
+                                    lesson_title=f"碎课 {idx}",
+                                    duration_minutes=6,
+                                    knowledge_points=[kp.knowledge_id],
+                                )
+                                for idx, kp in enumerate(ch1_kps, start=1)
+                            ],
+                        )
+                    ],
+                )
+            ],
+        ),
+    )
+    cache_file = cache_dir / f"batch_01_{b_sig}.json"
+    cache_file.write_text(poisoned_bundle.model_dump_json(indent=2), encoding="utf-8")
+
+    arch_prompts: list[str] = []
+
+    class _VerifiedRetryLLM:
+        async def complete_structured(self, role, system_prompt, user_prompt, response_model, **kwargs):
+            if role == "book_analyst":
+                return ck1 if "CH-001" in user_prompt else book_struct
+            if role == "curriculum_architect":
+                arch_prompts.append(user_prompt)
+                attempt = len(arch_prompts)
+                marker = "本批待排课知识点详情"
+                after = user_prompt.split(marker, 1)[1]
+                kp_items = json.loads(after[after.index("[") : after.index("\n\n排课硬要求")])
+
+                if attempt == 1:
+                    # First pass: 6 single-KP lessons -> fails local gate (max 4)
+                    groups = [[g] for g in kp_items]
+                elif attempt == 2:
+                    # Retry 1: 5 lessons -> STILL fails local gate (5 > 4), proving re-validation works!
+                    groups = [kp_items[0:2], [kp_items[2]], [kp_items[3]], [kp_items[4]], [kp_items[5]]]
+                else:
+                    # Retry 2: 3 cohesive 2-KP lessons -> passes local gate!
+                    groups = [kp_items[0:2], kp_items[2:4], kp_items[4:6]]
+
+                lessons = [
+                    LessonPlanItem(
+                        lesson_id=f"L{idx:03d}",
+                        lesson_title=f"专题：{' & '.join(g['name'] for g in grp)}",
+                        duration_minutes=8 + (idx % 3) * 2,
+                        knowledge_points=[g["id"] for g in grp],
+                        learning_objectives=["掌握核心机制"],
+                        teaching_sequence=["原理拆解"],
+                        visualization_requirements=["结构图"],
+                    )
+                    for idx, grp in enumerate(groups, start=1)
+                ]
+                return _ArchitectBundle(
+                    dependency_graph=KnowledgeDependencyGraph(edges=[]),
+                    curriculum_plan=CurriculumPlan(
+                        course_id="COURSE-RETRY",
+                        course_title="Agent 工程指南",
+                        source_book="demo.pdf",
+                        modules=[
+                            CurriculumModule(
+                                module_id="M01",
+                                module_title="模块 CH-001",
+                                chapters=[CurriculumChapter(chapter_id="CH-001", chapter_title="章", lessons=lessons)],
+                            )
+                        ],
+                    ),
+                )
+            if role == "curriculum_auditor":
+                return AuditReport(
+                    stage="stage1_curriculum",
+                    target_id="proj_gate_verified_retry",
+                    round_index=1,
+                    verdict=AuditVerdict.PASS,
+                    summary="通过",
+                    issues=[],
+                )
+            raise AssertionError(f"Unexpected role {role}")
+
+        async def complete_code(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def complete_vision_structured(self, *args, **kwargs):
+            raise NotImplementedError
+
+    cfg = AppConfig()
+    cfg.pipeline.stage1_hierarchical_kp_threshold = 4
+    cfg.pipeline.stage1_batch_target_kps = 6
+
+    events: list[str] = []
+    plan, cov, audit = await run_stage1_curriculum(pdir, cfg, _VerifiedRetryLLM(), on_progress=events.append)
+
+    assert audit.is_passed
+    assert cov.core.coverage_rate == 1.0
+    assert len(plan.iter_lessons()) == 3
+    # Attempt 1 + Retry 1 (still over-fragmented, caught by re-validation) + Retry 2 (passed!)
+    assert len(arch_prompts) == 3
+    # Verify first prompt explicitly injected the exact hard ceiling (max 4 for 6 KPs) and cleaned `sec`
+    assert "严格不得超过 4 节" in arch_prompts[0]
+    assert "图1-1" not in arch_prompts[0] and "实验1-1" not in arch_prompts[0] and "1.2.1" not in arch_prompts[0]
+    # Verify poisoned disk cache was rejected and overwritten with the validated 3-lesson bundle
+    assert any("断点缓存未通过局部闸门" in ev for ev in events)
+    assert any("局部重试 1/2" in ev for ev in events)
+    assert any("局部重试 2/2" in ev for ev in events)
+    assert any("已通过局部闸门" in ev for ev in events)
+    reloaded = _ArchitectBundle.model_validate_json(cache_file.read_text(encoding="utf-8"))
+    assert len(reloaded.curriculum_plan.iter_lessons()) == 3

@@ -357,6 +357,68 @@ def test_curriculum_anti_fragmentation_gate() -> None:
     assert any("over-fragmented" in e for e in errs)
 
 
+def test_max_curriculum_lessons_and_source_section_normalization() -> None:
+    from doc2lecture.engine.gates import max_curriculum_lessons_for_kps
+    from doc2lecture.schemas.stage1 import ChapterInfo, ChapterKnowledge
+    from doc2lecture.stages.stage1_curriculum import (
+        _format_rich_batch_kps,
+        _normalize_chapter_knowledge,
+        _normalize_source_section,
+    )
+
+    assert max_curriculum_lessons_for_kps(0) == 0
+    assert max_curriculum_lessons_for_kps(5) == 3
+    assert max_curriculum_lessons_for_kps(6) == 4
+    assert max_curriculum_lessons_for_kps(14) == 8
+    assert max_curriculum_lessons_for_kps(33) == 19
+    assert max_curriculum_lessons_for_kps(36) == 20
+
+    assert _normalize_source_section("1.1 现代 Agent = LLM + 上下文 + 工具（图1-1）") == "1.1 现代 Agent = LLM + 上下文 + 工具"
+    assert (
+        _normalize_source_section("1.1.5 ReAct 循环（实验1-2 ★、实验1-3 ★、图1-5、接口补充：自由格式工具调用）")
+        == "1.1.5 ReAct 循环"
+    )
+    assert _normalize_source_section("1.2.4 编排模式（1.2.4.1 工作流模式、1.2.4.2 自主Agent）") == "1.2.4 编排模式"
+    assert _normalize_source_section("7.2 评估指标：成功的定义（续：重复运行统计）") == "7.2 评估指标：成功的定义"
+    assert (
+        _normalize_source_section("8.5 SFT（监督微调）（实验8-6 语音SFT、实验8-7 多语言思考）")
+        == "8.5 SFT（监督微调）"
+    )
+    assert _normalize_source_section("3.1 检索增强生成 (RAG)") == "3.1 检索增强生成 (RAG)"
+    assert _normalize_source_section("5.1 Coding Agent（章首与 5.1.1）") == "5.1 Coding Agent"
+
+    ch = ChapterInfo(chapter_id="CH-001", title="Agent 入门", start_pdf_page=1, end_pdf_page=20)
+    ck = ChapterKnowledge(
+        chapter_id="CH-001",
+        chapter_title="Agent 入门",
+        start_pdf_page=1,
+        end_pdf_page=20,
+        knowledge_points=[
+            KnowledgePoint(
+                knowledge_id="KP-CH001-001",
+                name="三要素",
+                chapter_id="CH-001",
+                description="desc",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[1], source_section="1.1 现代 Agent（图1-1）"),
+            ),
+            KnowledgePoint(
+                knowledge_id="KP-CH001-002",
+                name="消融实验",
+                chapter_id="CH-001",
+                description="desc2",
+                importance=Importance.CORE,
+                source=KnowledgeSource(pdf_pages=[2], source_section="1.1 现代 Agent（实验1-1 ★★）"),
+            ),
+        ],
+    )
+    _normalize_chapter_knowledge(ck, ch)
+    assert ck.knowledge_points[0].source.source_section == "1.1 现代 Agent"
+    assert ck.knowledge_points[1].source.source_section == "1.1 现代 Agent"
+    rich_json = _format_rich_batch_kps(ck.knowledge_points)
+    assert "图1-1" not in rich_json and "实验1-1" not in rich_json
+
+
 def test_multi_source_pdf_and_plain_text_parser_and_cli_init(tmp_path) -> None:
     import pymupdf
     from typer.testing import CliRunner
